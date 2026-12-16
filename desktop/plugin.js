@@ -535,7 +535,12 @@ function buildPayload(doc, opts) {
     script_path: doc.script_path,
     project_dir: doc.project_dir,
     source_video: doc.video.path,
-    meta: doc.meta,
+    // 台本とプロジェクト（元動画・作業ディレクトリ）の紐付けを meta にも載せて送る（サーバも保存時に必ず書く）
+    meta: {
+      ...(doc.meta && typeof doc.meta === 'object' ? doc.meta : {}),
+      source_video: doc.video && doc.video.path ? doc.video.path : '',
+      project_dir: doc.project_dir || '',
+    },
     base_revision: o.baseRevision === undefined ? null : o.baseRevision,
     by: o.by || 'human',
     lines: doc.lines.map((l) => ({
@@ -713,9 +718,40 @@ function defaultProjectDir(projectsDir, scriptPath) {
   return `${base}/${slug}-render`
 }
 
+/** 台本一覧要素のメタ（/api/projects は source_video / project_dir を直下にも返す。meta 直下も許容）。 */
+function scriptMeta(script) {
+  if (!script || typeof script !== 'object') return {}
+  if (script.meta && typeof script.meta === 'object') return script.meta
+  return script
+}
+
+/** 台本のメタから元動画パスを返す（media 一覧に存在するときだけ。無ければ ''）。 */
+function metaVideoOf(script, media) {
+  const meta = scriptMeta(script)
+  const sv = meta.source_video
+  if (typeof sv !== 'string' || !sv) return ''
+  return (media || []).some((m) => m && m.path === sv) ? sv : ''
+}
+
+/** 台本を選んだときの選択: 台本メタの元動画・作業ディレクトリに追随する。
+ *  - 元動画: meta.source_video が media にあるならそれ、無ければ current.source_video を維持
+ *  - 作業ディレクトリ: meta.project_dir、無ければ projects_dir から defaultProjectDir */
+function selectionForScript(script, media, projectsDir, current) {
+  const meta = scriptMeta(script)
+  const base = current || {}
+  const metaVideo = metaVideoOf(script, media)
+  const metaDir = typeof meta.project_dir === 'string' && meta.project_dir ? meta.project_dir : ''
+  return {
+    script_path: script ? script.path : '',
+    project_dir: script ? metaDir || defaultProjectDir(projectsDir, script.path) : '',
+    source_video: metaVideo || base.source_video || '',
+  }
+}
+
 /** 初期選択を決める（汎用: 環境固有の名前は持たない）。
- *  1. 前回開いた選択（台本が一覧に残っているなら）を再利用
- *  2. 無ければ最新の台本（サーバは mtime 降順で返す）と最新の動画、projects_dir から作った作業ディレクトリ */
+ *  1. 前回開いた選択（台本・動画が一覧に残っているなら）を再利用
+ *  2. 無ければ最新の台本（サーバは mtime 降順で返す）。その台本の meta.source_video（media にあれば）と
+ *     meta.project_dir を使い、無ければ最新動画 media[0] と projects_dir 由来の作業ディレクトリに落とす */
 function pickInitialSelection(projects, info, stored) {
   const scripts = (projects && projects.scripts) || []
   const media = (projects && projects.media) || []
@@ -732,12 +768,14 @@ function pickInitialSelection(projects, info, stored) {
     }
   }
   const script = scripts[0] || null
-  const video = media[0] || null
-  return {
-    script_path: script ? script.path : '',
-    project_dir: script ? defaultProjectDir(projectsDir, script.path) : '',
-    source_video: video ? video.path : '',
+  if (script) {
+    const picked = selectionForScript(script, media, projectsDir, null)
+    if (picked.source_video) return picked
+    const video = media[0] || null
+    return { ...picked, source_video: video ? video.path : '' }
   }
+  const video = media[0] || null
+  return { script_path: '', project_dir: '', source_video: video ? video.path : '' }
 }
 
 /** /info の値からメディアのベースURLを決める（末尾スラッシュ無し）。 */
@@ -1080,6 +1118,9 @@ export const __internals = {
   readLastProject,
   writeLastProject,
   defaultProjectDir,
+  scriptMeta,
+  metaVideoOf,
+  selectionForScript,
   pickInitialSelection,
   mediaBaseFromInfo,
   NARROW_W,
@@ -2232,7 +2273,14 @@ function EditorPage({ ctx }) {
         Select,
         {
           value: sel.script_path,
-          onValueChange: (v) => setSel((s) => ({ ...s, script_path: v })),
+          onValueChange: (v) => {
+            // 台本を選ぶと、その台本の meta.source_video / meta.project_dir に動画・作業ディレクトリが追随する
+            const sList = (projectsQ.data && projectsQ.data.scripts) || []
+            const mList = (projectsQ.data && projectsQ.data.media) || []
+            const next = sList.find((x) => x && x.path === v) || null
+            const pd = (infoQ.data && infoQ.data.projects_dir) || (projectsQ.data && projectsQ.data.projects_dir) || ''
+            setSel((s) => (next ? selectionForScript(next, mList, pd, s) : { ...s, script_path: v }))
+          },
           children: [
             jsx(SelectTrigger, { className: 'ce-sel', title: '台本JSON', children: jsx(SelectValue, {}) }, 'tr'),
             jsx(

@@ -89,6 +89,8 @@ const jsxs = jsxRuntime.jsxs || (jsxRuntime.default && jsxRuntime.default.jsxs)
 const act = React.act || (React.default && React.default.act)
 const createRoot = ReactDOMClient.createRoot || (ReactDOMClient.default && ReactDOMClient.default.createRoot)
 
+const SelectCtx = React.createContext(null)
+
 /* ---- SDK スタブ ---- */
 const savedPayloads = []
 let saveHold = null // Promise を入れると保存の応答がそれを待つ（保存中の編集を再現するため）
@@ -99,6 +101,7 @@ const serverLines = [
   { id: 'L0002', at: 9, text: '二番目の行', dur: 3.12, pos: { x: 860, y: 110 }, size: 54, color: '#FFFFFF', locked: false },
 ]
 const historyEntries = []
+const projectCalls = []
 const QUERIES = {
   '/info': () => ({
     version: '0.2.0',
@@ -112,8 +115,13 @@ const QUERIES = {
   }),
   '/projects': () => ({
     scripts: [
-      { path: '/data/scripts/first-script.json', name: 'first-script.json' },
-      { path: '/repo/scripts/kain30-script.json', name: 'kain30-script.json' },
+      { path: '/data/scripts/first-script.json', name: 'first-script.json', source_video: null, project_dir: null },
+      {
+        path: '/repo/scripts/kain30-script.json',
+        name: 'kain30-script.json',
+        source_video: '/mnt/other.mp4',
+        project_dir: '/custom/second-proj',
+      },
     ],
     media: [
       { path: '/mnt/v.mp4', name: 'Highlight - ケイン - 30_8_15 - Ranked Solo.mp4' },
@@ -136,7 +144,11 @@ function fakeRest(pathname, opts = {}) {
     })
   }
   if (pathname.startsWith('/project')) {
+    const spq = new URL('http://x' + pathname).searchParams
+    projectCalls.push(Object.fromEntries(spq.entries()))
+    const second = String(spq.get('script_path') || '').includes('kain30-script')
     return Promise.resolve({
+      script_path: spq.get('script_path') || '/data/scripts/first-script.json',
       script: {
         meta: {
           voice: 'Ono_Anna',
@@ -147,6 +159,7 @@ function fakeRest(pathname, opts = {}) {
             ducking: true,
             bgm: { path: null, volume: 0.15, loop: true, fade_in: 1.5, fade_out: 1.5 },
           },
+          ...(second ? { source_video: '/mnt/other.mp4', project_dir: '/custom/second-proj' } : {}),
         },
         lines: serverLines.map((l) => ({ ...l })),
       },
@@ -156,9 +169,10 @@ function fakeRest(pathname, opts = {}) {
         [0.2, 0.9, 0.4, 0.1, 0.8, 0.3, 0.6, 0.2],
         [0.5, 0.5, 0.2, 0.9, 0.9, 0.1, 0.3, 0.7],
       ],
-      video: { path: '/mnt/v.mp4', url: '/media?path=%2Fmnt%2Fv.mp4', width: 1720, height: 720, duration: 225.6 },
-      project_dir: '/data/projects/first-render',
-      script_path: '/data/scripts/first-script.json',
+      video: second
+        ? { path: '/mnt/other.mp4', url: '/media?path=%2Fmnt%2Fother.mp4', width: 1280, height: 720, duration: 90.0 }
+        : { path: '/mnt/v.mp4', url: '/media?path=%2Fmnt%2Fv.mp4', width: 1720, height: 720, duration: 225.6 },
+      project_dir: second ? '/custom/second-proj' : '/data/projects/first-render',
       render_stale: false,
     })
   }
@@ -316,11 +330,23 @@ const sdkStub = {
     React.createElement('input', { type: 'checkbox', checked: Boolean(p.checked), onChange: (e) => p.onCheckedChange && p.onCheckedChange(e.target.checked), className: p.className }),
   Switch: (p) =>
     React.createElement('input', { type: 'checkbox', checked: Boolean(p.checked), onChange: (e) => p.onCheckedChange && p.onCheckedChange(e.target.checked), className: p.className }),
-  Select: (p) => React.createElement('div', { className: 'stub-select', 'data-value': p.value }, p.children),
+  Select: (p) =>
+    React.createElement(
+      SelectCtx.Provider,
+      { value: p.onValueChange },
+      React.createElement('div', { className: 'stub-select', 'data-value': p.value }, p.children)
+    ),
   SelectTrigger: (p) => React.createElement('div', { className: p.className }, p.children),
   SelectValue: () => React.createElement('span', null, ''),
   SelectContent: (p) => React.createElement('div', null, p.children),
-  SelectItem: (p) => React.createElement('div', { 'data-value': p.value }, p.children),
+  SelectItem: (p) => {
+    const cb = React.useContext(SelectCtx)
+    return React.createElement(
+      'div',
+      { 'data-value': p.value, className: 'stub-option', onClick: () => cb && cb(p.value) },
+      p.children
+    )
+  },
   GlyphSpinner: () => React.createElement('span', null, '…'),
   host: hostStub,
   haptic: () => {},
@@ -871,6 +897,46 @@ openerRegs[0].open()
 assert.deepEqual(hostCalls, [['openWorkspace', PANE_ID, 'tool-panel']], 'opener re-opens the closed pane: ' + JSON.stringify(hostCalls))
 assert.ok(workspacePane, 'pane registered again via the persistent opener')
 assert.equal(globalThis.__cePluginStorage.has('paneClosed'), false, 'explicit re-open clears the closed flag')
+
+/* ---- 台本切替: meta.source_video / meta.project_dir に動画・作業ディレクトリが追随する ---- */
+{
+  const scriptSel = rootEl.querySelector('.ce-header .stub-select')
+  assert.ok(scriptSel, 'script select present')
+  assert.equal(scriptSel.getAttribute('data-value'), '/data/scripts/first-script.json')
+  const opt = Array.from(rootEl.querySelectorAll('.ce-header .stub-option')).find(
+    (el) => el.getAttribute('data-value') === '/repo/scripts/kain30-script.json'
+  )
+  assert.ok(opt, 'second script option present')
+  projectCalls.length = 0
+  await click(opt)
+  for (let i = 0; i < 20; i++) {
+    await flush(20)
+    if (projectCalls.length) break
+  }
+  const pc = projectCalls[0] || {}
+  assert.equal(pc.script_path, '/repo/scripts/kain30-script.json', 'project request uses selected script: ' + JSON.stringify(pc))
+  assert.equal(pc.source_video, '/mnt/other.mp4', 'meta.source_video picked as video: ' + JSON.stringify(pc))
+  assert.equal(pc.project_dir, '/custom/second-proj', 'meta.project_dir picked as project dir: ' + JSON.stringify(pc))
+  const stored = globalThis.__cePluginStorage.get('lastProject')
+  assert.ok(stored && typeof stored === 'object', 'lastProject stored: ' + JSON.stringify(stored))
+  assert.equal(stored.script_path, '/repo/scripts/kain30-script.json')
+  assert.equal(stored.source_video, '/mnt/other.mp4')
+  assert.equal(stored.project_dir, '/custom/second-proj')
+  for (let i = 0; i < 20; i++) {
+    await flush(20)
+    if (rootEl.querySelector('video') && String(rootEl.querySelector('video').src || '').includes('/mnt/other.mp4') && loadedIn(rootEl)) break
+  }
+  const vAfter = rootEl.querySelector('video')
+  assert.ok(String(vAfter.src || '').includes(`http://192.0.2.10:8770/media?path=%2Fmnt%2Fother.mp4`), 'video element follows meta.source_video: ' + vAfter.src)
+  // 元に戻す（後続のチェックに影響させない）
+  const optBack = Array.from(rootEl.querySelectorAll('.ce-header .stub-option')).find(
+    (el) => el.getAttribute('data-value') === '/data/scripts/first-script.json'
+  )
+  if (optBack) {
+    await click(optBack)
+    for (let i = 0; i < 10; i++) await flush(20)
+  }
+}
 
 const finalClips = clipEls().length
 await act(async () => {

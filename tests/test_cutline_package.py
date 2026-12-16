@@ -218,3 +218,114 @@ def test_plugin_api_autostart_probe():
     data = json.loads(r.stdout.strip().splitlines()[-1])
     assert data["ok"] is True, data
     assert data["total"] >= 15 and data["passed"] == data["total"], data
+
+
+def test_save_persists_project_meta_and_projects_lists_it(tmp_path):
+    """/api/save は meta.source_video / meta.project_dir を必ず台本 JSON に書き込み、
+    /api/projects は台本要素にその 2 値を含める（無ければ None、壊れた JSON も一覧には残す）。"""
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi + httpx が使える Python が見つかりません")
+    data_dir = tmp_path / "data"
+    projects_dir = tmp_path / "out-projects"
+    scripts_dir = data_dir / "scripts"
+    scripts_dir.mkdir(parents=True)
+    video1 = data_dir / "demo.mp4"
+    video2 = data_dir / "demo2.mp4"
+    video1.write_bytes(b"v1")
+    video2.write_bytes(b"v2")
+    script_file = scripts_dir / "demo-script.json"
+    script_file.write_text(
+        json.dumps({"meta": {"voice": "x"}, "lines": [{"at": 1.0, "text": "a"}]}),
+        encoding="utf-8",
+    )
+    broken = scripts_dir / "broken-script.json"
+    broken.write_text("{broken", encoding="utf-8")
+    other = scripts_dir / "other-script.json"
+    other.write_text(json.dumps({"meta": {}, "lines": []}), encoding="utf-8")
+
+    code = r"""
+import importlib.util, json, sys
+from pathlib import Path
+server = Path(sys.argv[1])
+sys.path.insert(0, str(server))
+from fastapi.testclient import TestClient
+spec = importlib.util.spec_from_file_location("cutline_server_app_meta_probe", server / "app.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+client = TestClient(mod.app)
+out = {}
+def scripts():
+    r = client.get("/api/projects")
+    assert r.status_code == 200, r.text
+    return {s["name"]: s for s in r.json()["scripts"]}
+s0 = scripts()
+out["before"] = {k: [v.get("source_video"), v.get("project_dir")] for k, v in s0.items()}
+out["broken_listed"] = "broken-script.json" in s0
+body = {
+    "script_path": str(Path(sys.argv[2])),
+    "project_dir": str(Path(sys.argv[3])),
+    "source_video": str(Path(sys.argv[4])),
+    "meta": {"voice": "x2"},
+    "lines": [{"at": 1.0, "text": "b"}],
+    "base_revision": 0,
+    "by": "human",
+}
+r = client.post("/api/save", json=body)
+out["save1_status"] = r.status_code
+out["save1"] = r.json()
+disk = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+out["disk_after_save1"] = {"meta": disk.get("meta"), "revision": disk.get("revision"), "line0": disk["lines"][0]["text"]}
+s1 = scripts()
+out["list_after_save1"] = [s1["demo-script.json"].get("source_video"), s1["demo-script.json"].get("project_dir")]
+# meta だけの変更（行は同じ）→ revision は増やさず meta は書き込む
+body2 = dict(body)
+body2.update({"meta": {"voice": "x3"}, "source_video": str(Path(sys.argv[5])), "lines": disk["lines"], "base_revision": 1})
+r2 = client.post("/api/save", json=body2)
+out["save2_status"] = r2.status_code
+out["save2"] = r2.json()
+disk2 = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+out["disk_after_save2"] = {"meta": disk2.get("meta"), "revision": disk2.get("revision"), "nlines": len(disk2["lines"])}
+# 完全に同じ内容なら書き込みなし（meta_updated なし）
+body3 = dict(body2)
+body3["base_revision"] = 1
+r3 = client.post("/api/save", json=body3)
+out["save3"] = r3.json()
+print(json.dumps(out))
+"""
+    env = os.environ.copy()
+    env.update({
+        "CUTLINE_DATA_DIR": str(data_dir),
+        "CUTLINE_PROJECTS_DIR": str(projects_dir),
+        "CUTLINE_PROJECT_ROOTS": "",
+        "CUTLINE_MEDIA_ROOTS": "",
+        "CUTLINE_AUDIO_ROOTS": "",
+    })
+    for k in ("CUTLINE_RENDER_PYTHON",):
+        env.pop(k, None)
+    r = subprocess.run(
+        [py, "-c", code, str(PKG / "server"), str(script_file), str(projects_dir / "demo-render"),
+         str(video1), str(video2)],
+        capture_output=True, text=True, timeout=90, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["broken_listed"] is True
+    assert out["before"]["demo-script.json"] == [None, None]
+    assert out["before"]["broken-script.json"] == [None, None]
+    assert out["save1_status"] == 200 and out["save1"]["revision"] == 1, out["save1"]
+    meta = out["disk_after_save1"]["meta"]
+    assert meta["voice"] == "x2", meta  # 既存 meta の他キーは保持
+    assert meta["source_video"] == str(video1), meta
+    assert meta["project_dir"] == str(projects_dir / "demo-render"), meta
+    assert out["disk_after_save1"]["line0"] == "b"
+    assert out["list_after_save1"] == [str(video1), str(projects_dir / "demo-render")], out["list_after_save1"]
+    # meta だけの保存: revision 据え置き・meta 書き込み
+    assert out["save2_status"] == 200 and out["save2"].get("unchanged") is True, out["save2"]
+    assert out["save2"].get("meta_updated") is True and out["save2"]["revision"] == 1, out["save2"]
+    meta2 = out["disk_after_save2"]["meta"]
+    assert meta2["voice"] == "x3" and meta2["source_video"] == str(video2), meta2
+    assert meta2["project_dir"] == str(projects_dir / "demo-render")
+    assert out["disk_after_save2"]["revision"] == 1 and out["disk_after_save2"]["nlines"] == 1
+    # 同一内容: unchanged・meta_updated 無し
+    assert out["save3"].get("unchanged") is True and "meta_updated" not in out["save3"], out["save3"]

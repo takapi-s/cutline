@@ -67,6 +67,28 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
   `CUTLINE_MEDIA_BASE` を plugins API のベース URL に差し替える。
 - 個人環境固有の既定値（個人パス・固定 IP・固有台本名）は既定値に持たない。上書きは環境変数で行う。
 
+## 台本とプロジェクトの紐付け（選ぶと動画・作業ディレクトリが決まる）
+
+プロジェクト = 台本 JSON + 元動画 + 作業ディレクトリ。台本 JSON の `meta` に次を保存する:
+
+- `meta.source_video`: その台本でレンダーする元動画のパス
+- `meta.project_dir`: その台本の作業ディレクトリ（`render.mp4`・音声・ログ等の置き場）
+
+挙動:
+
+- `/api/save`: `meta.source_video = payload.source_video`、`meta.project_dir = payload.project_dir` を**必ず**
+  書き込む（クライアントが `meta` に含めなくても保存。既存 `meta` の他キーは保持）。行の変更が無く `meta` だけ
+  変わった保存では revision は増やさず `meta` のみ書き込む（応答は `unchanged: true, meta_updated: true`）。
+- `/api/projects`: `scripts[]` の各要素に `source_video` / `project_dir`（台本 `meta` 由来。無ければ `null`）を含める
+  （JSON が壊れている台本は値 `null` で一覧には残す）。
+- デスクトップ UI（`pickInitialSelection` / `selectionForScript`）:
+  - 初期選択は「前回開いた選択（`ctx.storage` の `lastProject`）が一覧に有効なら再利用」→「最新台本の
+    `meta.source_video`（media 一覧にある場合）と `meta.project_dir`」→ 無ければ最新動画 `media[0]` と
+    `projects_dir/<slug>-render` の順。
+  - 台本の select を変えると、その台本の `meta.source_video`（media にある場合）と `meta.project_dir`
+    （無ければ `defaultProjectDir`）に動画・作業ディレクトリが追随する。動画 select の手動変更は従来どおり可
+    （選択は `lastProject` に記憶）。
+
 ## エディタの自動起動（plugin_api.py）
 
 - リクエスト時（`/info`・各プロキシ）に `/api/health` を確認 → ループバック（`127.0.0.1`/`localhost`/`::1`）で

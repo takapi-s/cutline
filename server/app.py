@@ -200,9 +200,23 @@ def projects() -> dict:
         for p in root.rglob("*.json"):
             if p.name.endswith("-script.json") or p.name.startswith("script"):
                 try:
-                    scripts.append({"path": str(p), "name": p.name, "mtime": p.stat().st_mtime})
+                    entry = {"path": str(p), "name": p.name, "mtime": p.stat().st_mtime,
+                             "source_video": None, "project_dir": None}
                 except OSError:
                     continue
+                # 台本 JSON の meta に保存された元動画・作業ディレクトリ（FR-P1 のプロジェクト紐付け）
+                try:
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                    meta = raw.get("meta") if isinstance(raw, dict) else None
+                    if isinstance(meta, dict):
+                        sv, pd = meta.get("source_video"), meta.get("project_dir")
+                        if isinstance(sv, str) and sv:
+                            entry["source_video"] = sv
+                        if isinstance(pd, str) and pd:
+                            entry["project_dir"] = pd
+                except (OSError, ValueError):
+                    pass  # 読めない JSON はメタ無しで一覧には残す
+                scripts.append(entry)
     scripts.sort(key=lambda x: x.get("mtime", 0), reverse=True)
     # 動画は新しい順に全件返す（切り出すと目的の動画が選べなくなる）
     return {"media": media, "scripts": scripts, "data_dir": str(DATA_DIR), "projects_dir": str(PROJECTS_DIR)}
@@ -316,6 +330,10 @@ def bgm_audio(path: str = Query(...)) -> FileResponse:
 def save(payload: SavePayload):
     sp = _safe(payload.script_path, PROJECT_ROOTS)
     meta = dict(payload.meta or {})
+    # プロジェクト = 台本 + 元動画 + 作業ディレクトリ（FR-P1）。クライアントが meta に持ってこなくても
+    # 保存リクエストの値を台本 JSON の meta に必ず書き込む（既存 meta の他キーは保持）
+    meta["source_video"] = payload.source_video
+    meta["project_dir"] = payload.project_dir
     if "audio" in meta:
         meta["audio"] = audio_settings.normalize_audio(meta.get("audio"))
         _check_bgm(meta["audio"]["bgm"]["path"])
@@ -346,7 +364,15 @@ def save(payload: SavePayload):
                 },
             )
         if entry is None:
-            # 変更なし（revision は増やさない）
+            # 行の変更なし（revision は増やさない）。meta（source_video / project_dir / audio 等）だけ
+            # 変わっていれば、その差分は書き込む（チャット履歴・revision には載せない）
+            current_meta = current.get("meta") if isinstance(current, dict) and isinstance(current.get("meta"), dict) else {}
+            if meta != current_meta:
+                updated = dict(current) if isinstance(current, dict) else dict(script)
+                updated["meta"] = meta
+                _atomic_write(sp, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
+                return {"ok": True, "saved": str(sp), "unchanged": True, "meta_updated": True,
+                        "lines": len(script["lines"]), "revision": script["revision"], "changed": 0}
             return {"ok": True, "saved": str(sp), "unchanged": True, "lines": len(script["lines"]),
                     "revision": script["revision"], "changed": 0}
         backup = sp.parent / f"{sp.stem}.bak-{time.strftime('%Y%m%d-%H%M%S')}{sp.suffix}"

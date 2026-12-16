@@ -204,7 +204,7 @@ assert.deepEqual(payload, {
   script_path: '/s.json',
   project_dir: '/p',
   source_video: '/v.mp4',
-  meta: { voice: 'x', audio: { voice_db: 0 } },
+  meta: { voice: 'x', audio: { voice_db: 0 }, source_video: '/v.mp4', project_dir: '/p' },
   base_revision: 3,
   by: 'human',
   lines: [
@@ -282,6 +282,57 @@ assert.deepEqual(
   T.pickInitialSelection({ scripts: [], media: [] }, {}, null),
   { script_path: '', project_dir: '', source_video: '' },
   'empty projects stay empty'
+)
+
+// ---- 台本メタ（meta.source_video / meta.project_dir）優先の選択 ----
+const metaProjects = {
+  scripts: [
+    { path: '/s/new-script.json', name: 'new-script.json', source_video: '/m/pinned.mp4', project_dir: '/p/pinned' },
+    { path: '/s/old-script.json', name: 'old-script.json' },
+  ],
+  media: [{ path: '/m/new.mp4', name: 'new.mp4' }, { path: '/m/pinned.mp4', name: 'pinned.mp4' }],
+}
+assert.deepEqual(
+  T.pickInitialSelection(metaProjects, { projects_dir: '/data/projects' }, null),
+  { script_path: '/s/new-script.json', project_dir: '/p/pinned', source_video: '/m/pinned.mp4' },
+  'script meta source_video/project_dir win over media[0]'
+)
+assert.deepEqual(
+  T.pickInitialSelection(
+    { scripts: [{ path: '/s/a-script.json', source_video: '/m/missing.mp4' }], media: [{ path: '/m/x.mp4' }] },
+    { projects_dir: '/data/projects' },
+    null
+  ),
+  { script_path: '/s/a-script.json', project_dir: '/data/projects/a-render', source_video: '/m/x.mp4' },
+  'meta source_video not in media falls back to media[0] + defaultProjectDir'
+)
+assert.deepEqual(
+  T.pickInitialSelection(metaProjects, { projects_dir: '/data/projects' }, {
+    script_path: '/s/old-script.json', project_dir: '/p/last', source_video: '/m/new.mp4',
+  }),
+  { script_path: '/s/old-script.json', project_dir: '/p/last', source_video: '/m/new.mp4' },
+  'valid stored lastProject still takes priority'
+)
+// 台本切替時の追随（selectionForScript）
+assert.deepEqual(
+  T.selectionForScript(
+    { path: '/s/b-script.json', source_video: '/m/pinned.mp4', project_dir: '/p/pinned' },
+    [{ path: '/m/pinned.mp4' }],
+    '/data/projects',
+    { source_video: '/m/current.mp4' }
+  ),
+  { script_path: '/s/b-script.json', project_dir: '/p/pinned', source_video: '/m/pinned.mp4' },
+  'script switch follows meta video/project_dir'
+)
+assert.deepEqual(
+  T.selectionForScript(
+    { path: '/s/c-script.json' },
+    [{ path: '/m/pinned.mp4' }],
+    '/data/projects',
+    { source_video: '/m/current.mp4' }
+  ),
+  { script_path: '/s/c-script.json', project_dir: '/data/projects/c-render', source_video: '/m/current.mp4' },
+  'script without meta keeps current video and derives project dir'
 )
 
 // ---- 狭い幅のレイアウト判定（ペイン表示）
