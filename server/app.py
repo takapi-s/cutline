@@ -14,6 +14,7 @@ Cutline プラグインパッケージ（server/）に同梱され、ゲート�
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -74,6 +75,13 @@ OUTPUT_ROOTS = [DATA_DIR, PROJECTS_DIR] + PROJECT_ROOTS + MEDIA_ROOTS
 RENDER_PY = os.environ.get("CUTLINE_RENDER_PYTHON") or sys.executable
 MAKE_LONGFORM = ROOT / "make_longform.py"
 STATIC = ROOT / "static"
+FFMPEG = os.environ.get("CUTLINE_FFMPEG") or "ffmpeg"
+FFPROBE = os.environ.get("CUTLINE_FFPROBE") or "ffprobe"
+THUMB_DIR = DATA_DIR / "thumbs"
+THUMB_W, THUMB_H = 320, 180
+THUMB_MAX_ITEMS = 200
+THUMB_MAX_BYTES = 50 * 1024 * 1024
+_THUMB_LOCK = threading.Lock()
 AUDIO_MIME = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg"}
 JOBS: dict[str, dict] = {}
 
@@ -328,6 +336,125 @@ def line_audio(project_dir: str = Query(...), index: int = Query(...)) -> FileRe
     if p is None or not p.is_file():
         raise HTTPException(404, f"no audio for line {index}")
     return FileResponse(p, media_type="audio/wav")
+
+
+def _ffprobe_duration(p: Path) -> float | None:
+    try:
+        r = subprocess.run(
+            [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r.returncode != 0:
+            return None
+        return float((r.stdout or "").strip().splitlines()[0])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _frame_mean_gray(p: Path, at: float) -> float | None:
+    """指定時刻のフレームの平均輝度（0-255、8x8 gray）。取得できなければ None。"""
+    try:
+        r = subprocess.run(
+            [FFMPEG, "-v", "error", "-ss", f"{at:.3f}", "-i", str(p), "-frames:v", "1",
+             "-vf", "scale=8:8,format=gray", "-f", "rawvideo", "-"],
+            capture_output=True, timeout=30,
+        )
+        raw = r.stdout or b""
+        if r.returncode != 0 or len(raw) < 64:
+            return None
+        return sum(raw[:64]) / 64.0
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _extract_thumb_frame(p: Path, at: float, out: Path) -> bool:
+    """ffmpeg で 1 フレームを 16:9（320x180, scale+crop）の JPEG に書き出す。"""
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            [FFMPEG, "-v", "error", "-ss", f"{at:.3f}", "-i", str(p), "-frames:v", "1",
+             "-vf", f"scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=increase,crop={THUMB_W}:{THUMB_H}",
+             "-q:v", "4", "-y", str(out)],
+            capture_output=True, timeout=60,
+        )
+        return r.returncode == 0 and out.is_file() and out.stat().st_size > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _thumb_cache_key(p: Path, at: float) -> str:
+    st = p.stat()
+    raw = f"{'v2'}|{p.resolve()}|{st.st_mtime_ns}|{st.st_size}|{at:.3f}|{THUMB_W}x{THUMB_H}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _prune_thumbs(directory: Path) -> None:
+    """上限（件数/容量）を超えたら古いサムネイルから削除する。"""
+    try:
+        files = [f for f in directory.iterdir() if f.is_file() and f.suffix == ".jpg"]
+        files.sort(key=lambda f: f.stat().st_mtime)
+        total = sum(f.stat().st_size for f in files)
+        while files and (len(files) > THUMB_MAX_ITEMS or total > THUMB_MAX_BYTES):
+            old = files.pop(0)
+            try:
+                total -= old.stat().st_size
+            except OSError:
+                pass
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+@app.get("/api/thumb")
+def thumb(path: str = Query(...), at: float = Query(5.0)):
+    """動画のサムネイル（JPEG 320x180）。1 枚目は at（既定 5 秒、短尺は尺の中央）。
+
+    真っ黒（平均輝度が極端に低い）だったら 25% の位置を 1 回だけ試す。
+    キャッシュ: <DATA_DIR>/thumbs/<hash>.jpg（正規化パス + mtime + size + at + 仕様版）。
+    """
+    p = _safe(path, MEDIA_ROOTS)
+    if not p.is_file():
+        raise HTTPException(404, "no such file")
+    at = max(0.0, float(at))
+    try:
+        key = _thumb_cache_key(p, at)
+    except OSError:
+        raise HTTPException(404, "no such file") from None
+    out = THUMB_DIR / f"{key}.jpg"
+    if not out.is_file():
+        with _THUMB_LOCK:
+            if not out.is_file():
+                tmp = THUMB_DIR / f".{key}.tmp-{os.getpid()}-{threading.get_ident()}.jpg"
+                tmp_alt = THUMB_DIR / f".{key}.alt-{os.getpid()}-{threading.get_ident()}.jpg"
+                try:
+                    ok = _extract_thumb_frame(p, at, tmp)
+                    if not ok:
+                        raise HTTPException(404, "thumbnail unavailable")
+                    mean = _frame_mean_gray(p, at)
+                    if mean is not None and mean < 10.0:
+                        dur = _ffprobe_duration(p)
+                        if dur and dur > 0:
+                            alt = dur * 0.25
+                            if abs(alt - at) > 0.05 and _extract_thumb_frame(p, alt, tmp_alt):
+                                os.replace(tmp_alt, tmp)
+                    THUMB_DIR.mkdir(parents=True, exist_ok=True)
+                    os.replace(tmp, out)
+                except HTTPException:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise HTTPException(404, f"thumbnail unavailable: {exc}") from None
+                finally:
+                    for f in (tmp, tmp_alt):
+                        try:
+                            if f.exists():
+                                f.unlink()
+                        except OSError:
+                            pass
+                _prune_thumbs(THUMB_DIR)
+    return FileResponse(out, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
 
 
 @app.get("/api/audio_files")

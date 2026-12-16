@@ -221,6 +221,19 @@ def test_plugin_api_autostart_probe():
     assert data["total"] >= 15 and data["passed"] == data["total"], data
 
 
+def test_thumb_probe():
+    """/api/thumb（サムネイル・キャッシュ・黒フレーム時 25% リトライ・範囲検証・中継）を実エディタで検証。"""
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi + uvicorn が import できる Python が見つかりません")
+    probe = ROOT / "tests" / "helpers" / "thumb_probe.py"
+    r = subprocess.run([py, str(probe)], capture_output=True, text=True, timeout=180, cwd=str(ROOT))
+    assert r.returncode == 0, f"thumb probe failed\nstdout={r.stdout}\nstderr={r.stderr}"
+    data = json.loads(r.stdout.strip().splitlines()[-1])
+    assert data["ok"] is True, data
+    assert len(data["results"]) >= 10, data
+
+
 def test_save_persists_project_meta_and_projects_lists_it(tmp_path):
     """/api/save は meta.source_video / meta.project_dir を必ず台本 JSON に書き込み、
     /api/projects は台本要素にその 2 値を含める（無ければ None、壊れた JSON も一覧には残す）。"""

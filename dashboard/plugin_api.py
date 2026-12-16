@@ -500,6 +500,12 @@ async def bgm_audio(request: Request, path: str = Query(...)) -> Any:
     return await _proxy_stream(request, "/api/bgm_audio", {"path": path})
 
 
+@router.get("/thumb")
+async def thumb(request: Request, path: str = Query(...), at: float = Query(5.0)) -> Any:
+    """動画サムネイル（エディタの /api/thumb へバイナリ中継）。"""
+    return await _proxy_stream(request, "/api/thumb", {"path": path, "at": at})
+
+
 @router.get("/rendered")
 async def rendered(request: Request, path: str = Query(...)) -> Any:
     return await _proxy_stream(request, "/rendered", {"path": path})

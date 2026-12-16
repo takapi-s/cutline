@@ -24,8 +24,17 @@ import {
   STATUSBAR_AREAS,
   Button,
   Checkbox,
+  Codicon,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   GlyphSpinner,
   Input,
+  ScrollArea,
+  SearchField,
   Select,
   SelectContent,
   SelectItem,
@@ -73,6 +82,18 @@ const ULTRA_W = 520 // これ未満は右カラム幅など極端に狭い帯（
 const ULTRA_ZOOM = 4 // ultra で台本を開いたときの初期ズーム（クリップが数pxの縦棒になるのを避ける）
 const TICK_MIN_PX = 72
 const TICK_MIN_PX_ULTRA = 96
+// 動画ピッカー（素材ブラウザ）
+const PICKER_SPLIT_W = 760 // これ未満の実効幅ではパネル内インライン表示、以上で Dialog
+const PICKER_ROW_H = 60
+const PICKER_THUMB_W = 64
+const PICKER_THUMB_H = 36
+const PICKER_TRIAL_MS = 10000
+const RECENT_VIDEOS_KEY = 'recentVideos'
+const RECENT_SCRIPTS_KEY = 'recentScripts'
+const RECENT_LIMIT = 12
+const THUMB_SPEC_VERSION = 'v1'
+const THUMB_AT_FIRST = 5
+const THUMB_AT_SHORT_MAX = 10
 // 右パネルのペインは host.openWorkspace(key, { surface: 'tool-panel' }) で登録する。
 // sdk/open-workspace.ts が振る pane id は `plugin-workspace:<key>`（key = プラグイン id）。
 // プラグインの panes contribution として登録すると source が 'plugin:<id>' になり、tree/store.ts の
@@ -102,7 +123,7 @@ const CSS = `
 .ce-modal-hint{font-size:11px;color:var(--ui-text-secondary)}
 .ce-modal-err{color:var(--ui-red)}
 .ce-modal-actions{display:flex;justify-content:flex-end;gap:6px}
-.ce-header{display:flex;align-items:center;gap:8px;height:44px;padding:0 12px;border-bottom:1px solid var(--ui-stroke-secondary);flex:none;min-width:0;white-space:nowrap}
+.ce-header{display:flex;align-items:flex-start;flex-wrap:wrap;gap:4px 8px;min-height:44px;height:auto;padding:6px 12px;border-bottom:1px solid var(--ui-stroke-secondary);flex:none;min-width:0;white-space:normal}
 .ce-title{font-weight:600;font-size:12px;letter-spacing:.02em;margin-right:2px}
 .ce-header .ce-sel{min-width:0;width:170px}
 .ce-header .ce-path{width:270px;min-width:120px}
@@ -265,6 +286,74 @@ const CSS = `
 .ce-histhead{display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:var(--ui-text-secondary)}
 .ce-histby{font-weight:600;color:var(--ui-text-primary)}
 .ce-histchg{color:var(--ui-text-secondary);word-break:break-all}
+/* ---- ヘッダー: 台本・元動画・作業先（ラベル付きフィールド） ---- */
+.ce-header .ce-title{flex:0 0 auto;padding-top:4px}
+.ce-fields{display:flex;flex-direction:column;gap:8px;flex:1 1 360px;min-width:0;max-width:100%}
+.ce-root:not(.is-ultra) .ce-fields{flex-direction:row;flex-wrap:wrap;align-items:flex-start;gap:8px 12px}
+.ce-field{display:flex;flex-direction:column;gap:4px;min-width:0;max-width:100%}
+.ce-root:not(.is-ultra) .ce-field-script{flex:0 1 240px;min-width:120px}
+.ce-root:not(.is-ultra) .ce-field-video{flex:1 1 220px;min-width:150px}
+.ce-root:not(.is-ultra) .ce-field-pdir{flex:0 1 200px;min-width:96px}
+.ce-root.is-ultra .ce-field{width:100%}
+.ce-lbl{font-size:12px;color:var(--ui-text-secondary);line-height:1.2}
+.ce-field-script .ce-sel{width:100%;min-width:0}
+.ce-root.is-ultra .ce-field-script .ce-sel{width:100%;flex:1 1 auto}
+.ce-sel-sep{height:1px;margin:4px 0;background:var(--border)}
+.ce-vbtn{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;width:100%;height:28px;padding:0 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--foreground);font-size:13px;text-align:left;cursor:pointer}
+.ce-vbtn:hover{border-color:var(--ui-accent)}
+.ce-vbtn:focus-visible,.ce-pdir-toggle:focus-visible,.ce-vrow:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.ce-vbtn.is-warn{border-color:var(--ui-yellow)}
+.ce-vbtn.is-empty .ce-vname{color:var(--ui-text-secondary)}
+.ce-vname{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.ce-vchange{flex:0 0 auto;font-size:12px;color:var(--ui-accent)}
+.ce-vnote{font-size:12px;color:var(--ui-text-secondary);line-height:1.25;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.ce-vnote.is-warn{color:var(--ui-yellow)}
+.ce-pdir-toggle{border:none;background:transparent;padding:4px 0;cursor:pointer;text-align:left;font:inherit;font-size:12px;color:var(--ui-text-secondary)}
+.ce-pdir-box{display:flex;flex-direction:column;gap:4px;min-width:0;max-width:100%}
+.ce-pdirfull{font-size:11px;color:var(--ui-text-secondary);word-break:break-all;line-height:1.3}
+.ce-pdir-why{font-size:12px;color:var(--ui-yellow);line-height:1.3}
+.ce-header.is-ultra .ce-pdirfull{display:none}
+/* ---- 動画ピッカー ---- */
+.ce-picker-overlay{position:absolute;inset:0;z-index:45;display:flex;flex-direction:column;background:var(--ui-bg-primary);overflow:hidden}
+.ce-picker{display:flex;flex-direction:column;gap:8px;min-height:0;min-width:0;width:100%;height:100%;padding:8px;color:var(--foreground);font-size:13px;overflow:hidden}
+.ce-picker.is-dialog{height:min(560px,80vh);max-height:80vh}
+.ce-picker-dialog{width:min(960px,calc(100vw - 32px));max-width:960px!important;padding:12px!important}
+.ce-vsearch{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:none;min-width:0}
+.ce-vsearchfield{flex:1 1 160px;min-width:0}
+.ce-vtabs{display:flex;gap:4px;flex:none}
+.ce-vinline-prev{flex:none;min-height:0}
+.ce-picker.is-inline .ce-vstage{height:150px}
+.ce-picker.is-inline .ce-vlist{flex:1 1 auto;min-height:120px}
+.ce-vsplit{display:flex;gap:12px;min-height:0;min-width:0;flex:1 1 auto}
+.ce-vleft{display:flex;flex-direction:column;flex:1 1 46%;min-width:0;min-height:0}
+.ce-vleft .ce-vlist{flex:1 1 auto;min-height:0;height:100%}
+.ce-vright{display:flex;flex-direction:column;flex:1 1 54%;min-width:0;min-height:0}
+.ce-vlist{min-height:0;overflow:hidden}
+.ce-vlistwrap{height:100%;min-height:0;overflow-y:auto}
+.ce-vlistbox{display:flex;flex-direction:column}
+.ce-vrow{display:flex;align-items:center;gap:8px;height:60px;padding:8px;border-radius:6px;cursor:pointer;min-width:0;border:1px solid transparent}
+.ce-vrow:hover{background:var(--ui-row-hover-background)}
+.ce-vrow.is-selected{background:var(--ui-row-active-background);border-color:var(--ui-accent)}
+.ce-vrow.is-focused{box-shadow:inset 0 0 0 1px var(--ui-accent)}
+.ce-vthumb{flex:0 0 auto;border-radius:4px;object-fit:cover;background:var(--ui-bg-tertiary);display:flex;align-items:center;justify-content:center;color:var(--ui-text-secondary)}
+.ce-vthumb.is-empty{opacity:.35}
+.ce-vbody{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ce-vname{font-size:13px;color:var(--foreground);line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-all}
+.ce-vmeta{font-size:12px;color:var(--ui-text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ce-vcheck{flex:0 0 auto;color:var(--ui-accent)}
+.ce-vprev{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0}
+.ce-vprev.is-empty{flex:1 1 auto;align-items:center;justify-content:center;color:var(--ui-text-secondary);font-size:12px;border:1px dashed var(--border);border-radius:8px;padding:12px;text-align:center}
+.ce-vstage{position:relative;display:flex;align-items:center;justify-content:center;background:var(--ui-bg-tertiary);border-radius:6px;overflow:hidden;min-height:0;flex:1 1 auto}
+.ce-vstage video{display:block;width:100%;height:100%;max-height:100%;object-fit:contain;background:var(--ui-bg-tertiary)}
+.ce-vpreverr{position:absolute;left:8px;right:8px;bottom:8px;padding:6px 8px;border-radius:6px;background:var(--card);color:var(--ui-yellow);font-size:12px;text-align:center}
+.ce-vprevctl{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:none;min-width:0}
+.ce-vrange{flex:1 1 100px;min-width:60px}
+.ce-vtime{font-size:12px;color:var(--ui-text-secondary);font-variant-numeric:tabular-nums}
+.ce-vprevinfo{font-size:12px;color:var(--ui-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ce-vnotice{display:flex;flex-direction:column;align-items:center;gap:8px;padding:16px;color:var(--ui-text-secondary);font-size:13px;text-align:center}
+.ce-vfoot{display:flex;align-items:center;gap:8px;flex:none;min-width:0;padding-top:4px;border-top:1px solid var(--border)}
+.ce-vpickinfo{font-size:12px;color:var(--ui-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}
+
 `
 
 /* ------------------------------------------------------------------ 純粋関数
@@ -1173,6 +1262,17 @@ export const __internals = {
   mediaUrl,
   NEW_SCRIPT_SENTINEL,
   scriptNameSlug,
+  pickerModeForWidth,
+  thumbAtFor,
+  thumbUrl,
+  videoStreamUrl,
+  filterVideoChoices,
+  orderScriptsByRecent,
+  videoBindingInfo,
+  baseName,
+  folderName,
+  fmtMtime,
+  canOpenDraft,
   NARROW_W,
   layoutMode,
   narrowInspectorHeight,
@@ -1225,6 +1325,696 @@ function useElementSize(ref) {
   return size
 }
 
+/* ------------------------------------------------------------------ 素材ブラウザ（動画ピッカー）補助 */
+
+/** パス末尾のファイル名。 */
+function baseName(path) {
+  return String(path || '').split(/[\\/]/).filter(Boolean).pop() || ''
+}
+
+/** パス末尾のディレクトリ名（フォルダ名表示用）。 */
+function folderName(path) {
+  const parts = String(path || '').split(/[\\/]/).filter(Boolean)
+  return parts.length >= 2 ? parts[parts.length - 2] : ''
+}
+
+/** mtime（秒）→ YYYY-MM-DD（更新日表示用）。 */
+function fmtMtime(mtime) {
+  const n = Number(mtime)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  try {
+    return new Date(n * 1000).toISOString().slice(0, 10)
+  } catch (e) {
+    return ''
+  }
+}
+
+/** サムネイルの 1 回目 at: 既定 5 秒、短尺（<=10 秒）は尺の中央。 */
+function thumbAtFor(duration) {
+  const d = Number(duration)
+  if (Number.isFinite(d) && d > 0 && d <= THUMB_AT_SHORT_MAX) return Math.max(0, d / 2)
+  return THUMB_AT_FIRST
+}
+
+/** サムネイル URL（media_base の plugins API ベース／エディタ直 URL の両対応）。 */
+function thumbUrl(base, path, at) {
+  const u = mediaUrl(base, '/thumb')
+  if (!u) return ''
+  return `${u}?path=${encodeURIComponent(String(path || ''))}&at=${Number(at).toFixed(3)}`
+}
+
+/** 動画ストリーム URL（プレビュー用）。 */
+function videoStreamUrl(base, path) {
+  const u = mediaUrl(base, '/media')
+  if (!u) return ''
+  return `${u}?path=${encodeURIComponent(String(path || ''))}`
+}
+
+/** url から ffmpeg 相当のパラメータを外したパス（テスト用には使わない）。 */
+
+function readStringList(ctx, key) {
+  try {
+    const v = ctx && ctx.storage ? ctx.storage.get(key, null) : null
+    if (Array.isArray(v)) return v.filter((x) => typeof x === 'string' && x)
+    return []
+  } catch (e) {
+    return []
+  }
+}
+
+function pushStringList(ctx, key, value, limit) {
+  const v = String(value || '')
+  if (!v) return
+  const cur = readStringList(ctx, key).filter((x) => x !== v)
+  cur.unshift(v)
+  try {
+    if (ctx && ctx.storage) ctx.storage.set(key, cur.slice(0, limit || RECENT_LIMIT))
+  } catch (e) {
+    /* noop */
+  }
+}
+
+/** 最近使った動画（実際に開いたプロジェクトから記録）。 */
+function readRecentVideos(ctx) {
+  return readStringList(ctx, RECENT_VIDEOS_KEY)
+}
+function rememberRecentVideo(ctx, path) {
+  pushStringList(ctx, RECENT_VIDEOS_KEY, path, RECENT_LIMIT)
+}
+
+/** 最近開いた台本（台本プルダウンの先頭に並べる）。 */
+function readRecentScripts(ctx) {
+  return readStringList(ctx, RECENT_SCRIPTS_KEY)
+}
+function rememberRecentScript(ctx, path) {
+  pushStringList(ctx, RECENT_SCRIPTS_KEY, path, RECENT_LIMIT)
+}
+
+/** 台本一覧を「最近開いた台本が先頭」に並べ替える（残りはサーバ順）。 */
+function orderScriptsByRecent(scripts, recent) {
+  const list = (scripts || []).filter((x) => x && x.path)
+  const rec = Array.isArray(recent) ? recent : []
+  const rank = new Map(rec.map((p, i) => [p, i]))
+  const head = list
+    .filter((x) => rank.has(x.path))
+    .sort((a, b) => rank.get(a.path) - rank.get(b.path))
+  const tail = list.filter((x) => !rank.has(x.path))
+  return head.concat(tail)
+}
+
+/** 動画候補の絞り込み（query・all/recent）と更新日新順ソート。 */
+function filterVideoChoices(videos, opts) {
+  const o = opts || {}
+  const q = String(o.query || '').trim().toLowerCase()
+  const mode = o.mode === 'recent' ? 'recent' : 'all'
+  const recentSet = new Set(Array.isArray(o.recent) ? o.recent : [])
+  return (videos || [])
+    .filter((m) => m && typeof m.path === 'string')
+    .filter((m) => (mode === 'recent' ? recentSet.has(m.path) : true))
+    .filter((m) => {
+      if (!q) return true
+      return (
+        String(m.name || '').toLowerCase().includes(q) ||
+        String(m.path || '').toLowerCase().includes(q)
+      )
+    })
+    .slice()
+    .sort((a, b) => Number(b.mtime || 0) - Number(a.mtime || 0))
+}
+
+/** 現在の下書きの動画紐付け状態（補助行の文言）。 */
+function videoBindingInfo(sel, script, media) {
+  const meta = script ? scriptMeta(script) : {}
+  const metaVid = typeof meta.source_video === 'string' ? meta.source_video : ''
+  const inMedia = (p) => Boolean(p) && (media || []).some((m) => m && m.path === p)
+  const current = (sel && sel.source_video) || ''
+  if (metaVid && !inMedia(metaVid)) {
+    return {
+      state: 'missing',
+      label: '台本に紐づく動画が見つかりません。元動画を選び直してください',
+    }
+  }
+  if (!current) return { state: 'none', label: '元動画を選んでください' }
+  if (metaVid && current === metaVid) return { state: 'meta', label: '台本に紐づく動画' }
+  return { state: 'manual', label: '今回選んだ動画' }
+}
+
+/** パネル実効幅からピッカーの表示モード（<760px: パネル内インライン / >=760px: Dialog）。 */
+function pickerModeForWidth(width) {
+  const w = Number(width) || 0
+  return w > 0 && w < PICKER_SPLIT_W ? 'inline' : 'dialog'
+}
+
+/** 下書き（draft）が編集対象として開けるか（script/video/project_dir が揃っている）。 */
+function canOpenDraft(sel) {
+  return Boolean(sel && sel.script_path && sel.project_dir && sel.source_video)
+}
+
+/** サムネイル同時取得のスロット（同時 2 件まで）。 */
+const thumbSlots = { active: 0, queue: [] }
+
+/** サムネイル 1 枚。visible のときだけ遅延取得し、同時 2 件に制限。失敗時は動画アイコン。 */
+function VideoThumb({ base, path, at, width, height, visible }) {
+  const [state, setState] = useState('idle') // idle | loading | ok | failed
+  const [src, setSrc] = useState('')
+  const w = width || PICKER_THUMB_W
+  const h = height || PICKER_THUMB_H
+  useEffect(() => {
+    if (!visible || state === 'ok' || state === 'failed' || state === 'loading') return undefined
+    let alive = true
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      thumbSlots.active = Math.max(0, thumbSlots.active - 1)
+      const next = thumbSlots.queue.shift()
+      if (next) next()
+    }
+    const start = () => {
+      if (!alive) {
+        release()
+        return
+      }
+      setState('loading')
+      try {
+        const img = new window.Image()
+        img.onload = () => {
+          release()
+          if (!alive) return
+          setSrc(img.src)
+          setState('ok')
+        }
+        img.onerror = () => {
+          release()
+          if (alive) setState('failed')
+        }
+        img.src = thumbUrl(base, path, at)
+      } catch (e) {
+        release()
+        if (alive) setState('failed')
+      }
+    }
+    if (thumbSlots.active < 2) {
+      thumbSlots.active += 1
+      start()
+    } else {
+      thumbSlots.queue.push(start)
+    }
+    return () => {
+      alive = false
+      release()
+      const i = thumbSlots.queue.indexOf(start)
+      if (i >= 0) thumbSlots.queue.splice(i, 1)
+    }
+  }, [visible, state, base, path, at])
+  if (!visible) {
+    return jsx('div', { className: 'ce-vthumb is-empty', style: { width: w + 'px', height: h + 'px' } }, 'ph')
+  }
+  if (state === 'ok' && src) {
+    return jsx('img', { className: 'ce-vthumb', src, width: w, height: h, alt: '', draggable: false }, 'img')
+  }
+  return jsx(
+    'div',
+    { className: 'ce-vthumb is-icon', style: { width: w + 'px', height: h + 'px' } },
+    jsx(Codicon, { name: 'film', size: '0.9rem' }, 'ic')
+  )
+}
+
+/** 動画ピッカー本体（一覧・検索・プレビュー・10 秒試聴・確定）。inline はパネル内、dialog は Dialog 内。 */
+function VideoPicker({
+  ctx,
+  mediaBase,
+  videos,
+  loading,
+  error,
+  initialVideo,
+  recentVideos,
+  onRetry,
+  onPick,
+  onCancel,
+  inline,
+}) {
+  const [query, setQuery] = useState('')
+  const [filterMode, setFilterMode] = useState('all') // all | recent
+  const [selectedPath, setSelectedPath] = useState(initialVideo || '')
+  const [focusIndex, setFocusIndex] = useState(-1)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportH, setViewportH] = useState(300)
+  const [previewCollapsed, setPreviewCollapsed] = useState(false)
+  const [playing, setPlaying] = useState(false)
+  const [muted, setMuted] = useState(true) // 初期は無音（音声は明示操作）
+  const [previewTime, setPreviewTime] = useState(0)
+  const [previewErr, setPreviewErr] = useState(false)
+  const searchRef = useRef(null)
+  const listWrapRef = useRef(null)
+  const itemRefs = useRef(new Map())
+  const videoRef = useRef(null)
+  const timerRef = useRef(null)
+  const selectedPathRef = useRef(selectedPath)
+  selectedPathRef.current = selectedPath
+
+  const recentKey = (recentVideos || []).join('\u0000')
+  const list = useMemo(
+    () => filterVideoChoices(videos, { query, mode: filterMode, recent: recentVideos }),
+    [videos, query, filterMode, recentKey]
+  )
+  const selected =
+    (videos || []).find((m) => m && m.path === selectedPath) ||
+    (list || []).find((m) => m && m.path === selectedPath) ||
+    null
+
+  const stopTimer = () => {
+    if (timerRef.current) {
+      try {
+        timerRef.current()
+      } catch (e) {
+        /* noop */
+      }
+      timerRef.current = null
+    }
+  }
+  const stopPreview = (release) => {
+    stopTimer()
+    const v = videoRef.current
+    if (v) {
+      try {
+        v.pause()
+      } catch (e) {
+        /* noop */
+      }
+      if (release) {
+        try {
+          v.removeAttribute('src')
+          if (typeof v.load === 'function') v.load()
+        } catch (e) {
+          /* noop */
+        }
+      }
+    }
+    setPlaying(false)
+  }
+
+  // 開いたら検索にフォーカス
+  useEffect(() => {
+    const el = searchRef.current
+    if (el && typeof el.focus === 'function') {
+      try {
+        el.focus()
+      } catch (e) {
+        /* noop */
+      }
+    }
+    return () => {
+      stopPreview(true)
+    }
+  }, [])
+
+  // 一覧ビューポートの高さを実測（ResizeObserver）
+  useEffect(() => {
+    const el = listWrapRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(() => {
+      const h = el.clientHeight || 0
+      if (h > 0) setViewportH(h)
+    })
+    try {
+      ro.observe(el)
+    } catch (e) {
+      /* noop */
+    }
+    return () => {
+      try {
+        ro.disconnect()
+      } catch (e) {
+        /* noop */
+      }
+    }
+  }, [])
+
+  // 候補を選ぶ（再生はしない・候補変更で再生停止＋ソース解放）
+  const selectCandidate = (path, index) => {
+    if (selectedPathRef.current !== path) {
+      stopPreview(true)
+      setMuted(true)
+      setPreviewErr(false)
+      setPreviewTime(0)
+    }
+    setSelectedPath(path)
+    if (typeof index === 'number' && index >= 0) setFocusIndex(index)
+  }
+
+  const scrollForIndex = (i) => {
+    const rowTop = i * PICKER_ROW_H
+    const rowBottom = rowTop + PICKER_ROW_H
+    let next = scrollTop
+    if (rowTop < scrollTop) next = rowTop
+    else if (rowBottom > scrollTop + viewportH) next = Math.max(0, rowBottom - viewportH)
+    if (next !== scrollTop) setScrollTop(next)
+    return next
+  }
+
+  const focusFromSearch = () => {
+    if (!list.length) return
+    const selIdx = list.findIndex((m) => m.path === selectedPathRef.current)
+    const i = selIdx >= 0 ? selIdx : 0
+    setFocusIndex(i)
+    setScrollTop((prev) => {
+      const rowTop = i * PICKER_ROW_H
+      const rowBottom = rowTop + PICKER_ROW_H
+      if (rowTop < prev) return rowTop
+      if (rowBottom > prev + viewportH) return Math.max(0, rowBottom - viewportH)
+      return prev
+    })
+  }
+
+  const moveFocus = (delta) => {
+    const n = list.length
+    if (!n) return
+    const i =
+      focusIndex < 0
+        ? delta > 0
+          ? 0
+          : n - 1
+        : Math.max(0, Math.min(n - 1, focusIndex + delta))
+    setFocusIndex(i)
+    setScrollTop((prev) => {
+      const rowTop = i * PICKER_ROW_H
+      const rowBottom = rowTop + PICKER_ROW_H
+      if (rowTop < prev) return rowTop
+      if (rowBottom > prev + viewportH) return Math.max(0, rowBottom - viewportH)
+      return prev
+    })
+  }
+
+  // フォーカス対象行を DOM に保持しフォーカスする
+  useEffect(() => {
+    if (focusIndex < 0) return
+    const el = itemRefs.current.get(focusIndex)
+    if (el && typeof el.focus === 'function') {
+      try {
+        el.focus()
+      } catch (e) {
+        /* noop */
+      }
+    }
+  }, [focusIndex, scrollTop, list.length])
+
+  const startTrial = () => {
+    const v = videoRef.current
+    if (!v || !selected) return
+    if (playing) {
+      stopPreview(false)
+      return
+    }
+    setPreviewErr(false)
+    try {
+      v.muted = true
+      setMuted(true)
+      try {
+        v.currentTime = 0
+      } catch (e) {
+        /* noop */
+      }
+      const p = v.play()
+      if (p && typeof p.catch === 'function') p.catch(() => setPreviewErr(true))
+      setPlaying(true)
+      stopTimer()
+      if (ctx && typeof ctx.setTimeout === 'function') {
+        timerRef.current = ctx.setTimeout(() => {
+          timerRef.current = null
+          stopPreview(false)
+        }, PICKER_TRIAL_MS)
+      }
+    } catch (e) {
+      setPreviewErr(true)
+    }
+  }
+
+  const toggleMuted = () => {
+    const v = videoRef.current
+    const next = !muted
+    setMuted(next)
+    if (v) {
+      try {
+        v.muted = next
+      } catch (e) {
+        /* noop */
+      }
+    }
+  }
+
+  const rows = useMemo(() => {
+    const total = list.length
+    const firstVisible = Math.max(0, Math.floor(scrollTop / PICKER_ROW_H))
+    const visibleCount = Math.max(1, Math.ceil(viewportH / PICKER_ROW_H))
+    let start = Math.max(0, Math.min(total, firstVisible - 1))
+    let end = Math.min(total, firstVisible + visibleCount + 2)
+    if (focusIndex >= 0 && total > 0) {
+      if (focusIndex < start) start = focusIndex
+      if (focusIndex >= end) end = Math.min(total, focusIndex + 1)
+    }
+    return { total, start, end, firstVisible, visibleCount }
+  }, [list, scrollTop, viewportH, focusIndex])
+
+  const visibleFrom = rows.firstVisible - 1
+  const visibleTo = rows.firstVisible + rows.visibleCount + 1
+
+  const onPickerKeyDown = (e) => {
+    // ピッカー内のキーはエディタの再生・削除等へ伝播させない
+    e.stopPropagation()
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      onCancel()
+      return
+    }
+    const tag = String((e.target && e.target.tagName) || '').toLowerCase()
+    const inSearch = tag === 'input'
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      if (inSearch) {
+        // 検索から ↓: 現在の候補（無ければ先頭）へフォーカスを移す
+        focusFromSearch()
+      } else {
+        moveFocus(focusIndex < 0 ? 1 : 1)
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      if (focusIndex >= 0) moveFocus(-1)
+    } else if (e.key === 'Home' && !inSearch) {
+      e.preventDefault()
+      setFocusIndex(0)
+    } else if (e.key === 'End' && !inSearch) {
+      e.preventDefault()
+      if (list.length) {
+        setFocusIndex(list.length - 1)
+        setScrollTop(Math.max(0, list.length * PICKER_ROW_H - viewportH))
+      }
+    } else if ((e.key === 'Enter' || e.key === ' ') && !inSearch && focusIndex >= 0 && list[focusIndex]) {
+      e.preventDefault()
+      selectCandidate(list[focusIndex].path, focusIndex)
+    }
+  }
+
+  const rowEls = []
+  for (let i = rows.start; i < rows.end; i++) {
+    const m = list[i]
+    const active = m.path === selectedPath
+    const focused = i === focusIndex
+    rowEls.push(
+      jsxs('div', {
+          id: 'ce-vrow-' + i,
+          'data-path': m.path,
+          role: 'option',
+          'aria-selected': active,
+          tabIndex: focused ? 0 : -1,
+          className: 'ce-vrow' + (active ? ' is-selected' : '') + (focused ? ' is-focused' : ''),
+          style: { height: PICKER_ROW_H + 'px' },
+          ref: (el) => {
+            if (el) itemRefs.current.set(i, el)
+            else itemRefs.current.delete(i)
+          },
+          onClick: () => selectCandidate(m.path, i), children: [
+          jsx(VideoThumb, {
+            base: mediaBase,
+            path: m.path,
+            at: thumbAtFor(m.duration || 0),
+            width: PICKER_THUMB_W,
+            height: PICKER_THUMB_H,
+            visible: i >= visibleFrom && i <= visibleTo,
+          }, 'thumb'),
+          jsxs(
+            'div',
+            { className: 'ce-vbody', children: [
+              jsx('div', { className: 'ce-vname', children: m.name || baseName(m.path) }),
+              jsx('div', {
+                className: 'ce-vmeta',
+                children: [folderName(m.path), fmtMtime(m.mtime), m.duration ? `${Math.round(Number(m.duration))}秒` : '']
+                  .filter(Boolean)
+                  .join(' ・ '),
+              }),
+            ] },
+            'body'
+          ),
+          active ? jsx(Codicon, { name: 'check', size: '0.875rem', className: 'ce-vcheck' }, 'check') : null,
+        ] }, 'row-' + m.path)
+    )
+  }
+
+  const previewNode = selected
+    ? jsxs('div', { className: 'ce-vprev', children: [
+          previewCollapsed
+            ? null
+            : jsxs(
+                'div',
+                { className: 'ce-vstage', children: [
+                  jsx(
+                    'video',
+                    {
+                      ref: videoRef,
+                      src: videoStreamUrl(mediaBase, selected.path) || undefined,
+                      playsInline: true,
+                      muted: muted,
+                      onTimeUpdate: (e) => {
+                        setPreviewTime(Number(e.target.currentTime || 0))
+                      },
+                      onEnded: () => setPlaying(false),
+                      onError: () => {
+                        setPreviewErr(true)
+                        setPlaying(false)
+                      },
+                    },
+                    'video'
+                  ),
+                  previewErr
+                    ? jsx('div', { className: 'ce-vpreverr', role: 'alert', children: 'この動画はプレビューできません（採用はできます）' }, 'err')
+                    : null,
+                ] }),
+          jsxs(
+            'div',
+            { className: 'ce-vprevctl', children: [
+              jsx(Button, { size: 'xs', variant: 'secondary', disabled: previewErr, onClick: startTrial, children: playing ? '停止' : '10秒試聴' }, 'trial'),
+              jsx(Button, { size: 'xs', variant: 'ghost', onClick: toggleMuted, children: muted ? '音声を出す' : '無音に戻す' }, 'mute'),
+              jsx('input', {
+                type: 'range',
+                className: 'ce-vrange',
+                min: 0,
+                max: 100,
+                step: 0.1,
+                value: Math.max(0, Math.min(100, previewTime)),
+                'aria-label': '試聴位置',
+                onChange: (e) => {
+                  const v = videoRef.current
+                  const next = Number(e.target.value)
+                  setPreviewTime(next)
+                  if (v) {
+                    try {
+                      v.currentTime = next
+                    } catch (err) {
+                      /* noop */
+                    }
+                  }
+                },
+              }, 'seek'),
+              jsx('span', { className: 'ce-vtime', children: `${Number(previewTime).toFixed(1)}s` }, 'time'),
+              jsx(Button, { size: 'xs', variant: 'ghost', onClick: () => setPreviewCollapsed((c) => !c), children: previewCollapsed ? 'プレビューを開く' : 'プレビューをたたむ' }, 'collapse'),
+            ] },
+            'ctl'
+          ),
+          jsx('div', { className: 'ce-vprevinfo', children: selected.name || baseName(selected.path) }, 'info')
+        ] })
+    : jsx('div', { className: 'ce-vprev is-empty', children: '動画を選ぶとプレビューが表示されます' }, 'empty')
+
+  const listArea = loading
+    ? jsx('div', { className: 'ce-vnotice', children: '動画一覧を読み込み中…' }, 'loading')
+    : error
+      ? jsxs('div', { className: 'ce-vnotice', children: [
+          jsx('div', { children: '動画一覧を読み込めませんでした' }),
+          jsx(Button, { size: 'xs', variant: 'secondary', onClick: onRetry, children: '再試行' }, 'retry'),
+        ] }, 'error')
+      : !(videos || []).length
+        ? jsx('div', { className: 'ce-vnotice', children: '動画が見つかりません' }, 'empty')
+        : !list.length
+          ? jsxs('div', { className: 'ce-vnotice', children: [
+              jsx('div', { children: '検索条件に合う動画がありません' }),
+              jsx(Button, { size: 'xs', variant: 'secondary', onClick: () => { setQuery(''); setFilterMode('all') }, children: '検索をクリア' }, 'clear'),
+            ] }, 'noresult')
+          : jsxs('div', { className: 'ce-vlistwrap', ref: listWrapRef, onScroll: (e) => setScrollTop(Number(e.target.scrollTop || 0)), children: [
+              rows.start > 0 ? jsx('div', { style: { height: rows.start * PICKER_ROW_H + 'px' } }, 'sp-top') : null,
+              jsx('div', { className: 'ce-vlistbox', role: 'listbox', 'aria-label': '動画候補', children: rowEls }, 'rows'),
+              rows.end < rows.total ? jsx('div', { style: { height: (rows.total - rows.end) * PICKER_ROW_H + 'px' } }, 'sp-bot') : null,
+            ] })
+
+  const searchBar = jsxs('div', { className: 'ce-vsearch', children: [
+      inline
+        ? jsx(Button, { size: 'xs', variant: 'ghost', onClick: onCancel, children: '← 戻る' }, 'back')
+        : null,
+      jsx(
+        SearchField,
+        {
+          value: query,
+          onChange: (v) => {
+            setQuery(v)
+            setFocusIndex(-1)
+            setScrollTop(0)
+          },
+          placeholder: '動画を検索（名前・パス）',
+          'aria-label': '動画を検索',
+          inputRef: searchRef,
+          escapeClears: false,
+          containerClassName: 'ce-vsearchfield',
+          onKeyDown: (e) => {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              focusFromSearch()
+            } else if (e.key === 'Enter' && focusIndex >= 0 && list[focusIndex]) {
+              e.preventDefault()
+              selectCandidate(list[focusIndex].path, focusIndex)
+            }
+          },
+        },
+        'search'
+      ),
+      jsxs('div', { className: 'ce-vtabs', children: [
+        jsx(Button, {
+          size: 'xs',
+          variant: filterMode === 'all' ? 'primary' : 'ghost',
+          onClick: () => { setFilterMode('all'); setFocusIndex(-1) },
+          children: 'すべて',
+        }, 'all'),
+        jsx(Button, {
+          size: 'xs',
+          variant: filterMode === 'recent' ? 'primary' : 'ghost',
+          onClick: () => { setFilterMode('recent'); setFocusIndex(-1) },
+          children: '最近使った動画',
+        }, 'recent'),
+      ] }, 'tabs')
+    ] })
+
+  const footer = jsxs('div', { className: 'ce-vfoot', children: [
+      jsx('span', { className: 'ce-vpickinfo', children: selected ? selected.name || baseName(selected.path) : '未選択' }, 'sel'),
+      jsx('span', { className: 'ce-grow' }, 'grow'),
+      jsx(Button, { size: 'xs', variant: 'ghost', onClick: onCancel, children: inline ? 'キャンセル' : 'キャンセル' }, 'cancel'),
+      jsx(Button, { size: 'xs', variant: 'primary', disabled: !selected, onClick: () => selected && onPick(selected), children: 'この動画を使う' }, 'ok'),
+    ] })
+
+  const body = inline
+    ? jsxs('div', { className: 'ce-picker is-inline', role: 'region', 'aria-label': '元動画を選ぶ', onKeyDown: onPickerKeyDown, children: [
+          searchBar,
+          jsx('div', { className: 'ce-vinline-prev', children: previewNode }, 'prev'),
+          jsx(ScrollArea, { className: 'ce-vlist', children: listArea }, 'list'),
+          footer,
+        ] })
+    : jsxs('div', { className: 'ce-picker is-dialog', role: 'region', 'aria-label': '元動画を選ぶ', onKeyDown: onPickerKeyDown, children: [
+          searchBar,
+          jsxs('div', { className: 'ce-vsplit', children: [
+            jsx('div', { className: 'ce-vleft', children: jsx(ScrollArea, { className: 'ce-vlist', children: listArea }, 'list') }, 'left'),
+            jsx('div', { className: 'ce-vright', children: previewNode }, 'right'),
+          ] }, 'split'),
+          footer,
+        ] })
+  return body
+}
+
 function EditorPage({ ctx }) {
   /* ---------- インスタンス識別（キー操作の調停用） ---------- */
   const instanceIdRef = useRef('ce-' + Math.random().toString(36).slice(2))
@@ -1253,22 +2043,43 @@ function EditorPage({ ctx }) {
   const mediaBase = mediaBaseFromInfo(info)
 
   /* ---------- 選択（台本・作業ディレクトリ・元動画） ---------- */
+  // sel = 下書き（draft）: 候補選択。候補を選んでも /project は呼ばない（「編集対象を開く」で適用）
   const [sel, setSel] = useState({ script_path: '', project_dir: '', source_video: '' })
+  // applied = 実際に開いている編集対象（/project はこちらを使う）
+  const [applied, setApplied] = useState({ script_path: '', project_dir: '', source_video: '' })
+  const appliedRef = useRef(applied)
+  appliedRef.current = applied
   const [selInit, setSelInit] = useState(false)
   // 新規台本作成モーダル: null | {name, error, busy}
   const [newScript, setNewScript] = useState(null)
   const [reloadNonce, setReloadNonce] = useState(0)
+  // 動画ピッカー（下書きの元動画を選ぶ・確定は下書き反映のみ）
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const pickerOpenRef = useRef(false)
+  pickerOpenRef.current = pickerOpen
+  // 作業先（project_dir）の折りたたみ（問題がある時は自動で開く）
+  const [pdirOpen, setPdirOpen] = useState(false)
+  // 未保存の変更があるときに「編集対象を開く」で出す確認: null | {error}
+  const [pendingOpen, setPendingOpen] = useState(null)
+  const [openBusy, setOpenBusy] = useState(false)
+  const modalOpenRef = useRef(false)
+  modalOpenRef.current = Boolean(newScript || pendingOpen)
 
   useEffect(() => {
     if (selInit || !projectsQ.data || !infoQ.data) return
-    setSel(pickInitialSelection(projectsQ.data, infoQ.data, readLastProject(ctx)))
+    const picked = pickInitialSelection(projectsQ.data, infoQ.data, readLastProject(ctx))
+    setSel(picked)
+    if (canOpenDraft(picked)) setApplied(picked) // 起動時は従来どおり自動で開く
     setSelInit(true)
   }, [projectsQ.data, infoQ.data, selInit])
 
-  // 選択を記憶（次回は同じ台本・動画で開く）。ユーザーが選択を変えたときも上書きする
+  // 開いた編集対象を記憶（次回は同じ台本・動画で開く）。最近使った動画・台本もここから記録する
   useEffect(() => {
-    if (selInit && sel.script_path && sel.project_dir && sel.source_video) writeLastProject(ctx, sel)
-  }, [selInit, sel.script_path, sel.project_dir, sel.source_video])
+    if (!canOpenDraft(applied)) return
+    writeLastProject(ctx, applied)
+    rememberRecentVideo(ctx, applied.source_video)
+    rememberRecentScript(ctx, applied.script_path)
+  }, [applied.script_path, applied.project_dir, applied.source_video])
 
   // ＋ 新規台本を作成: 名前を検証 → POST /new_script → 一覧を再取得して新しい台本を選択（動画は現在のものを引き継ぐ）
   const submitNewScript = () => {
@@ -1299,6 +2110,7 @@ function EditorPage({ ctx }) {
         }
         setNewScript(null)
         setProjectsNonce((n) => n + 1) // 台本一覧を再取得
+        // 新規台本は下書きに選択するだけ（開くのは「編集対象を開く」）
         setSel({
           script_path: res.script_path,
           project_dir: res.project_dir || projectDir,
@@ -1316,19 +2128,57 @@ function EditorPage({ ctx }) {
       })
   }
 
-  const canLoad = Boolean(sel.script_path && sel.project_dir && sel.source_video)
+  const canLoad = canOpenDraft(sel)
+  const canLoadApplied = canOpenDraft(applied)
+  // 下書きを編集対象へ適用する（未保存があれば確認してから）
+  const doApplySelection = (next) => {
+    forceReloadRef.current = true
+    setApplied({ script_path: next.script_path, project_dir: next.project_dir, source_video: next.source_video })
+    setReloadNonce((n) => n + 1)
+  }
+  const requestOpenSelection = () => {
+    if (!canOpenDraft(sel)) return
+    if (sharedDocStore.get().dirty) {
+      setPendingOpen({ error: '' })
+      return
+    }
+    doApplySelection(sel)
+  }
+  const confirmOpen = (mode) => {
+    if (!pendingOpen) return
+    if (mode === 'cancel') {
+      setPendingOpen(null)
+      return
+    }
+    if (mode === 'discard') {
+      setPendingOpen(null)
+      doApplySelection(sel)
+      return
+    }
+    // 保存して開く
+    setOpenBusy(true)
+    Promise.resolve(saveNow(false)).then((ok) => {
+      setOpenBusy(false)
+      if (ok) {
+        setPendingOpen(null)
+        doApplySelection(sel)
+      } else {
+        setPendingOpen((p) => (p ? { ...p, error: '保存できませんでした（保存競合を解消してから再度お試しください）' } : p))
+      }
+    })
+  }
   const projectQ = useQuery({
-    queryKey: ['ce', 'project', sel.script_path, sel.project_dir, sel.source_video, reloadNonce],
+    queryKey: ['ce', 'project', applied.script_path, applied.project_dir, applied.source_video, reloadNonce],
     queryFn: () =>
       ctx.rest(
         '/project?' +
           new URLSearchParams({
-            script_path: sel.script_path,
-            project_dir: sel.project_dir,
-            source_video: sel.source_video,
+            script_path: applied.script_path,
+            project_dir: applied.project_dir,
+            source_video: applied.source_video,
           }).toString()
       ),
-    enabled: canLoad,
+    enabled: canLoadApplied,
     staleTime: Infinity,
     gcTime: 0,
     refetchOnWindowFocus: false,
@@ -1352,7 +2202,7 @@ function EditorPage({ ctx }) {
   useEffect(() => {
     const d = projectQ.data
     if (!d || !d.script) return
-    const serverDoc = docFromProject(d, sel)
+    const serverDoc = docFromProject(d, appliedRef.current)
     const lines = serverDoc.lines
     const force = forceReloadRef.current
     forceReloadRef.current = false
@@ -1367,13 +2217,16 @@ function EditorPage({ ctx }) {
   useEffect(() => {
     if (!doc || !doc.video) return
     const k = docKeyOf(doc)
-    const cur = [sel.script_path, sel.project_dir, sel.source_video].join('|')
+    const a = appliedRef.current
+    const cur = [a.script_path, a.project_dir, a.source_video].join('|')
     if (k && k !== cur) {
-      setSel({
-        script_path: doc.script_path || sel.script_path,
-        project_dir: doc.project_dir || sel.project_dir,
-        source_video: doc.video.path || sel.source_video,
-      })
+      const next = {
+        script_path: doc.script_path || a.script_path,
+        project_dir: doc.project_dir || a.project_dir,
+        source_video: doc.video.path || a.source_video,
+      }
+      setApplied(next)
+      setSel(next)
     }
   }, [st.docKey])
 
@@ -2133,6 +2986,8 @@ function EditorPage({ ctx }) {
 
   useEffect(() => {
     const onKey = (e) => {
+      // ピッカー／モーダル表示中はエディタの再生・削除等のショートカットを発火させない
+      if (pickerOpenRef.current || modalOpenRef.current) return
       // 複数インスタンス時は操作中のものだけがキーを扱う
       if (mountedPages.size > 1 && activePageId && activePageId !== instanceIdRef.current) return
       const t = e.target || {}
@@ -2363,100 +3218,163 @@ function EditorPage({ ctx }) {
     ? listRows.filter((_row, i) => String(lines[i].text || '').toLowerCase().includes(query) || String(i + 1) === query)
     : listRows
 
+  /* ---------- ヘッダー（台本・元動画・作業先） ---------- */
+  const draftScript = scripts.find((x) => x && x.path === sel.script_path) || null
+  const bindingInfo = videoBindingInfo(sel, draftScript, videos)
+  const orderedScripts = orderScriptsByRecent(scripts, readRecentScripts(ctx))
+  const currentVideoName = sel.source_video ? baseName(sel.source_video) : ''
+  const pdirIssue = !sel.project_dir ? '作業ディレクトリが未指定です' : ''
+  const pdirShow = pdirOpen || Boolean(pdirIssue) || bindingInfo.state === 'missing'
+  const pickerMode = pickerModeForWidth(rootSize.w)
+  const pickerNode = pickerOpen
+    ? (key) => jsx(VideoPicker, {
+        ctx,
+        mediaBase,
+        videos,
+        loading: projectsQ.isLoading,
+        error: projectsQ.error,
+        initialVideo: sel.source_video || '',
+        recentVideos: readRecentVideos(ctx),
+        inline: pickerMode === 'inline',
+        onRetry: () => setProjectsNonce((n) => n + 1),
+        onPick: (video) => {
+          // 下書きへ反映するだけ（編集全体の適用は「編集対象を開く」）
+          setSel((x) => ({ ...x, source_video: video.path }))
+          setPickerOpen(false)
+        },
+        onCancel: () => setPickerOpen(false),
+      }, key)
+    : null
+
+  const scriptField = jsxs('div', { className: 'ce-field ce-field-script', children: [
+      jsx('span', { className: 'ce-lbl', children: '台本' }, 'lbl'),
+      scripts.length || projectsQ.data
+        ? jsx(
+            Select,
+            {
+              value: sel.script_path,
+              onValueChange: (v) => {
+                // ＋ 新規台本を作成…（sentinel）はモーダルを開くだけ（選択は変えない＝キャンセルで元に戻る）
+                if (v === NEW_SCRIPT_SENTINEL) {
+                  setNewScript({ name: '', error: '', busy: false })
+                  return
+                }
+                // 台本を選ぶと下書きの動画・作業ディレクトリが台本 meta に追随する（開くのは「編集対象を開く」）
+                const sList = (projectsQ.data && projectsQ.data.scripts) || []
+                const mList = (projectsQ.data && projectsQ.data.media) || []
+                const next = sList.find((x) => x && x.path === v) || null
+                const pd = (infoQ.data && infoQ.data.projects_dir) || (projectsQ.data && projectsQ.data.projects_dir) || ''
+                setSel((x) => (next ? selectionForScript(next, mList, pd, x) : { ...x, script_path: v }))
+              },
+              children: [
+                jsx(SelectTrigger, { className: 'ce-sel', title: '台本JSON', children: jsx(SelectValue, {}) }, 'tr'),
+                jsx(
+                  SelectContent,
+                  {
+                    children: orderedScripts
+                      .map((x) => jsx(SelectItem, { value: x.path, children: x.name }, x.path))
+                      .concat([
+                        jsx('div', { className: 'ce-sel-sep', role: 'separator' }, 'sep'),
+                        jsx(
+                          SelectItem,
+                          { value: NEW_SCRIPT_SENTINEL, children: '＋ 新規台本を作成…' },
+                          'new-script'
+                        ),
+                      ]),
+                  },
+                  'ct'
+                ),
+              ],
+            },
+            'script'
+          )
+        : jsx('span', { className: 'ce-vpickinfo', children: '台本がありません' }, 'none'),
+    ] })
+
+  const videoField = jsxs('div', { className: 'ce-field ce-field-video', children: [
+      jsx('span', { className: 'ce-lbl', children: '元動画' }, 'lbl'),
+      jsxs(
+        'button',
+        {
+          type: 'button',
+          className:
+            'ce-vbtn' + (bindingInfo.state === 'missing' ? ' is-warn' : '') + (bindingInfo.state === 'none' ? ' is-empty' : ''),
+          title: sel.source_video ? `元動画: ${sel.source_video}` : '元動画を選ぶ',
+          onClick: () => setPickerOpen(true),
+          children: [
+            jsx(Codicon, { name: 'film', size: '0.875rem' }, 'ic'),
+            jsx('span', { className: 'ce-vname', children: currentVideoName || '元動画を選ぶ' }, 'name'),
+            jsx('span', { className: 'ce-vchange', children: sel.source_video ? '変更' : '動画を選ぶ' }, 'chg'),
+          ],
+        }
+      ),
+      jsx(
+        'span',
+        {
+          className: 'ce-vnote' + (bindingInfo.state === 'missing' ? ' is-warn' : ''),
+          children: bindingInfo.label,
+        },
+        'note'
+      ),
+    ] })
+
+  const pdirField = jsxs('div', { className: 'ce-field ce-field-pdir' + (pdirShow ? ' is-open' : ''), children: [
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: 'ce-lbl ce-pdir-toggle',
+          'aria-expanded': pdirShow,
+          title: '作業ディレクトリ（voice.wav と lines/ がある場所）を表示／隠す',
+          onClick: () => setPdirOpen((v) => !v),
+          children: `作業先 ${pdirShow ? '▴' : '▾'}`,
+        },
+        'tgl'
+      ),
+      pdirShow
+        ? jsxs(
+            'div',
+            { className: 'ce-pdir-box', children: [
+              jsx(
+                Input,
+                {
+                  className: 'ce-path',
+                  value: sel.project_dir,
+                  placeholder: '作業ディレクトリ',
+                  title: '作業ディレクトリ（voice.wav と lines/ がある場所）',
+                  onChange: (e) => setSel((x) => ({ ...x, project_dir: e.target.value })),
+                },
+                'pdir'
+              ),
+              sel.project_dir
+                ? jsx('span', { className: 'ce-pdirfull', children: sel.project_dir }, 'full')
+                : null,
+              pdirIssue
+                ? jsx('span', { className: 'ce-pdir-why', role: 'alert', children: pdirIssue }, 'why')
+                : null,
+              bindingInfo.state === 'missing'
+                ? jsx('span', {
+                    className: 'ce-pdir-why',
+                    role: 'alert',
+                    children: '元動画が見つかりません。元動画を選び直してください',
+                  }, 'why2')
+                : null,
+            ] })
+        : null,
+    ] })
+
   const headerChildren = [
     jsx('span', { className: 'ce-title', children: 'Cutline' }, 'title'),
-  ]
-  if (scripts.length || projectsQ.data) {
-    headerChildren.push(
-      jsx(
-        Select,
-        {
-          value: sel.script_path,
-          onValueChange: (v) => {
-            // ＋ 新規台本を作成…（sentinel）はモーダルを開くだけ（選択は変えない＝キャンセルで元に戻る）
-            if (v === NEW_SCRIPT_SENTINEL) {
-              setNewScript({ name: '', error: '', busy: false })
-              return
-            }
-            // 台本を選ぶと、その台本の meta.source_video / meta.project_dir に動画・作業ディレクトリが追随する
-            const sList = (projectsQ.data && projectsQ.data.scripts) || []
-            const mList = (projectsQ.data && projectsQ.data.media) || []
-            const next = sList.find((x) => x && x.path === v) || null
-            const pd = (infoQ.data && infoQ.data.projects_dir) || (projectsQ.data && projectsQ.data.projects_dir) || ''
-            setSel((s) => (next ? selectionForScript(next, mList, pd, s) : { ...s, script_path: v }))
-          },
-          children: [
-            jsx(SelectTrigger, { className: 'ce-sel', title: '台本JSON', children: jsx(SelectValue, {}) }, 'tr'),
-            jsx(
-              SelectContent,
-              {
-                children: scripts
-                  .map((s) => jsx(SelectItem, { value: s.path, children: s.name }, s.path))
-                  .concat([
-                    jsx(
-                      SelectItem,
-                      { value: NEW_SCRIPT_SENTINEL, children: '＋ 新規台本を作成…' },
-                      'new-script'
-                    ),
-                  ]),
-              },
-              'ct'
-            ),
-          ],
-        },
-        'script'
-      )
-    )
-  }
-  headerChildren.push(
-    jsx(
-      Input,
-      {
-        className: 'ce-path',
-        value: sel.project_dir,
-        placeholder: '作業ディレクトリ',
-        title: '作業ディレクトリ（voice.wav と lines/ がある場所）',
-        onChange: (e) => setSel((s) => ({ ...s, project_dir: e.target.value })),
-      },
-      'pdir'
-    )
-  )
-  if (videos.length) {
-    headerChildren.push(
-      jsx(
-        Select,
-        {
-          value: sel.source_video,
-          onValueChange: (v) => setSel((s) => ({ ...s, source_video: v })),
-          children: [
-            jsx(SelectTrigger, { className: 'ce-sel', title: '元動画', children: jsx(SelectValue, {}) }, 'tr'),
-            jsx(
-              SelectContent,
-              {
-                children: videos.map((m) =>
-                  jsx(SelectItem, { value: m.path, children: m.name }, m.path)
-                ),
-              },
-              'ct'
-            ),
-          ],
-        },
-        'video'
-      )
-    )
-  }
-  headerChildren.push(
+    jsxs('div', { className: 'ce-fields', children: [scriptField, videoField, pdirField] }, 'fields'),
     jsx(
       Button,
       {
         variant: 'secondary',
         size: 'sm',
-        disabled: !canLoad || projectQ.isFetching,
-        onClick: () => {
-          forceReloadRef.current = true // 明示的な「開く」は共有ドキュメントをサーバー内容で置き換える
-          setReloadNonce((n) => n + 1)
-        },
-        children: '開く',
+        disabled: !canLoad || projectQ.isFetching || openBusy,
+        title: '選んだ台本・元動画・作業先で開く（未保存の変更がある場合は確認します）',
+        onClick: requestOpenSelection,
+        children: '編集対象を開く',
       },
       'open'
     ),
@@ -2530,8 +3448,8 @@ function EditorPage({ ctx }) {
         children: jobId ? 'レンダー中…' : '再レンダー',
       },
       'render'
-    )
-  )
+    ),
+  ]
 
   const inspectorChildren = [
     jsxs(
@@ -3686,6 +4604,92 @@ function EditorPage({ ctx }) {
               ],
             },
             'modal'
+          )
+        : null,
+      pendingOpen
+        ? jsxs(
+            'div',
+            { className: 'ce-modal', role: 'dialog', 'aria-label': '未保存の変更があります', children: [
+              jsxs(
+                'div',
+                {
+                  className: 'ce-modal-card',
+                  children: [
+                    jsx('div', { className: 'ce-modal-title', children: '未保存の変更があります' }, 'pt'),
+                    jsx('div', {
+                      className: 'ce-modal-hint',
+                      children: '編集対象を開く前に、保存するか破棄するかを選んでください',
+                    }, 'ph'),
+                    pendingOpen.error
+                      ? jsx('div', { className: 'ce-note ce-modal-err', role: 'alert', children: pendingOpen.error }, 'pe')
+                      : null,
+                    jsxs(
+                      'div',
+                      {
+                        className: 'ce-modal-actions',
+                        children: [
+                          jsx(Button, {
+                            size: 'xs',
+                            variant: 'ghost',
+                            disabled: openBusy,
+                            onClick: () => confirmOpen('cancel'),
+                            children: 'キャンセル',
+                          }, 'cancel'),
+                          jsx(Button, {
+                            size: 'xs',
+                            variant: 'secondary',
+                            disabled: openBusy,
+                            onClick: () => confirmOpen('discard'),
+                            children: '破棄して開く',
+                          }, 'discard'),
+                          jsx(Button, {
+                            size: 'xs',
+                            variant: 'primary',
+                            disabled: openBusy,
+                            onClick: () => confirmOpen('save'),
+                            children: '保存して開く',
+                          }, 'save'),
+                        ],
+                      },
+                      'pactions'
+                    ),
+                  ],
+                },
+                'pcard'
+              ),
+            ] },
+            'pending-modal'
+          )
+        : null,
+      pickerOpen && pickerMode === 'inline'
+        ? jsx('div', { className: 'ce-picker-overlay', children: pickerNode('picker') }, 'picker-inline')
+        : null,
+      pickerOpen && pickerMode === 'dialog'
+        ? jsxs(
+            Dialog,
+            {
+              open: true,
+              onOpenChange: (o) => {
+                if (!o) setPickerOpen(false)
+              },
+              children: [
+                jsx(DialogContent, {
+                  className: 'ce-picker-dialog',
+                  children: [
+                    jsx(DialogHeader, {
+                      children: [
+                        jsx(DialogTitle, { children: '元動画を選ぶ' }, 'dt'),
+                        jsx(DialogDescription, {
+                          children: 'サムネイルと 10 秒試聴で確認し「この動画を使う」で下書きに反映します。編集対象の切り替えは「編集対象を開く」で行います。',
+                        }, 'dd'),
+                      ],
+                    }, 'dh'),
+                    pickerNode('picker'),
+                  ],
+                }, 'dc'),
+              ],
+            },
+            'picker-dialog-wrap'
           )
         : null,
     ],

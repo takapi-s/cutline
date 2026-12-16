@@ -47,6 +47,18 @@ const dom = new JSDOM(
   { url: 'http://localhost/' }
 )
 const win = dom.window
+// jsdom の media は not implemented なので、再生/停止/ソース解放を記録する簡易スタブにする
+win.HTMLMediaElement.prototype.play = function () {
+  this.dataset.played = '1'
+  this.dataset.paused = '0'
+  return Promise.resolve()
+}
+win.HTMLMediaElement.prototype.pause = function () {
+  this.dataset.paused = '1'
+}
+win.HTMLMediaElement.prototype.load = function () {
+  this.dataset.loaded = String(Number(this.dataset.loaded || 0) + 1)
+}
 globalThis.window = win
 globalThis.document = win.document
 try {
@@ -128,8 +140,14 @@ const QUERIES = {
       ...extraScripts,
     ],
     media: [
-      { path: '/mnt/v.mp4', name: 'Highlight - ケイン - 30_8_15 - Ranked Solo.mp4' },
-      { path: '/mnt/other.mp4', name: 'other.mp4' },
+      { path: '/mnt/v.mp4', name: 'Highlight - ケイン - 30_8_15 - Ranked Solo.mp4', mtime: 300 },
+      { path: '/mnt/other.mp4', name: 'other.mp4', mtime: 200 },
+      { path: '/mnt/third.mp4', name: 'third clip.mp4', mtime: 100 },
+      ...Array.from({ length: 24 }, (_, i) => ({
+        path: `/mnt/clips/clip-${String(i + 1).padStart(2, '0')}.mp4`,
+        name: `clip-${String(i + 1).padStart(2, '0')}.mp4`,
+        mtime: 50 - i,
+      })),
     ],
     projects_dir: '/data/projects',
   }),
@@ -151,6 +169,7 @@ function fakeRest(pathname, opts = {}) {
     const spq = new URL('http://x' + pathname).searchParams
     projectCalls.push(Object.fromEntries(spq.entries()))
     const second = String(spq.get('script_path') || '').includes('kain30-script')
+    const srcq = String(spq.get('source_video') || '') || (second ? '/mnt/other.mp4' : '/mnt/v.mp4')
     return Promise.resolve({
       script_path: spq.get('script_path') || '/data/scripts/first-script.json',
       script: {
@@ -173,10 +192,8 @@ function fakeRest(pathname, opts = {}) {
         [0.2, 0.9, 0.4, 0.1, 0.8, 0.3, 0.6, 0.2],
         [0.5, 0.5, 0.2, 0.9, 0.9, 0.1, 0.3, 0.7],
       ],
-      video: second
-        ? { path: '/mnt/other.mp4', url: '/media?path=%2Fmnt%2Fother.mp4', width: 1280, height: 720, duration: 90.0 }
-        : { path: '/mnt/v.mp4', url: '/media?path=%2Fmnt%2Fv.mp4', width: 1720, height: 720, duration: 225.6 },
-      project_dir: second ? '/custom/second-proj' : '/data/projects/first-render',
+      video: { path: srcq, url: '/media?path=' + encodeURIComponent(srcq), width: 1720, height: 720, duration: 225.6 },
+      project_dir: String(spq.get('project_dir') || '') || (second ? '/custom/second-proj' : '/data/projects/first-render'),
       render_stale: false,
     })
   }
@@ -368,6 +385,25 @@ const sdkStub = {
     )
   },
   GlyphSpinner: () => React.createElement('span', null, '…'),
+  Codicon: (p) => React.createElement('span', { className: 'codicon codicon-' + (p.name || ''), 'aria-hidden': 'true' }),
+  SearchField: (p) =>
+    React.createElement('input', {
+      className: 'stub-search ' + (p.containerClassName || ''),
+      type: 'text',
+      'aria-label': p['aria-label'] || p.placeholder || '',
+      placeholder: p.placeholder,
+      value: p.value === undefined ? '' : p.value,
+      ref: p.inputRef,
+      onChange: (e) => p.onChange && p.onChange(e.target.value),
+      onKeyDown: p.onKeyDown,
+    }),
+  ScrollArea: (p) => React.createElement('div', { className: 'stub-scrollarea ' + (p.className || '') }, p.children),
+  Dialog: (p) => (p.open === false ? null : React.createElement('div', { className: 'stub-dialog', role: 'dialog' }, p.children)),
+  DialogContent: (p) => React.createElement('div', { className: 'stub-dialog-content ' + (p.className || '') }, p.children),
+  DialogHeader: (p) => React.createElement('div', { className: 'stub-dialog-header' }, p.children),
+  DialogTitle: (p) => React.createElement('h2', { className: 'stub-dialog-title' }, p.children),
+  DialogDescription: (p) => React.createElement('p', { className: 'stub-dialog-desc' }, p.children),
+  DialogFooter: (p) => React.createElement('div', { className: 'stub-dialog-footer' }, p.children),
   host: hostStub,
   haptic: () => {},
   cn: (...a) => a.filter(Boolean).join(' '),
@@ -918,80 +954,129 @@ assert.deepEqual(hostCalls, [['openWorkspace', PANE_ID, 'tool-panel']], 'opener 
 assert.ok(workspacePane, 'pane registered again via the persistent opener')
 assert.equal(globalThis.__cePluginStorage.has('paneClosed'), false, 'explicit re-open clears the closed flag')
 
-/* ---- 台本切替: meta.source_video / meta.project_dir に動画・作業ディレクトリが追随する ---- */
-{
-  const scriptSel = rootEl.querySelector('.ce-header .stub-select')
-  assert.ok(scriptSel, 'script select present')
-  assert.equal(scriptSel.getAttribute('data-value'), '/data/scripts/first-script.json')
-  const opt = Array.from(rootEl.querySelectorAll('.ce-header .stub-option')).find(
-    (el) => el.getAttribute('data-value') === '/repo/scripts/kain30-script.json'
-  )
-  assert.ok(opt, 'second script option present')
-  projectCalls.length = 0
-  await click(opt)
-  for (let i = 0; i < 20; i++) {
-    await flush(20)
-    if (projectCalls.length) break
+/* ---- ヘッダー（台本・元動画のラベル＋専用フィールド）と 下書き→編集対象を開く ---- */
+const openBtn = () => buttonIn(rootEl, '編集対象を開く')
+const videoBtn = () => rootEl.querySelector('.ce-field-video .ce-vbtn')
+const videoTitlePath = () => String(videoBtn().getAttribute('title') || '').replace(/^元動画:\s*/, '')
+const fieldNote = () => rootEl.querySelector('.ce-field-video .ce-vnote')
+const scriptSelectEl = () => rootEl.querySelector('.ce-header .stub-select')
+const scriptOption = (v) =>
+  Array.from(rootEl.querySelectorAll('.ce-header .stub-option')).find((el) => el.getAttribute('data-value') === v)
+const scriptSelValue = () => scriptSelectEl().getAttribute('data-value')
+async function clickOpenApplied() {
+  const btn = openBtn()
+  assert.ok(btn, '編集対象を開く button exists')
+  assert.equal(btn.disabled, false, '編集対象を開く enabled')
+  await click(btn)
+  const confirmEl = rootEl.querySelector('.ce-modal[aria-label="未保存の変更があります"]')
+  if (confirmEl) {
+    const discard = Array.from(confirmEl.querySelectorAll('button')).find((b) => b.textContent.includes('破棄して開く'))
+    await click(discard)
   }
-  const pc = projectCalls[0] || {}
-  assert.equal(pc.script_path, '/repo/scripts/kain30-script.json', 'project request uses selected script: ' + JSON.stringify(pc))
-  assert.equal(pc.source_video, '/mnt/other.mp4', 'meta.source_video picked as video: ' + JSON.stringify(pc))
-  assert.equal(pc.project_dir, '/custom/second-proj', 'meta.project_dir picked as project dir: ' + JSON.stringify(pc))
-  const stored = globalThis.__cePluginStorage.get('lastProject')
-  assert.ok(stored && typeof stored === 'object', 'lastProject stored: ' + JSON.stringify(stored))
-  assert.equal(stored.script_path, '/repo/scripts/kain30-script.json')
-  assert.equal(stored.source_video, '/mnt/other.mp4')
-  assert.equal(stored.project_dir, '/custom/second-proj')
-  for (let i = 0; i < 20; i++) {
+}
+async function waitProjectCalls(scriptPath, tries) {
+  for (let i = 0; i < (tries || 25); i++) {
     await flush(20)
-    if (rootEl.querySelector('video') && String(rootEl.querySelector('video').src || '').includes('/mnt/other.mp4') && loadedIn(rootEl)) break
+    if (projectCalls.some((c) => c.script_path === scriptPath)) break
   }
-  const vAfter = rootEl.querySelector('video')
-  assert.ok(String(vAfter.src || '').includes(`http://192.0.2.10:8770/media?path=%2Fmnt%2Fother.mp4`), 'video element follows meta.source_video: ' + vAfter.src)
-  // 元に戻す（後続のチェックに影響させない）
-  const optBack = Array.from(rootEl.querySelectorAll('.ce-header .stub-option')).find(
-    (el) => el.getAttribute('data-value') === '/data/scripts/first-script.json'
-  )
-  if (optBack) {
-    await click(optBack)
-    for (let i = 0; i < 10; i++) await flush(20)
+  return projectCalls.filter((c) => c.script_path === scriptPath).pop() || null
+}
+async function waitLoaded() {
+  for (let i = 0; i < 25; i++) {
+    await flush(20)
+    if (loadedIn(rootEl)) break
   }
 }
 
-/* ---- 台本プルダウン: ＋ 新規台本を作成… → 名前入力 → 新台本が選択される ---- */
 {
-  const scriptSelectEl = () => rootEl.querySelector('.ce-header .stub-select')
-  const videoSelectEl = () =>
-    Array.from(rootEl.querySelectorAll('.ce-header .stub-select')).find((el) => String(el.getAttribute('data-value') || '').endsWith('.mp4'))
-  const scriptOption = (v) =>
-    Array.from(rootEl.querySelectorAll('.ce-header .stub-option')).find((el) => el.getAttribute('data-value') === v)
+  assert.equal(scriptSelValue(), '/data/scripts/first-script.json')
+  // ラベル付きフィールド（台本・元動画）／動画は Select ではなく専用フィールド（フィルムアイコン＋1 行名前）
+  assert.equal(rootEl.querySelector('.ce-field-script .ce-lbl').textContent, '台本')
+  assert.equal(rootEl.querySelector('.ce-field-video .ce-lbl').textContent, '元動画')
+  assert.equal(rootEl.querySelectorAll('.ce-header .stub-select').length, 1, 'only the script uses Select now')
+  assert.ok(videoBtn().querySelector('.codicon-film'), 'film icon in video field')
+  assert.equal(videoBtn().querySelector('.ce-vname').textContent, 'v.mp4', 'current video name shown (1 line ellipsis target)')
+  assert.ok(videoBtn().querySelector('.ce-vchange').textContent.includes('変更'))
+  assert.ok(['台本に紐づく動画', '今回選んだ動画'].some((t) => fieldNote().textContent.includes(t)), 'binding note shown: ' + fieldNote().textContent)
+  // 作業先は通常折りたたみ（問題がある時だけ開く）
+  assert.equal(rootEl.querySelector('.ce-pdir-toggle').getAttribute('aria-expanded'), 'false')
+  assert.equal(rootEl.querySelector('.ce-path'), null, 'project_dir input collapsed by default')
+  await click(rootEl.querySelector('.ce-pdir-toggle'))
+  assert.ok(rootEl.querySelector('.ce-path'), '作業先 opens on toggle')
+  assert.equal(rootEl.querySelector('.ce-path').value, '/data/projects/first-render')
+  await click(rootEl.querySelector('.ce-pdir-toggle'))
+  assert.equal(rootEl.querySelector('.ce-path'), null)
+
+  // 台本切替: 下書きのみ更新（メタ追随は維持）。/project は呼ばれない
+  projectCalls.length = 0
+  const opt = scriptOption('/repo/scripts/kain30-script.json')
+  assert.ok(opt, 'second script option present')
+  await click(opt)
+  for (let i = 0; i < 12; i++) await flush(20)
+  assert.equal(scriptSelValue(), '/repo/scripts/kain30-script.json')
+  assert.equal(projectCalls.length, 0, 'selecting a candidate never calls /project by itself')
+  assert.equal(videoBtn().querySelector('.ce-vname').textContent, 'other.mp4', 'draft video follows script meta.source_video')
+  assert.ok(fieldNote().textContent.includes('台本に紐づく動画'))
+  const stillApplied = globalThis.__cePluginStorage.get('lastProject') || {}
+  assert.equal(stillApplied.script_path, '/data/scripts/first-script.json', 'lastProject stays on the applied project until opened')
+
+  // 編集対象を開く で初めて /project
+  projectCalls.length = 0
+  await click(openBtn())
+  const pc = await waitProjectCalls('/repo/scripts/kain30-script.json')
+  assert.ok(pc, 'editing target open triggers /project: ' + JSON.stringify(projectCalls))
+  assert.equal(pc.source_video, '/mnt/other.mp4', 'meta.source_video used: ' + JSON.stringify(pc))
+  assert.equal(pc.project_dir, '/custom/second-proj', 'meta.project_dir used: ' + JSON.stringify(pc))
+  for (let i = 0; i < 25; i++) {
+    await flush(20)
+    const v = rootEl.querySelector('video')
+    if (v && String(v.src || '').includes('/mnt/other.mp4') && loadedIn(rootEl)) break
+  }
+  const vAfter = rootEl.querySelector('video')
+  assert.ok(String(vAfter.src || '').includes('http://192.0.2.10:8770/media?path=%2Fmnt%2Fother.mp4'), 'video element follows meta.source_video: ' + vAfter.src)
+  const stored = globalThis.__cePluginStorage.get('lastProject') || {}
+  assert.equal(stored.script_path, '/repo/scripts/kain30-script.json')
+  assert.equal(stored.source_video, '/mnt/other.mp4')
+  assert.equal(stored.project_dir, '/custom/second-proj')
+
+  // 元の台本へ戻す（下書き→開く）
+  await click(scriptOption('/data/scripts/first-script.json'))
+  for (let i = 0; i < 8; i++) await flush(20)
+  projectCalls.length = 0
+  await clickOpenApplied()
+  const pcBack = await waitProjectCalls('/data/scripts/first-script.json')
+  assert.ok(pcBack, 'back to first script opens it')
+  assert.equal(pcBack.source_video, '/mnt/other.mp4', 'manual/current draft video kept when script has no meta')
+  assert.equal(pcBack.project_dir, '/data/projects/first-render')
+  await waitLoaded()
+}
+
+/* ---- 台本プルダウン: ＋ 新規台本を作成… → 名前入力 → 下書き選択 → 編集対象を開く ---- */
+{
   const modal = () => rootEl.querySelector('.ce-modal')
   const modalBtn = (label) =>
     modal() ? Array.from(modal().querySelectorAll('button')).find((b) => b.textContent.includes(label)) : null
-  const beforeVideo = String(videoSelectEl().getAttribute('data-value') || '')
+  const beforeVideo = videoTitlePath()
 
-  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/first-script.json')
+  assert.equal(scriptSelValue(), '/data/scripts/first-script.json')
   const newOpt = scriptOption('__new__')
   assert.ok(newOpt, 'sentinel option ＋ 新規台本を作成… present')
   assert.ok(newOpt.textContent.includes('＋ 新規台本を作成…'))
 
-  // 選択→モーダル。選択自体は変わらない。キャンセルで元のまま
   await click(newOpt)
   assert.ok(modal(), 'modal opens on sentinel selection')
-  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/first-script.json', 'selection unchanged while modal open')
+  assert.equal(scriptSelValue(), '/data/scripts/first-script.json', 'selection unchanged while modal open')
   await click(modalBtn('キャンセル'))
   assert.equal(modal(), null, 'cancel closes modal')
   assert.equal(newScriptCalls.length, 0, 'cancel sends no request')
-  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/first-script.json')
+  assert.equal(scriptSelValue(), '/data/scripts/first-script.json')
 
-  // 空名はクライアント検証でエラー・送信しない
   await click(scriptOption('__new__'))
   await setInput(modal().querySelector('.ce-modal-inp'), '   ')
   await click(modalBtn('作成'))
   assert.ok(modal() && modal().textContent.includes('台本名を入力してください'), 'empty name validation shown')
   assert.equal(newScriptCalls.length, 0, 'empty name not sent')
 
-  // 409 exists は理由を表示してモーダル維持（選択も変わらない）
   await setInput(modal().querySelector('.ce-modal-inp'), 'taken')
   assert.ok(modal().textContent.includes('taken-script.json'), 'file name preview shown')
   await click(modalBtn('作成'))
@@ -1003,15 +1088,14 @@ assert.equal(globalThis.__cePluginStorage.has('paneClosed'), false, 'explicit re
     project_dir: '/data/projects/taken-render',
   }, 'POST body: name + current video + defaultProjectDir: ' + JSON.stringify(newScriptCalls[0]))
   assert.ok(modal() && modal().textContent.includes('同じ名前の台本が既にあります'), 'exists error shown: ' + (modal() ? modal().textContent : 'no modal'))
-  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/first-script.json', 'selection unchanged after conflict')
+  assert.equal(scriptSelValue(), '/data/scripts/first-script.json', 'selection unchanged after conflict')
 
-  // 正常作成: 一覧再取得後に新台本が選択され、動画は現在のものを引き継ぐ・作業ディレクトリは defaultProjectDir
   await setInput(modal().querySelector('.ce-modal-inp'), 'new demo')
   projectCalls.length = 0
   await click(modalBtn('作成'))
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 25; i++) {
     await flush(20)
-    if (scriptSelectEl().getAttribute('data-value') === '/data/scripts/new-demo-script.json') break
+    if (scriptSelValue() === '/data/scripts/new-demo-script.json') break
   }
   assert.equal(modal(), null, 'modal closes on success')
   assert.equal(newScriptCalls.length, 2)
@@ -1020,21 +1104,243 @@ assert.equal(globalThis.__cePluginStorage.has('paneClosed'), false, 'explicit re
     source_video: beforeVideo,
     project_dir: '/data/projects/new-demo-render',
   }, 'POST body for new script: ' + JSON.stringify(newScriptCalls[1]))
-  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/new-demo-script.json', 'new script selected after reload')
+  assert.equal(scriptSelValue(), '/data/scripts/new-demo-script.json', 'new script selected in dropdown (draft)')
   assert.ok(scriptOption('/data/scripts/new-demo-script.json'), 'new script appears in the refreshed dropdown')
-  const pdirInp = Array.from(rootEl.querySelectorAll('input')).find((i) => i.placeholder === '作業ディレクトリ')
-  assert.equal(pdirInp.value, '/data/projects/new-demo-render', 'project_dir follows defaultProjectDir for new script')
-  for (let i = 0; i < 20; i++) {
-    await flush(20)
-    if (projectCalls.some((c) => c.script_path === '/data/scripts/new-demo-script.json')) break
-  }
-  const pcNew = projectCalls.find((c) => c.script_path === '/data/scripts/new-demo-script.json') || {}
+  for (let i = 0; i < 10; i++) await flush(20)
+  assert.equal(projectCalls.length, 0, 'new script is only a draft until 編集対象を開く')
+  await click(rootEl.querySelector('.ce-pdir-toggle'))
+  assert.equal(rootEl.querySelector('.ce-path').value, '/data/projects/new-demo-render', 'project_dir follows defaultProjectDir for new script')
+  await click(rootEl.querySelector('.ce-pdir-toggle'))
+  assert.equal(videoBtn().querySelector('.ce-vname').textContent, 'other.mp4', 'new script draft keeps current video')
+
+  projectCalls.length = 0
+  await click(openBtn())
+  const pcNew = await waitProjectCalls('/data/scripts/new-demo-script.json')
+  assert.ok(pcNew, 'editing target open for new script: ' + JSON.stringify(projectCalls))
   assert.equal(pcNew.project_dir, '/data/projects/new-demo-render', 'project request uses new project_dir: ' + JSON.stringify(pcNew))
   assert.equal(pcNew.source_video, beforeVideo, 'project request keeps current video: ' + JSON.stringify(pcNew))
+  await waitLoaded()
   const storedNew = globalThis.__cePluginStorage.get('lastProject') || {}
   assert.equal(storedNew.script_path, '/data/scripts/new-demo-script.json')
   assert.equal(storedNew.project_dir, '/data/projects/new-demo-render')
   assert.equal(storedNew.source_video, beforeVideo)
+}
+
+/* ---- 動画ピッカー: 遅延サムネイル・試聴・キーボード・検索・最近使った・確定は下書きのみ ---- */
+{
+  const picker = () => rootEl.querySelector('.ce-picker')
+  const searchInput = () => rootEl.querySelector('.ce-picker .stub-search')
+  const rows = () => Array.from(rootEl.querySelectorAll('.ce-vrow'))
+  const rowTexts = () => rows().map((r) => r.textContent)
+  const pickerBtn = (label) =>
+    picker() ? Array.from(picker().querySelectorAll('button')).find((b) => b.textContent.includes(label)) : null
+  const previewVideo = () => rootEl.querySelector('.ce-picker video')
+  const expectInline = FAKE.length === 2 && FAKE[0] > 0 && FAKE[0] < 760
+
+  projectCalls.length = 0
+  await click(videoBtn())
+  assert.ok(picker(), 'picker opens from the video field')
+  assert.ok(picker().className.includes(expectInline ? 'is-inline' : 'is-dialog'), 'picker mode follows effective panel width: ' + picker().className)
+  if (!expectInline) assert.ok(rootEl.querySelector('.stub-dialog [aria-label="元動画を選ぶ"]') || rootEl.querySelector('.ce-picker.is-dialog'), 'dialog host used at >=760px')
+  assert.equal(document.activeElement, searchInput(), 'search field focused on open')
+
+  // 一覧は更新日新順・疑似仮想化で可視分だけ DOM に出す。サムネは可視行だけ遅延取得
+  assert.ok(rows().length > 0 && rows().length < 27, 'virtualized: rendered rows fewer than all 27 videos: ' + rows().length)
+  assert.ok(rows()[0].textContent.includes('Highlight'), 'sorted newest first: ' + rows()[0].textContent)
+  assert.ok(rows()[0].getAttribute('data-path') === '/mnt/v.mp4')
+  assert.equal(rootEl.querySelectorAll('.ce-vrow[data-path="/mnt/clips/clip-20.mp4"]').length, 0, 'offscreen rows are not rendered (lazy)')
+  const thumbCount = rootEl.querySelectorAll('.ce-picker .ce-vthumb').length
+  assert.ok(thumbCount > 0 && thumbCount <= 10, 'thumbnails only for rendered/visible rows: ' + thumbCount)
+
+  // 行クリックで候補選択（再生はしない・/project も呼ばない）。ホバーでも再生しない
+  const firstRow = rows()[0]
+  const secondRow = rows()[1]
+  assert.ok(secondRow && secondRow.getAttribute('data-path') === '/mnt/other.mp4')
+  await pointer(secondRow, 'pointerenter')
+  await pointer(secondRow, 'pointerover')
+  await click(secondRow)
+  assert.equal(secondRow.getAttribute('aria-selected'), 'true', 'row click selects candidate')
+  assert.ok(decodeURIComponent(String(previewVideo().getAttribute('src') || '')).includes('/mnt/other.mp4'), 'preview follows selection: ' + previewVideo().getAttribute('src'))
+  assert.equal(pickerBtn('10秒試聴').textContent, '10秒試聴', 'selection/hover does not start playback')
+  assert.equal(previewVideo().dataset.played, undefined, 'video not played until 10秒試聴')
+  assert.equal(projectCalls.length, 0, 'picker interactions never call /project')
+  assert.equal(videoBtn().querySelector('.ce-vname').textContent, 'other.mp4', 'draft untouched until この動画を使う')
+
+  // 10秒試聴ボタンで初めて再生（初期は無音）。候補変更で停止
+  await click(pickerBtn('10秒試聴'))
+  assert.equal(previewVideo().dataset.played, '1', 'trial starts on button click')
+  assert.equal(previewVideo().muted, true, 'trial starts muted by default')
+  assert.equal(pickerBtn('停止').textContent, '停止')
+  await click(pickerBtn('音声を出す'))
+  assert.equal(previewVideo().muted, false, 'audio is an explicit operation')
+  await click(pickerBtn('無音に戻す'))
+
+  // キーボード: 検索から ↓ で一覧へ、Enter で候補選択（採用は別ボタン）
+  searchInput().dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+  await flush(30)
+  assert.equal(document.activeElement, rows()[1], 'ArrowDown from search focuses the current candidate row in the listbox')
+  assert.equal(pickerBtn('停止').textContent, '停止', 'arrow focus move alone does not stop/select')
+  rows()[1].dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+  await flush(30)
+  assert.equal(document.activeElement, rows()[2], 'ArrowDown moves focus to next row (kept in DOM)')
+  rows()[2].dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  await flush(30)
+  assert.equal(rows()[2].getAttribute('aria-selected'), 'true', 'Enter selects the focused candidate')
+  assert.ok(decodeURIComponent(String(previewVideo().getAttribute('src') || '')).includes('/mnt/third.mp4'), 'preview switched to selected candidate')
+  assert.equal(pickerBtn('10秒試聴').textContent, '10秒試聴', 'candidate change stops trial playback')
+  assert.equal(previewVideo().dataset.paused, '1', 'previous trial was paused on candidate change')
+  rows()[2].dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))
+  await flush(30)
+  assert.equal(document.activeElement, rows()[1], 'ArrowUp moves focus to previous row (kept in DOM)')
+  rows()[1].dispatchEvent(new win.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+  await flush(30)
+  assert.equal(rows()[1].getAttribute('aria-selected'), 'true', 'Space selects the focused candidate (adoption still a separate button)')
+
+  // Esc で閉じる: 下書き・編集対象は変わらない
+  const beforeDraftVideo = videoTitlePath()
+  picker().dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  await flush(30)
+  assert.equal(picker(), null, 'Esc closes picker')
+  assert.equal(videoTitlePath(), beforeDraftVideo, 'Esc leaves the draft video unchanged')
+  assert.equal(projectCalls.length, 0, 'Esc never calls /project')
+  assert.equal(globalThis.__cePluginStorage.get('lastProject').source_video, '/mnt/other.mp4', 'applied project unchanged by picker Esc')
+
+  // 再オープン: 検索0件→検索をクリア、最近使った動画
+  await click(videoBtn())
+  await setInput(searchInput(), 'zzz-not-found')
+  await flush(30)
+  assert.ok(textIn(rootEl).includes('検索条件に合う動画がありません'), '0-hit search message')
+  assert.ok(rows().length === 0)
+  await click(pickerBtn('検索をクリア'))
+  await flush(30)
+  assert.ok(rows().length > 0, 'search clear restores the list')
+  await setInput(searchInput(), 'third')
+  await flush(30)
+  assert.ok(rows().length === 1 && rows()[0].textContent.includes('third clip.mp4'), 'search filters by name')
+  await setInput(searchInput(), '')
+  await flush(30)
+  await click(pickerBtn('最近使った動画'))
+  await flush(30)
+  const recentTexts = rowTexts()
+  assert.ok(recentTexts.length > 0 && recentTexts.length <= 6, 'recent filter shows only recently used videos: ' + recentTexts.length)
+  assert.ok(recentTexts.every((t) => !t.includes('clip-')), 'non-recent videos excluded: ' + JSON.stringify(recentTexts))
+  assert.ok(recentTexts.some((t) => t.includes('other.mp4')), 'recent includes applied video')
+  await click(pickerBtn('すべて'))
+  await flush(30)
+
+  // スクロールで別の行が DOM に出る（疑似仮想化の更新）
+  const wrap = rootEl.querySelector('.ce-vlistwrap')
+  assert.ok(wrap, 'scroll wrap exists')
+  wrap.scrollTop = 1200
+  wrap.dispatchEvent(new win.Event('scroll', { bubbles: true }))
+  await flush(30)
+  assert.equal(rootEl.querySelectorAll('.ce-vrow[data-path="/mnt/v.mp4"]').length, 0, 'top rows unmounted after scroll')
+  const scrolledRow = rows()[0]
+  assert.ok(scrolledRow && scrolledRow.getAttribute('data-path').includes('/mnt/clips/'), 'scrolled rows come from lower part: ' + (scrolledRow && scrolledRow.getAttribute('data-path')))
+  assert.ok(rootEl.querySelectorAll('.ce-picker .ce-vthumb').length <= 12, 'thumbnails stay bounded to visible window')
+
+  // 検索で目的のクリップを選んで「この動画を使う」→ 下書きだけ更新
+  await setInput(searchInput(), 'clip-03')
+  await flush(30)
+  assert.ok(rows().length === 1 && rows()[0].getAttribute('data-path') === '/mnt/clips/clip-03.mp4')
+  await click(rows()[0])
+  await click(pickerBtn('この動画を使う'))
+  await flush(30)
+  assert.equal(picker(), null, 'confirm closes picker')
+  assert.equal(videoBtn().querySelector('.ce-vname').textContent, 'clip-03.mp4', 'この動画を使う updates the draft video')
+  assert.ok(fieldNote().textContent.includes('今回選んだ動画'), 'manual change note: ' + fieldNote().textContent)
+  assert.equal(projectCalls.length, 0, 'confirm only updates the draft (no /project)')
+  assert.equal(globalThis.__cePluginStorage.get('lastProject').source_video, '/mnt/other.mp4', 'applied project unchanged until 編集対象を開く')
+
+  // 編集対象を開く で適用
+  await click(openBtn())
+  const pcClip = await waitProjectCalls('/data/scripts/new-demo-script.json')
+  assert.ok(pcClip && pcClip.source_video === '/mnt/clips/clip-03.mp4', 'applied after 編集対象を開く: ' + JSON.stringify(pcClip))
+  await waitLoaded()
+  assert.equal((globalThis.__cePluginStorage.get('lastProject') || {}).source_video, '/mnt/clips/clip-03.mp4')
+
+  // キャンセル（ダイアログ/インラインとも footer の キャンセル）は何も変えない
+  projectCalls.length = 0
+  const appliedVideoBefore = videoTitlePath()
+  await click(videoBtn())
+  await click(rows()[0]) // 候補を変えるだけ
+  await click(pickerBtn('キャンセル'))
+  await flush(30)
+  assert.equal(picker(), null)
+  assert.equal(videoTitlePath(), appliedVideoBefore, 'cancel keeps the draft video')
+  assert.equal(projectCalls.length, 0)
+
+  // 未保存の変更があるときの確認（保存して開く／破棄して開く／キャンセル）
+  await click(videoBtn())
+  await setInput(searchInput(), 'other')
+  await flush(30)
+  await click(rows()[0])
+  await click(pickerBtn('この動画を使う'))
+  await flush(30)
+  assert.equal(videoBtn().querySelector('.ce-vname').textContent, 'other.mp4')
+  // 行を選んでテキストを編集（dirty にする）
+  await click(buttonIn(rootEl, '字幕'))
+  await pointer(clipEls()[0], 'pointerdown')
+  await pointer(clipEls()[0], 'pointerup')
+  await flush(30)
+  const ta = rootEl.querySelector('textarea')
+  assert.ok(ta, 'line textarea visible after selecting a line')
+  await setTextarea(ta, '未保存の編集')
+  await flush(60)
+  projectCalls.length = 0
+  await click(openBtn())
+  const pm = rootEl.querySelector('.ce-modal[aria-label="未保存の変更があります"]')
+  assert.ok(pm, 'unsaved-changes confirm shown')
+  const btnLabels = Array.from(pm.querySelectorAll('button')).map((b) => b.textContent)
+  assert.ok(btnLabels.some((t) => t.includes('保存して開く')) && btnLabels.some((t) => t.includes('破棄して開く')) && btnLabels.some((t) => t.includes('キャンセル')), 'confirm has 3 choices: ' + btnLabels)
+  await click(Array.from(pm.querySelectorAll('button')).find((b) => b.textContent.includes('キャンセル')))
+  await flush(30)
+  assert.equal(rootEl.querySelector('.ce-modal[aria-label="未保存の変更があります"]'), null, 'cancel closes confirm')
+  assert.equal(projectCalls.length, 0, 'cancel keeps the applied project')
+
+  await click(openBtn())
+  const pm2 = rootEl.querySelector('.ce-modal[aria-label="未保存の変更があります"]')
+  assert.ok(pm2)
+  await click(Array.from(pm2.querySelectorAll('button')).find((b) => b.textContent.includes('破棄して開く')))
+  const pcDiscard = await waitProjectCalls('/data/scripts/new-demo-script.json')
+  assert.ok(pcDiscard && pcDiscard.source_video === '/mnt/other.mp4', 'discard-and-open applies the draft: ' + JSON.stringify(pcDiscard))
+  await waitLoaded()
+
+  // 保存して開く: 保存リクエストが 1 回走ってから適用される
+  await click(videoBtn())
+  await setInput(searchInput(), 'threep-none') // 0件のまま確定不可にしないためクリアして third を選ぶ
+  await flush(20)
+  await click(pickerBtn('検索をクリア'))
+  await flush(30)
+  await setInput(searchInput(), 'third')
+  await flush(30)
+  await click(rows()[0])
+  await click(pickerBtn('この動画を使う'))
+  await flush(30)
+  assert.equal(videoBtn().querySelector('.ce-vname').textContent, 'third.mp4')
+  await click(buttonIn(rootEl, '字幕'))
+  await pointer(clipEls()[0], 'pointerdown')
+  await pointer(clipEls()[0], 'pointerup')
+  await flush(30)
+  const ta2 = rootEl.querySelector('textarea')
+  assert.ok(ta2, 'line textarea visible again after discard-open')
+  await setTextarea(ta2, '保存してから開く編集')
+  await flush(60)
+  const savesBefore = savedPayloads.length
+  projectCalls.length = 0
+  await click(openBtn())
+  const pm3 = rootEl.querySelector('.ce-modal[aria-label="未保存の変更があります"]')
+  assert.ok(pm3, 'confirm shown before save-and-open')
+  await click(Array.from(pm3.querySelectorAll('button')).find((b) => b.textContent.includes('保存して開く')))
+  for (let i = 0; i < 25; i++) {
+    await flush(30)
+    if (projectCalls.some((c) => c.script_path === '/data/scripts/new-demo-script.json')) break
+  }
+  assert.equal(savedPayloads.length, savesBefore + 1, 'save-and-open saves first')
+  assert.equal(savedPayloads[savedPayloads.length - 1].source_video, '/mnt/other.mp4', 'save happened for the previously applied project')
+  const pcSaved = projectCalls.find((c) => c.script_path === '/data/scripts/new-demo-script.json')
+  assert.ok(pcSaved && pcSaved.source_video === '/mnt/third.mp4', 'then opens the new draft: ' + JSON.stringify(projectCalls))
+  await waitLoaded()
 }
 
 const finalClips = clipEls().length

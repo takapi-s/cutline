@@ -661,3 +661,53 @@ assert.equal(st2.get().dirty, false)
 assert.equal(st2.get().external, null)
 assert.equal(st2.get().baseDoc.lines[0].text, 'server')
 assert.equal(st2.get().doc.lines[0].text, 'server')
+
+
+// ---- 動画ピッカー補助（純粋関数）
+assert.equal(T.pickerModeForWidth(759), 'inline')
+assert.equal(T.pickerModeForWidth(760), 'dialog')
+assert.equal(T.pickerModeForWidth(0), 'dialog')
+assert.equal(T.thumbAtFor(8), 4)
+assert.equal(T.thumbAtFor(60), 5)
+assert.equal(T.thumbAtFor(0), 5)
+assert.equal(T.baseName('/a/b/c.mp4'), 'c.mp4')
+assert.equal(T.folderName('/a/b/c.mp4'), 'b')
+assert.equal(T.fmtMtime(0), '')
+assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(T.fmtMtime(1764547200)))
+const vids = [
+  { path: '/v/a.mp4', name: 'a.mp4', mtime: 1 },
+  { path: '/v/b.mp4', name: 'b.mp4', mtime: 3 },
+  { path: '/v/c.mp4', name: 'c.mp4', mtime: 2 },
+]
+assert.deepEqual(T.filterVideoChoices(vids, {}).map((x) => x.path), ['/v/b.mp4', '/v/c.mp4', '/v/a.mp4'])
+assert.deepEqual(T.filterVideoChoices(vids, { mode: 'recent', recent: ['/v/a.mp4', '/v/c.mp4'] }).map((x) => x.path), ['/v/c.mp4', '/v/a.mp4'])
+assert.deepEqual(T.filterVideoChoices(vids, { query: 'b' }).map((x) => x.path), ['/v/b.mp4'])
+const ordered = T.orderScriptsByRecent(
+  [{ path: '/s/a.json', name: 'a' }, { path: '/s/b.json', name: 'b' }, { path: '/s/c.json', name: 'c' }],
+  ['/s/c.json']
+)
+assert.deepEqual(ordered.map((x) => x.path), ['/s/c.json', '/s/a.json', '/s/b.json'])
+const fi = T.videoBindingInfo(
+  { source_video: '/v/b.mp4', script_path: '', project_dir: '' },
+  { path: '/s/a.json', name: 'a', meta: { source_video: '/v/b.mp4' } },
+  vids
+)
+assert.deepEqual(fi, { state: 'meta', label: '台本に紐づく動画' })
+const fi2 = T.videoBindingInfo(
+  { source_video: '/v/a.mp4' },
+  { path: '/s/a.json', name: 'a', meta: { source_video: '/v/b.mp4' } },
+  vids
+)
+assert.equal(fi2.label, '今回選んだ動画')
+const fi3 = T.videoBindingInfo(
+  { source_video: '/v/a.mp4' },
+  { path: '/s/a.json', name: 'a', meta: { source_video: '/gone/x.mp4' } },
+  vids
+)
+assert.equal(fi3.state, 'missing')
+assert.ok(fi3.label.includes('見つかりません'))
+assert.equal(T.canOpenDraft({ script_path: '', project_dir: '', source_video: '' }), false)
+assert.equal(T.canOpenDraft({ script_path: '/s', project_dir: '/p', source_video: '/v' }), true)
+assert.ok(T.thumbUrl('http://h/api/plugins/cutline', '/v/a b.mp4', 5).includes('/api/plugins/cutline/thumb?path=%2Fv%2Fa%20b.mp4&at=5.000'))
+assert.ok(T.videoStreamUrl('http://h/api/plugins/cutline', '/v/a b.mp4').includes('/api/plugins/cutline/media?path=%2Fv%2Fa%20b.mp4'))
+console.log(JSON.stringify({ ok: true, picker: true, lines: src.split('\n').length }))
