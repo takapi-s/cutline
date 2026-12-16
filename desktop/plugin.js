@@ -6,12 +6,12 @@
  *    ファイルはコンパイルされずに ESM として読み込まれるため、JSX 構文は使わず jsx()/jsxs() で書く。
  *    import できるのは '@hermes/plugin-sdk' / 'react' / 'react/jsx-runtime' のみ。
  *  - データは ctx.rest('/…') → ゲートウェイの /api/plugins/cutline/…（dashboard/plugin_api.py）へ。
- *    バックエンドはエディタサーバー（editor/app.py, 127.0.0.1:8770）を JSON プロキシする。
+ *    バックエンドは同梱エディタサーバー（server/app.py）を JSON プロキシし、未起動なら自動起動する。
  *  - 動画・行音声・BGM 試聴などのバイナリは ctx.rest では扱えない（JSON専用）ため、
- *    バックエンドの /info が返す media_base（既定 http://100.77.14.110:8770 = tailnet のエディタサーバー）を
- *    <video src> / <audio src> に直接指定する。Electron のレンダラーは http ページ相当で CSP も無く、
- *    tailnet 内の http に直接届く想定。届かない環境向けに /api/plugins/cutline/{media,line_audio,bgm_audio}
- *    の中継路もバックエンドに用意してある（media_base をゲートウェイURLに差し替えれば切り替わる）。
+ *    バックエンドの /info が返す media_base（既定 = CUTLINE_EDITOR_BASE、未設定なら
+ *    http://127.0.0.1:8770）を <video src> / <audio src> に直接指定する。別ホストのゲートウェイ経由で
+ *    直接届かない環境では /api/plugins/cutline/{media,line_audio,bgm_audio,rendered} の中継路を使う
+ *    （media_base を plugins API のベースに差し替える）。個人環境固有の URL は持たない。
  *  - 色はすべてテーマ変数（var(--ui-*)）を使い、ハードコードしない。
  *  - レイアウトは ResizeObserver で実寸を追従させて計算する（動画枠・レーン高さ・分割位置）。
  */
@@ -676,6 +676,70 @@ function conflictOfError(e) {
   return null
 }
 
+const LAST_PROJECT_KEY = 'lastProject'
+
+/** 前回開いた選択（ctx.storage に JSON で記憶）。無ければ null。 */
+function readLastProject(ctx) {
+  try {
+    const v = ctx && ctx.storage ? ctx.storage.get(LAST_PROJECT_KEY, null) : null
+    if (v && typeof v === 'object' && typeof v.script_path === 'string') return v
+    return null
+  } catch (e) {
+    return null
+  }
+}
+
+/** 選択を記憶する（次回起動時に同じ台本・動画で開く）。 */
+function writeLastProject(ctx, sel) {
+  try {
+    if (ctx && ctx.storage && sel && sel.script_path && sel.project_dir && sel.source_video) {
+      ctx.storage.set(LAST_PROJECT_KEY, {
+        script_path: sel.script_path,
+        project_dir: sel.project_dir,
+        source_video: sel.source_video,
+      })
+    }
+  } catch (e) {
+    /* noop */
+  }
+}
+
+/** プロジェクト置き場（projects_dir）と台本パスから作業ディレクトリを作る（末尾スラッシュ無し）。 */
+function defaultProjectDir(projectsDir, scriptPath) {
+  const base = String(projectsDir || '').replace(/\/+$/, '')
+  const file = String(scriptPath || '').split('/').pop() || ''
+  const slug = file.replace(/-script\.json$/, '').replace(/\.json$/, '')
+  if (!base || !slug) return ''
+  return `${base}/${slug}-render`
+}
+
+/** 初期選択を決める（汎用: 環境固有の名前は持たない）。
+ *  1. 前回開いた選択（台本が一覧に残っているなら）を再利用
+ *  2. 無ければ最新の台本（サーバは mtime 降順で返す）と最新の動画、projects_dir から作った作業ディレクトリ */
+function pickInitialSelection(projects, info, stored) {
+  const scripts = (projects && projects.scripts) || []
+  const media = (projects && projects.media) || []
+  const projectsDir = (info && info.projects_dir) || (projects && projects.projects_dir) || ''
+  if (stored && typeof stored === 'object' && stored.script_path && stored.project_dir && stored.source_video) {
+    const hasScript = scripts.some((x) => x && x.path === stored.script_path)
+    const hasVideo = media.some((x) => x && x.path === stored.source_video)
+    if (hasScript && hasVideo) {
+      return {
+        script_path: stored.script_path,
+        project_dir: stored.project_dir,
+        source_video: stored.source_video,
+      }
+    }
+  }
+  const script = scripts[0] || null
+  const video = media[0] || null
+  return {
+    script_path: script ? script.path : '',
+    project_dir: script ? defaultProjectDir(projectsDir, script.path) : '',
+    source_video: video ? video.path : '',
+  }
+}
+
 /** /info の値からメディアのベースURLを決める（末尾スラッシュ無し）。 */
 function mediaBaseFromInfo(info) {
   const base = (info && (info.media_base || info.editor_base)) || ''
@@ -1012,6 +1076,11 @@ export const __internals = {
   effectiveColor,
   linePos,
   buildPayload,
+  LAST_PROJECT_KEY,
+  readLastProject,
+  writeLastProject,
+  defaultProjectDir,
+  pickInitialSelection,
   mediaBaseFromInfo,
   NARROW_W,
   layoutMode,
@@ -1090,7 +1159,6 @@ function EditorPage({ ctx }) {
   const audioFilesQ = useQuery({ queryKey: ['ce', 'audio_files'], queryFn: () => ctx.rest('/audio_files'), staleTime: 60000 })
   const info = infoQ.data || null
   const mediaBase = mediaBaseFromInfo(info)
-  const scratch = (info && info.scratch_dir) || ''
 
   /* ---------- 選択（台本・作業ディレクトリ・元動画） ---------- */
   const [sel, setSel] = useState({ script_path: '', project_dir: '', source_video: '' })
@@ -1099,25 +1167,14 @@ function EditorPage({ ctx }) {
 
   useEffect(() => {
     if (selInit || !projectsQ.data || !infoQ.data) return
-    const scripts = projectsQ.data.scripts || []
-    const media = projectsQ.data.media || []
-    const kainFull = scripts.find((s) => String(s.name).includes('kain30full'))
-    const kain = kainFull || scripts.find((s) => String(s.name).includes('kain30')) || scripts[0] || null
-    const vid =
-      (kainFull && media.find((m) => String(m.name) === 'League of Legends - 2026-12-12T15-14-18.mp4')) ||
-      media.find((m) => String(m.name).includes('ケイン - 30_8_15')) ||
-      media[0] ||
-      null
-    let pd = ''
-    if (kain && scratch) {
-      const slug = String(kain.path).split('/').pop().replace('-script.json', '')
-      pd = kainFull && slug.endsWith('full')
-        ? String(kain.path).replace('/scripts/', '/projects/').replace(/-script\.json$/, '-render')
-        : `${scratch}/${slug}-render`
-    }
-    setSel({ script_path: kain ? kain.path : '', project_dir: pd, source_video: vid ? vid.path : '' })
+    setSel(pickInitialSelection(projectsQ.data, infoQ.data, readLastProject(ctx)))
     setSelInit(true)
-  }, [projectsQ.data, infoQ.data, selInit, scratch])
+  }, [projectsQ.data, infoQ.data, selInit])
+
+  // 選択を記憶（次回は同じ台本・動画で開く）。ユーザーが選択を変えたときも上書きする
+  useEffect(() => {
+    if (selInit && sel.script_path && sel.project_dir && sel.source_video) writeLastProject(ctx, sel)
+  }, [selInit, sel.script_path, sel.project_dir, sel.source_video])
 
   const canLoad = Boolean(sel.script_path && sel.project_dir && sel.source_video)
   const projectQ = useQuery({

@@ -251,9 +251,38 @@ assert.equal(merged3.doc.lines.find((l) => l.id === 'L0009').text, 'mine')
 assert.equal(merged3.doc.lines.find((l) => l.id === 'L0002').text, 'B (remote)')
 
 // ---- メディアベース
-assert.equal(T.mediaBaseFromInfo({ media_base: 'http://100.77.14.110:8770/' }), 'http://100.77.14.110:8770')
+assert.equal(T.mediaBaseFromInfo({ media_base: 'http://192.0.2.10:8770/' }), 'http://192.0.2.10:8770')
 assert.equal(T.mediaBaseFromInfo({ editor_base: 'http://127.0.0.1:8770' }), 'http://127.0.0.1:8770')
+assert.equal(T.mediaBaseFromInfo({}), '')
 assert.equal(T.mediaBaseFromInfo(null), '')
+
+// ---- 汎用の初期選択・作業ディレクトリ（個人名/パスのハードコードなし）
+assert.equal(T.defaultProjectDir('/data/projects/', '/data/scripts/demo-script.json'), '/data/projects/demo-render')
+assert.equal(T.defaultProjectDir('', '/x/s.json'), '')
+const projectsFixture = {
+  scripts: [{ path: '/s/new-script.json', name: 'new-script.json' }, { path: '/s/old-script.json', name: 'old-script.json' }],
+  media: [{ path: '/m/new.mp4', name: 'new.mp4' }, { path: '/m/old.mp4', name: 'old.mp4' }],
+}
+assert.deepEqual(
+  T.pickInitialSelection(projectsFixture, { projects_dir: '/data/projects' }, null),
+  { script_path: '/s/new-script.json', project_dir: '/data/projects/new-render', source_video: '/m/new.mp4' },
+  'first (latest) script + latest video + projects_dir'
+)
+assert.deepEqual(
+  T.pickInitialSelection(projectsFixture, { projects_dir: '/data/projects' }, { script_path: '/s/old-script.json', project_dir: '/p/old', source_video: '/m/old.mp4' }),
+  { script_path: '/s/old-script.json', project_dir: '/p/old', source_video: '/m/old.mp4' },
+  'stored last project reused when still listed'
+)
+assert.deepEqual(
+  T.pickInitialSelection(projectsFixture, { projects_dir: '/data/projects' }, { script_path: '/gone.json', project_dir: '/p/x', source_video: '/m/old.mp4' }),
+  { script_path: '/s/new-script.json', project_dir: '/data/projects/new-render', source_video: '/m/new.mp4' },
+  'gone stored script falls back to latest'
+)
+assert.deepEqual(
+  T.pickInitialSelection({ scripts: [], media: [] }, {}, null),
+  { script_path: '', project_dir: '', source_video: '' },
+  'empty projects stay empty'
+)
 
 // ---- 狭い幅のレイアウト判定（ペイン表示）
 assert.equal(T.NARROW_W, 900)

@@ -14,7 +14,11 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-PKG = ROOT / "hermes-plugin" / "cutline"
+_PKG = ROOT / "hermes-plugin" / "cutline"
+if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
+    _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
+
+PKG = _PKG
 PROBE = ROOT / "tests" / "helpers" / "plugin_api_probe.py"
 
 

@@ -1,6 +1,6 @@
 """cutline エージェントツールのスキーマ（LLM が読む定義）。
 
-既存の MCP サーバー（editor/mcp_server.py）と同じ 7 操作を Hermes ツールとして出す。
+同梱の MCP サーバー（server/mcp_server.py）と同じ 7 操作を Hermes ツールとして出す。
 名前はコアのツールと衝突しないよう cutline_ を前置する。
 """
 from __future__ import annotations

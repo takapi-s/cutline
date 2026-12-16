@@ -1,8 +1,8 @@
 """Cutline エージェントツールの実装。
 
-既存の MCP サーバー（editor/mcp_server.py・依存なし）の ``call_tool`` をそのまま再利用し、
-STATE と編集ロジックを二重実装しない。エディタサーバーはゲートウェイと同じマシンの
-127.0.0.1:8770 で動いている前提（CUTLINE_EDITOR_BASE / EDITOR_BASE_URL で上書き可）。
+同梱の MCP サーバー（server/mcp_server.py・依存なし）の ``call_tool`` をそのまま再利用し、
+STATE と編集ロジックを二重実装しない。エディタサーバーは plugin_api.py が自動起動する
+（CUTLINE_EDITOR_BASE / EDITOR_BASE_URL で URL を上書き可。既定 http://127.0.0.1:8770）。
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-REPO = Path(os.environ.get("CUTLINE_EDITOR_REPO", "/home/takapi-s/Projects/youtube-highlight-uploader"))
+MCP_SERVER = Path(__file__).resolve().parent / "server" / "mcp_server.py"
 _MOD: Any = None
 
 _PREFIX = "cutline_"
@@ -21,7 +21,7 @@ _PREFIX = "cutline_"
 def _mcp() -> Any:
     global _MOD
     if _MOD is None:
-        path = REPO / "editor" / "mcp_server.py"
+        path = MCP_SERVER
         spec = importlib.util.spec_from_file_location("cutline_mcp", path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"mcp_server.py を読み込めません: {path}")

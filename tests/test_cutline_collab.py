@@ -16,8 +16,14 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-COLLAB = ROOT / "editor" / "cutline_collab.py"
-PLUGIN = ROOT / "hermes-plugin" / "cutline" / "desktop" / "plugin.js"
+_PKG = ROOT / "hermes-plugin" / "cutline"
+if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
+    _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
+
+PKG = _PKG
+SERVER_DIR = PKG / "server"
+COLLAB = SERVER_DIR / "cutline_collab.py"
+PLUGIN = PKG / "desktop" / "plugin.js"
 COLLAB_PROBE = ROOT / "tests" / "helpers" / "collab_probe.py"
 
 
@@ -196,7 +202,7 @@ def test_gitignore_covers_history_backup_and_lock_files():
 
 
 def test_save_endpoint_serialises_read_modify_write_and_writes_atomically():
-    src = (ROOT / "editor" / "app.py").read_text(encoding="utf-8")
+    src = (SERVER_DIR / "app.py").read_text(encoding="utf-8")
     assert "threading.Lock()" in src and "fcntl.flock" in src and "LOCK_EX" in src
     assert "with _save_critical_section(sp):" in src
     assert "os.replace(" in src

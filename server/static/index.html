@@ -626,16 +626,18 @@ async function boot() {
   $('#scriptSel').innerHTML = d.scripts.map((s) => `<option value="${escapeAttr(s.path)}">${escapeHtml(s.name)}</option>`).join('')
     || '<option value="">(scripts/*-script.json が見つかりません)</option>';
   $('#videoSel').innerHTML = d.media.map((m) => `<option value="${escapeAttr(m.path)}">${escapeHtml(m.name)}</option>`).join('');
-  const kain = d.scripts.find((s) => s.name.includes('kain30'));
-  if (kain) $('#scriptSel').value = kain.path;
-  const vid = d.media.find((m) => m.name.includes('ケイン - 30_8_15'));
-  if (vid) $('#videoSel').value = vid.path;
-  if (kain) {
-    const slug = kain.path.split('/').pop().replace('-script.json', '');
-    $('#projectDir').value = `/home/takapi-s/.hermes/profiles/youtube/cache/scratch/${slug}-render`;
+  // 汎用: サーバが mtime 降順で返す先頭（最新）の台本と動画を選び、projects_dir から作業ディレクトリを作る
+  const script = d.scripts[0] || null;
+  const video = d.media[0] || null;
+  if (script) {
+    $('#scriptSel').value = script.path;
+    const slug = String(script.path).split('/').pop().replace(/-script\.json$/, '').replace(/\.json$/, '');
+    const base = String(d.projects_dir || '').replace(/\/+$/, '');
+    if (base && slug) $('#projectDir').value = `${base}/${slug}-render`;
   }
+  if (video) $('#videoSel').value = video.path;
   await loadAudioFiles();
-  if (kain && vid) await openProject();
+  if (script && video && $('#projectDir').value.trim()) await openProject();
 }
 
 async function openProject() {

@@ -6,25 +6,39 @@ fastapi + httpx が要るので editor-venv の python で実行する（pytest 
 """
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+_PKG = ROOT / "hermes-plugin" / "cutline"
+if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
+    _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
+
+PKG = _PKG
+SERVER_DIR = PKG / "server"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+# モジュール import 時に ~/.hermes/cutline を作らないよう、先に一時データ根を指す
+os.environ["CUTLINE_DATA_DIR"] = tempfile.mkdtemp(prefix="cutline-data-")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-appmod = importlib.import_module("editor.app")
+# server/ が sys.path 先頭にあるので同梱 app.py が読まれる（repo 直下の app.py ではない）
+appmod = importlib.import_module("app")
 
 tmp = Path(tempfile.mkdtemp(prefix="cutline-collab-"))
 (tmp / "scripts").mkdir()
 (tmp / "media").mkdir()
 (tmp / "proj").mkdir()
-appmod.ROOT = tmp  # _safe(project_dir, [ROOT, ...]) の許可ルート
+appmod.ROOT = tmp  # 旧来の許可ルート attr（互換）
+appmod.OUTPUT_ROOTS = [tmp]  # _safe(project_dir, OUTPUT_ROOTS) の許可ルート
 appmod.PROJECT_ROOTS = [tmp / "scripts"]
 appmod.MEDIA_ROOTS = [tmp / "media"]
 appmod.AUDIO_ROOTS = [tmp / "audio"]
@@ -126,7 +140,7 @@ assert r.status_code == 409 and r.json()["error"] == "locked", (r.status_code, r
 assert r.json()["locked_ids"] == ["L0001"], r.json()
 
 # ---- 6. MCP サーバー / cutline_* ツールの流れ ----
-spec = importlib.util.spec_from_file_location("cutline_mcp_probe", ROOT / "editor" / "mcp_server.py")
+spec = importlib.util.spec_from_file_location("cutline_mcp_probe", SERVER_DIR / "mcp_server.py")
 mcp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mcp)
 

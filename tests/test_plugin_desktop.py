@@ -16,7 +16,11 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-PLUGIN = ROOT / "hermes-plugin" / "cutline" / "desktop" / "plugin.js"
+_PKG = ROOT / "hermes-plugin" / "cutline"
+if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
+    _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
+
+PLUGIN = _PKG / "desktop" / "plugin.js"
 PROBE = ROOT / "tests" / "helpers" / "plugin_probe.mjs"
 RENDER_PROBE = ROOT / "tests" / "helpers" / "plugin_render_probe.mjs"
 NODE = shutil.which("node")

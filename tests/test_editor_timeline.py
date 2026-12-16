@@ -1,6 +1,6 @@
 """字幕エディタのタイムライン座標変換（px↔秒）と音声ファイル解決の単体テスト。
 
-座標変換は editor/static/timeline.js にあり、ブラウザとテストで同じコードを使う。
+座標変換は同梱 server/static/timeline.js にあり、ブラウザとテストで同じコードを使う。
 ここでは node でそのモジュールを直接呼び出して検証する（node が無い環境ではスキップ）。
 """
 from __future__ import annotations
@@ -15,8 +15,13 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMELINE_JS = ROOT / "editor" / "static" / "timeline.js"
-PROJECT_FILES = ROOT / "editor" / "project_files.py"
+_PKG = ROOT / "hermes-plugin" / "cutline"
+if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
+    _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
+
+SERVER_DIR = _PKG / "server"
+TIMELINE_JS = SERVER_DIR / "static" / "timeline.js"
+PROJECT_FILES = SERVER_DIR / "project_files.py"
 
 NODE = shutil.which("node")
 

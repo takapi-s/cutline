@@ -101,15 +101,25 @@ const serverLines = [
 const historyEntries = []
 const QUERIES = {
   '/info': () => ({
-    version: '0.1.0',
+    version: '0.2.0',
     editor_base: 'http://127.0.0.1:8770',
-    media_base: 'http://100.77.14.110:8770',
-    scratch_dir: '/scratch',
+    media_base: 'http://192.0.2.10:8770',
+    data_dir: '/data',
+    projects_dir: '/data/projects',
+    scratch_dir: '/data',
     reachable: true,
+    autostart: true,
   }),
   '/projects': () => ({
-    scripts: [{ path: '/repo/scripts/kain30-script.json', name: 'kain30-script.json' }],
-    media: [{ path: '/mnt/v.mp4', name: 'Highlight - ケイン - 30_8_15 - Ranked Solo.mp4' }],
+    scripts: [
+      { path: '/data/scripts/first-script.json', name: 'first-script.json' },
+      { path: '/repo/scripts/kain30-script.json', name: 'kain30-script.json' },
+    ],
+    media: [
+      { path: '/mnt/v.mp4', name: 'Highlight - ケイン - 30_8_15 - Ranked Solo.mp4' },
+      { path: '/mnt/other.mp4', name: 'other.mp4' },
+    ],
+    projects_dir: '/data/projects',
   }),
   '/audio_files': () => ({ files: [{ path: '/repo/music/a.mp3', name: 'a.mp3' }] }),
 }
@@ -147,8 +157,8 @@ function fakeRest(pathname, opts = {}) {
         [0.5, 0.5, 0.2, 0.9, 0.9, 0.1, 0.3, 0.7],
       ],
       video: { path: '/mnt/v.mp4', url: '/media?path=%2Fmnt%2Fv.mp4', width: 1720, height: 720, duration: 225.6 },
-      project_dir: '/scratch/kain30-render',
-      script_path: '/repo/scripts/kain30-script.json',
+      project_dir: '/data/projects/first-render',
+      script_path: '/data/scripts/first-script.json',
       render_stale: false,
     })
   }
@@ -188,10 +198,10 @@ function fakeRest(pathname, opts = {}) {
     return saveHold ? saveHold.then(respond) : Promise.resolve(respond())
   }
   if (pathname === '/render') {
-    return Promise.resolve({ job_id: 'abc123', out: '/scratch/kain30-render/render.mp4', log: '/l' })
+    return Promise.resolve({ job_id: 'abc123', out: '/data/projects/first-render/render.mp4', log: '/l' })
   }
   if (pathname.startsWith('/job/')) {
-    return Promise.resolve({ job_id: 'abc123', status: 'ok', out: '/scratch/kain30-render/render.mp4', elapsed: 1.2, tail: 'done' })
+    return Promise.resolve({ job_id: 'abc123', status: 'ok', out: '/data/projects/first-render/render.mp4', elapsed: 1.2, tail: 'done' })
   }
   return Promise.reject(new Error('unexpected rest: ' + pathname))
 }
@@ -603,7 +613,8 @@ assert.equal(savedPayloads.length, 0, 'no save yet before the debounce fires')
 await flush(1400)
 assert.equal(savedPayloads.length, 1, 'exactly one save for the shared doc, got ' + savedPayloads.length)
 let pl = savedPayloads[0]
-assert.equal(pl.script_path, '/repo/scripts/kain30-script.json')
+assert.equal(pl.script_path, '/data/scripts/first-script.json')
+// 汎用の初期選択: 最新台本（先頭）+ projects_dir 由来の作業ディレクトリ + 最新動画。前回選択の再利用は plugin_probe で検証
 assert.equal(pl.lines[0].at, 1.9)
 assert.equal(pl.lines[1].pos.x, 860)
 assert.equal(pl.lines[1].pos.y, 110)

@@ -1,11 +1,15 @@
-"""字幕位置・文言をGUIで編集して再レンダリングするローカルWebアプリ。
+"""Cutline エディタサーバー（字幕位置・文言をGUIで編集して再レンダリングするローカルWebアプリ）。
 
-サーバー上でホストし、tailnet 経由で手元のPCから開く想定。
-- 動画の上に台本の行を重ねて表示し、ドラッグで位置を決める
-- 行の文言・開始時刻・サイズ・色を編集してJSONに保存
-- 保存した内容で ffmpeg（ASS焼き込み）を再実行
+Cutline プラグインパッケージ（server/）に同梱され、ゲートウェイの plugin_api.py が
+未起動なら自動起動する（単体起動も可: ``python server/app.py``）。パスは許可したルート
+配下のみ。
 
-パスは許可したルート配下のみ（既定: /mnt/insight-capture と プロジェクト直下）。
+環境変数:
+- ``CUTLINE_DATA_DIR``: データ根（既定 ``~/.hermes/cutline``）。``scripts/`` ``projects/`` を自動作成
+- ``CUTLINE_PROJECTS_DIR``: 出力プロジェクト置き場（既定 ``<DATA_DIR>/projects``）
+- ``CUTLINE_MEDIA_ROOTS`` / ``CUTLINE_PROJECT_ROOTS`` / ``CUTLINE_AUDIO_ROOTS``: os.pathsep 区切りの追加ルート
+- ``CUTLINE_RENDER_PYTHON``: レンダー実行 python（既定 sys.executable）
+- ``EDITOR_HOST`` / ``EDITOR_PORT``: 待ち受け（既定 127.0.0.1:8770）
 """
 from __future__ import annotations
 
@@ -27,24 +31,48 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:  # audio_settings はリポジトリ直下のモジュール
+# server/ 同梱モジュール（audio_settings / subtitle_style / make_longform / mcp_server）を読む
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-try:  # `python editor/app.py` で直接起動したときは editor/ が sys.path に入る
+try:  # パッケージとして import された場合
     from . import cutline_collab as collab
     from . import project_files
-except ImportError:
+except ImportError:  # `python server/app.py` / spec ロード時は server/ が sys.path に入る
     import cutline_collab as collab
     import project_files
 
 import audio_settings
 
-STATIC = Path(__file__).resolve().parent / "static"
-VENV_PY = ROOT / ".venv" / "bin" / "python"
-MEDIA_ROOTS = [Path("/mnt/insight-capture"), ROOT]
-PROJECT_ROOTS = [ROOT / "scripts", ROOT / "projects"]
-AUDIO_ROOTS = [ROOT / "bgm", ROOT / "music", Path("/mnt/insight-capture")]
+
+def _env_paths(name: str) -> list[Path]:
+    """os.pathsep 区切りのパス環境変数（空要素は無視、~ 展開）。"""
+    out: list[Path] = []
+    for part in os.environ.get(name, "").split(os.pathsep):
+        part = part.strip()
+        if part:
+            out.append(Path(part).expanduser())
+    return out
+
+
+DATA_DIR = Path(os.environ.get("CUTLINE_DATA_DIR") or (Path.home() / ".hermes" / "cutline")).expanduser()
+SCRIPTS_DIR = DATA_DIR / "scripts"
+PROJECTS_DIR = Path(os.environ.get("CUTLINE_PROJECTS_DIR") or (DATA_DIR / "projects")).expanduser()
+for _d in (DATA_DIR, SCRIPTS_DIR, PROJECTS_DIR):
+    try:
+        _d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+MEDIA_ROOTS = [DATA_DIR] + _env_paths("CUTLINE_MEDIA_ROOTS")
+PROJECT_ROOTS = [SCRIPTS_DIR, PROJECTS_DIR] + _env_paths("CUTLINE_PROJECT_ROOTS")
+AUDIO_ROOTS = [DATA_DIR / "bgm", DATA_DIR / "music"] + _env_paths("CUTLINE_AUDIO_ROOTS") + MEDIA_ROOTS
+# project_dir / rendered の書き込み・読み出し許可ルート（旧 ROOT 相当も含む）
+OUTPUT_ROOTS = [DATA_DIR, PROJECTS_DIR] + PROJECT_ROOTS + MEDIA_ROOTS
+RENDER_PY = os.environ.get("CUTLINE_RENDER_PYTHON") or sys.executable
+MAKE_LONGFORM = ROOT / "make_longform.py"
+STATIC = ROOT / "static"
 AUDIO_MIME = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg"}
 JOBS: dict[str, dict] = {}
 
@@ -169,18 +197,22 @@ def projects() -> dict:
     for root in PROJECT_ROOTS:
         if not root.is_dir():
             continue
-        for p in sorted(root.rglob("*.json")):
+        for p in root.rglob("*.json"):
             if p.name.endswith("-script.json") or p.name.startswith("script"):
-                scripts.append({"path": str(p), "name": p.name})
+                try:
+                    scripts.append({"path": str(p), "name": p.name, "mtime": p.stat().st_mtime})
+                except OSError:
+                    continue
+    scripts.sort(key=lambda x: x.get("mtime", 0), reverse=True)
     # 動画は新しい順に全件返す（切り出すと目的の動画が選べなくなる）
-    return {"media": media, "scripts": scripts}
+    return {"media": media, "scripts": scripts, "data_dir": str(DATA_DIR), "projects_dir": str(PROJECTS_DIR)}
 
 
 @app.get("/api/project")
 def project(script_path: str = Query(...), project_dir: str = Query(...),
             source_video: str = Query(...)) -> dict:
     sp = _safe(script_path, PROJECT_ROOTS)
-    pd = _safe(project_dir, [ROOT, Path("/home/takapi-s/.hermes")])
+    pd = _safe(project_dir, OUTPUT_ROOTS)
     sv = _safe(source_video, MEDIA_ROOTS)
     script = collab.normalize_script(_load(sp))
     durations = _line_durations(pd, script)
@@ -253,7 +285,7 @@ def media(path: str = Query(...)) -> FileResponse:
 @app.get("/api/line_audio")
 def line_audio(project_dir: str = Query(...), index: int = Query(...)) -> FileResponse:
     """その行の音声 wav（lines/NNN-*.wav）を返す。無ければ404。"""
-    pd = _safe(project_dir, [ROOT, Path("/home/takapi-s/.hermes")])
+    pd = _safe(project_dir, OUTPUT_ROOTS)
     p = project_files.line_audio_path(pd, index)
     if p is None or not p.is_file():
         raise HTTPException(404, f"no audio for line {index}")
@@ -262,7 +294,7 @@ def line_audio(project_dir: str = Query(...), index: int = Query(...)) -> FileRe
 
 @app.get("/api/audio_files")
 def audio_files() -> dict:
-    """BGM候補（ROOT/bgm, ROOT/music, /mnt/insight-capture の直下）。"""
+    """BGM候補（DATA_DIR/bgm, DATA_DIR/music, メディア根の直下）。"""
     return {"files": project_files.list_audio_files(AUDIO_ROOTS)}
 
 
@@ -329,14 +361,15 @@ def save(payload: SavePayload):
 @app.post("/api/render")
 def render(payload: RenderPayload) -> dict:
     sp = _safe(payload.script_path, PROJECT_ROOTS)
-    pd = _safe(payload.project_dir, [ROOT, Path("/home/takapi-s/.hermes")])
+    pd = _safe(payload.project_dir, OUTPUT_ROOTS)
     sv = _safe(payload.source_video, MEDIA_ROOTS)
     script = _load(sp)
     audio = audio_settings.resolve_audio(script.get("meta"), {"game_volume": payload.game_volume})
     _check_bgm(audio["bgm"]["path"])
     job_id = uuid.uuid4().hex[:12]
+    pd.mkdir(parents=True, exist_ok=True)
     out = pd / payload.out_name
-    cmd = [str(VENV_PY), str(ROOT / "make_longform.py"), str(sv), str(sp),
+    cmd = [RENDER_PY, str(MAKE_LONGFORM), str(sv), str(sp),
            "--out", str(out), "--outdir", str(pd),
            "--start", str(payload.start),
            "--game-volume", str(audio["game_volume"]),
@@ -381,7 +414,7 @@ def job(job_id: str) -> dict:
 
 @app.get("/rendered")
 def rendered(path: str = Query(...)) -> FileResponse:
-    p = _safe(path, [ROOT, Path("/home/takapi-s/.hermes")])
+    p = _safe(path, OUTPUT_ROOTS)
     if not p.is_file():
         raise HTTPException(404, "no output yet")
     return FileResponse(p, media_type="video/mp4")
@@ -389,7 +422,15 @@ def rendered(path: str = Query(...)) -> FileResponse:
 
 @app.get("/api/health")
 def health() -> JSONResponse:
-    return JSONResponse({"ok": True, "root": str(ROOT), "media_roots": [str(m) for m in MEDIA_ROOTS]})
+    return JSONResponse({
+        "ok": True,
+        "root": str(ROOT),
+        "data_dir": str(DATA_DIR),
+        "projects_dir": str(PROJECTS_DIR),
+        "scripts_dir": str(SCRIPTS_DIR),
+        "media_roots": [str(m) for m in MEDIA_ROOTS],
+        "project_roots": [str(m) for m in PROJECT_ROOTS],
+    })
 
 
 if __name__ == "__main__":

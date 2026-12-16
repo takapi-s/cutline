@@ -1,131 +1,320 @@
-# Cutline
+# Cutline — Hermes プラグインパッケージ（動画編集プラグイン）
 
-**Cutline** is a video-editing and subtitle-timeline workflow for Hermes Desktop:
-a Hermes plugin (agent tools + native UI) plus a local FastAPI editor backend.
-Both a human (timeline UI) and a Hermes agent (`cutline_*` tools) read and edit the
-same project — a video path plus a script JSON (`meta` + `lines`) — with optimistic
-locking, line locks, history, and live sync between the two.
-
-It was built for long-form gameplay commentary: a script JSON holds timed lines
-(`at` seconds + text and per-line caption position), synthesised voice is cached
-per line, mixed over the game audio, and burned in as subtitles by ffmpeg.
-
-## Current state
-
-- **Editor server** (`editor/app.py`, FastAPI): project list/open/save, revision +
-  optimistic lock (409 on stale `base_revision`), per-line `locked`/`id`/`origin`,
-  history (`.history.jsonl`), line audio, audio-only mix, full render jobs
-  (ASS burn-in via ffmpeg), Range streaming for media.
-- **Hermes plugin** (`hermes-plugin/cutline/`): unified package —
-  7 agent tools (`cutline_*`), gateway `plugin_api.py` proxy, and a Hermes Desktop
-  UI (`desktop/plugin.js`: page + right-panel pane via `host.openWorkspace`,
-  sidebar, ⌘K commands, status bar item). The UI polls the revision and merges
-  external changes (3-way per-line merge; conflicts favour local edits).
-- **Script pipeline** (`make_longform.py`, `audio_settings.py`, `subtitle_style.py`):
-  per-line TTS with an on-disk cache, voice track assembly + peak normalisation,
-  game-audio ducking (sidechain) + optional single BGM, ASS subtitle styling
-  (per-line `\pos`, size, colour), ffmpeg render.
-  The default TTS backend is a local **Qwen3-TTS** HTTP endpoint
-  (`127.0.0.1:8140/v1/tts`). Anything answering that contract can be substituted
-  with `--voice-db` etc.; a pluggable provider adapter is on the roadmap.
-- **Tests**: 295 pytest tests + Node probes (jsdom) cover collab logic, HTTP/MCP
-  tools, plugin UI probes and editor timeline/audio.
-
-## Repository layout
+動画編集プラグイン **Cutline**（旧「字幕エディタ」）の unified package（agent+desktop）。
+YouTube ハイライトの字幕タイムライン編集と 音量/BGM ミックスを Hermes Desktop のページ／右パネルと
+エージェントツールから扱う。**このリポジトリのルートがそのままプラグインパッケージ**で、
+`hermes plugins install <owner>/<repo> --enable` だけで（サーバー同梱・自動起動・スキル同梱で）利用できる。
 
 ```
-editor/                 FastAPI editor server (+ static legacy web UI)
-hermes-plugin/cutline/  Hermes plugin package (plugin.yaml, dashboard/, desktop/)
-tests/                  pytest + node probes
-docs/                   CUTLINE_REQUIREMENTS.md, ROADMAP.md
-audio_settings.py       meta.audio normalisation (voice_db, game_volume, ducking, bgm)
-subtitle_style.py       ASS styling from script lines (\pos, size, colour)
-make_longform.py        TTS -> voice.wav -> mix -> burn subtitles -> render
+<repo root>/
+├── plugin.yaml            # エージェント側: 名前・版・7 ツールの宣言
+├── __init__.py            # register(ctx): cutline_* ツール + 同梱スキルを登録
+├── schemas.py             # ツール定義（LLM が読むスキーマ）
+├── tools.py               # 同梱 MCP サーバー（server/mcp_server.py）の call_tool を共有
+├── dashboard/
+│   ├── manifest.json      # { "name": "cutline", "api": "plugin_api.py" }
+│   └── plugin_api.py      # /api/plugins/cutline/* … 同梱エディタを自動起動して中継
+├── desktop/
+│   └── plugin.js          # Hermes Desktop プラグイン（フルページ + 右パネル + ⌘K + ステータスバー）
+├── server/                # 同梱エディタサーバー（FastAPI）＋レンダー（ffmpeg）
+│   ├── app.py             #   起動: python server/app.py（plugin_api が未起動時に自動起動）
+│   ├── cutline_collab.py / project_files.py / mcp_server.py
+│   ├── audio_settings.py / subtitle_style.py / make_longform.py
+│   └── static/            #   index.html / timeline.js
+├── skills/
+│   └── script-generation/ # 同梱スキル（cutline:script-generation。SKILL.md + scripts/sample_video.sh）
+├── docs/                  # 要件定義・ロードマップ
+└── tests/                 # pytest（plugin / desktop probe / エディタ / 協調編集）
 ```
 
-## Requirements
-
-- Python 3.10+ (stdlib + `fastapi`, `uvicorn`, `pydantic`, `httpx`, `pytest`)
-- ffmpeg / ffprobe on PATH
-- A TTS endpoint (default: local Qwen3-TTS at `http://127.0.0.1:8140/v1/tts`)
-- Hermes Desktop (for the plugin UI/tools) — the editor server also runs standalone
-
-## Quick start (standalone editor server)
+## クイックスタート（新しい環境）
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-EDITOR_HOST=0.0.0.0 EDITOR_PORT=8770 .venv/bin/python editor/app.py
-# open http://127.0.0.1:8770/  (legacy web editor; the Hermes plugin is the main UI)
+hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git URL / owner/repo 形式）
 ```
 
-Tests:
+1. インストールされた unified package は `<HERMES_HOME>/plugins/cutline/` に入り、`--enable` で有効化される。
+   `desktop/` ハーフはホスト側の仕組み（`hermes_cli/desktop_plugin_halves.py` / Electron の reconcile）が
+   `<root>/desktop-plugins/cutline/` へ複製する（リモートのゲートウェイに接続する Desktop では、そのゲートウェイのホストに
+   対して同じ複製が行われる。届かない場合は `desktop/plugin.js` を手で `<app>/desktop-plugins/cutline/` に置く）。
+2. ゲートウェイ（または次の再起動）でプラグインが有効になる。
+3. Hermes Desktop を開く → 右パネルに **Cutline** タブが自動で開き（初回起動時に `openWorkspace`）、`+` メニュー・
+   サイドバー・`⌘K`・ステータスバーの「Cutline」からも開ける。
+4. バックエンド（`plugin_api.py`）はリクエスト時にエディタサーバーへ `/api/health` を確認し、**未起動なら同梱の
+   `server/app.py` を自動起動**して health を待つ（既定 `http://127.0.0.1:8770`）。既に systemd 等でエディタが
+   動いていればそれを使う。データ根 `<HERMES_HOME>/cutline/`（`scripts/`・`projects/`・`logs/`）は自動作成される。
 
-```bash
-.venv/bin/python -m pytest tests -q
-node --check hermes-plugin/cutline/desktop/plugin.js
-```
+前提: `ffmpeg` / `ffprobe`（レンダー・尺の実測に使用）。エディタとレンダーはゲートウェイと同じ Python
+（`sys.executable`、FastAPI はプラグインAPI自体が動いている環境にあるもの）で動く。別 Python にしたい場合は
+`CUTLINE_EDITOR_PYTHON` / `CUTLINE_RENDER_PYTHON` で指定する。TTS 音声（`voice.wav`）を使う場合は任意で TTS 環境を用意。
 
-## Install as a Hermes plugin
+> hermes-agent 側: `+`（Open in this panel）メニューにプラグイン提供ペイン／常設 opener を出すパッチ
+> （ブランチ `feat/desktop-panel-menu-plugin-panes`、`477874ff84` + `34ed588cbf`）が上流に入るまでは、
+> 右パネルへの自動表示・⌘K・ステータスバー・ペインの✕/再表示は動くが、`+` メニューには Cutline 行が出ない
+> （右パネルは初回から Cutline タブで埋まっているため実用上は困らない）。
 
-1. **Gateway half**: copy `hermes-plugin/cutline/` to
-   `~/.hermes/profiles/<profile>/plugins/cutline/` and add `cutline` to
-   `plugins.enabled` in that profile's `config.yaml` (or
-   `hermes --profile <profile> plugins enable cutline`). The gateway imports
-   `dashboard/plugin_api.py` and serves `/api/plugins/cutline/*`.
-2. **Desktop half**: copy `hermes-plugin/cutline/desktop/plugin.js` to
-   `<HERMES_HOME>/desktop-plugins/cutline/plugin.js` (the gateway also serves it
-   via `/api/desktop-plugins/*`). Enable the plugin in Hermes Desktop and reload.
-3. The plugin's backend proxies to the editor server (`CUTLINE_EDITOR_BASE`,
-   default `http://127.0.0.1:8770`). Set `CUTLINE_MEDIA_BASE` to the editor's
-   reachable URL for `<video>`/`<audio>` sources.
+## 仕組み
 
-### Environment variables
+- エディタサーバーはこのパッケージに同梱（`server/app.py`）。旧「リポジトリ直下の `editor/` + 別 systemd unit」は不要。
+- `dashboard/plugin_api.py` はゲートウェイ内で動き、エディタサーバーへ JSON/バイナリを中継する。
+  デスクトップは `ctx.rest('/…')` → `/api/plugins/cutline/…` で叩く。
+- エディタが未起動なら `plugin_api.py` が自動起動（下記「エディタの自動起動」）。起動もできない場合は
+  `503` + `{"error":"editor_unreachable", "detail": …}` を返す。
+- バイナリ（動画・行音声・BGM 試聴・レンダー結果）は `ctx.rest` では扱えないため、`/info` が返す **`media_base`**
+  を `<video src>` / `<audio src>` に直接使う。既定は `CUTLINE_EDITOR_BASE`（＝通常 `http://127.0.0.1:8770`）。
+  デスクトップからエディタへ直接届かない構成では、同じ `/api/plugins/cutline` 配下の
+  `/media`・`/line_audio`・`/bgm_audio`・`/rendered` がストリーミング中継（Range 対応）するので、
+  `CUTLINE_MEDIA_BASE` を plugins API のベース URL に差し替える。
+- 個人環境固有の既定値（個人パス・固定 IP・固有台本名）は既定値に持たない。上書きは環境変数で行う。
 
-| variable | default | purpose |
+## エディタの自動起動（plugin_api.py）
+
+- リクエスト時（`/info`・各プロキシ）に `/api/health` を確認 → ループバック（`127.0.0.1`/`localhost`/`::1`）で
+  未起動なら `CUTLINE_EDITOR_PYTHON`（既定 `sys.executable`）で `server/app.py` を detached 起動
+  （`start_new_session=True`、stdout/stderr は `<DATA_DIR>/logs/editor.log`）。起動後 `CUTLINE_EDITOR_START_TIMEOUT`
+  秒まで health をポーリング（0.15 秒間隔）。
+- 多重起動防止: health 確認 → `<DATA_DIR>/editor.autostart.lock` の `flock(LOCK_EX|LOCK_NB)` →
+  `<DATA_DIR>/editor.pid` の生きたプロセス確認、の順に排他。別リクエストが起動中なら spawn せず health を待つ。
+- 自動起動を無効にする: `CUTLINE_EDITOR_AUTOSTART=0`（外部の systemd 等で常時起動する場合）。ループバック以外の
+  `CUTLINE_EDITOR_BASE` では自動起動しない。
+- 起動したエディタへは現在の環境変数（`CUTLINE_MEDIA_ROOTS` 等）と `EDITOR_HOST=127.0.0.1`・
+  `EDITOR_PORT=<EDITOR_BASE のポート>`・`CUTLINE_DATA_DIR`・`CUTLINE_PROJECTS_DIR` を渡す。
+- エディタ自体は単体でも起動できる: `python server/app.py`（`EDITOR_HOST`/`EDITOR_PORT`、既定 127.0.0.1:8770）。
+  既存の systemd unit 等が 8770 で動いている場合はそのまま使われる（二重起動しない）。
+
+## 環境変数（すべて任意）
+
+| 変数 | 既定 | 用途 |
 |---|---|---|
-| `CUTLINE_EDITOR_BASE` | `http://127.0.0.1:8770` | editor server the gateway/tools call |
-| `CUTLINE_MEDIA_BASE` | `http://100.77.14.110:8770` | media base the desktop UI fetches video/audio from (change for your host) |
-| `CUTLINE_SCRATCH_DIR` | `~/.hermes/profiles/youtube/cache/scratch` | default work dir suggestion |
-| `CUTLINE_EDITOR_REPO` | `/home/takapi-s/Projects/youtube-highlight-uploader` | where `editor/mcp_server.py` lives |
-| `CUTLINE_EDITOR_TIMEOUT` | `90` | JSON proxy timeout (seconds) |
+| `CUTLINE_EDITOR_BASE` | `http://127.0.0.1:8770` | バックエンド／ツールが叩くエディタサーバー。ループバックなら未起動時に自動起動 |
+| `CUTLINE_MEDIA_BASE` | = `CUTLINE_EDITOR_BASE` | デスクトップが動画・音声を直接取りに行く先（plugins API のベースに差し替え可） |
+| `CUTLINE_DATA_DIR` | `~/.hermes/cutline` | データ根。`scripts/` `projects/` `logs/` を自動作成 |
+| `CUTLINE_PROJECTS_DIR` | `<DATA_DIR>/projects` | 出力プロジェクトの置き場（UI の初期作業ディレクトリの親） |
+| `CUTLINE_MEDIA_ROOTS` | （`DATA_DIR` のみ） | 動画を探す追加ルート（`os.pathsep` 区切り） |
+| `CUTLINE_PROJECT_ROOTS` | （`DATA_DIR/scripts`, `DATA_DIR/projects` のみ） | 台本 JSON を探す・保存を許す追加ルート（`os.pathsep` 区切り） |
+| `CUTLINE_AUDIO_ROOTS` | `DATA_DIR/bgm`, `DATA_DIR/music` + メディアルート | BGM 候補の追加ルート |
+| `CUTLINE_EDITOR_PYTHON` | `sys.executable` | エディタ自動起動に使う Python |
+| `CUTLINE_RENDER_PYTHON` | `sys.executable` | `make_longform.py`（ffmpeg レンダー）に使う Python |
+| `CUTLINE_EDITOR_AUTOSTART` | `1` | `0` で自動起動を無効化 |
+| `CUTLINE_EDITOR_START_TIMEOUT` | `20` | 自動起動の health 待ち秒数 |
+| `CUTLINE_EDITOR_TIMEOUT` | `90` | プロキシの upstream timeout 秒 |
 
-> Note: default values in source reflect the author's original host layout
-> (`/home/takapi-s/...`, `/mnt/insight-capture`, and an example project name in
-> the initial selection logic). They are defaults only — set the environment
-> variables (or edit the constants) for your machine. Making all defaults
-> configurable is tracked in `docs/ROADMAP.md`.
+`CUTLINE_*` はゲートウェイのプロファイル `.env`（`<HERMES_HOME>/profiles/<profile>/.env`）か、ゲートウェイの
+systemd unit の `Environment=` に書く（plugin host の子プロセスへ継承される）。`CUTLINE_EDITOR_TIMEOUT` のみ
+環境変数名は従来どおり。
 
-## Script JSON
+### 既存環境のパスを引き継ぐ例（任意）
 
-```jsonc
-{
-  "meta": {
-    "voice": "Ono_Anna",
-    "instruct": "明るく自然な実況の口調で、少しだけ砕けて",
-    "audio": { "voice_db": 0.0, "game_volume": 0.3, "ducking": true,
-               "bgm": { "path": null, "volume": 0.33, "loop": true, "fade_in": 1.5, "fade_out": 1.5 } }
-  },
-  "revision": 3,
-  "lines": [
-    { "id": "L0001", "at": 14.0, "text": "…", "pos": { "x": 860, "y": 110 }, "size": 54,
-      "locked": false, "origin": { "by": "human", "at": "…Z", "revision": 2 } }
-  ]
-}
+個人環境のファイルをデータ根の外に置いている場合は、環境変数で明示する（README は例示のため任意のパス）:
+
+```dotenv
+CUTLINE_DATA_DIR=~/.hermes/cutline
+CUTLINE_PROJECTS_DIR=/path/to/your/projects
+CUTLINE_PROJECT_ROOTS=/path/to/your/scripts:/path/to/your/projects
+CUTLINE_MEDIA_ROOTS=/path/to/your/media:/path/to/your/repo
+CUTLINE_MEDIA_BASE=http://editor-host:8770
 ```
 
-Render (voice + mix + subtitles):
+## 同梱スキル
 
-```bash
-.venv/bin/python make_longform.py <video.mp4> <script.json> --out out/render.mp4 --outdir out --burn
+- `skills/script-generation/SKILL.md` を `__init__.py` の `register(ctx)` が `ctx.register_skill(...)` で登録し、
+  プラグイン有効時のみ **`cutline:script-generation`** として見える（プロファイルの `skills/` にはコピーされない）。
+- プラグインを無効化すると自動的に見えなくなる。既存プロファイル側スキルとは別名前空間（`cutline:`）なので衝突しない。
+- `skills/script-generation/scripts/sample_video.sh` は動画から一定間隔でフレームを抜く補助スクリプト。
+
+## 手動配置・移行メモ
+
+- 手動で入れる場合: リポジトリの中身を `<HERMES_HOME>/plugins/cutline/`（またはプロファイルの `plugins/cutline/`）へ配置し、
+  `config.yaml` の `plugins.enabled` に `cutline` を追加（`hermes plugins enable cutline` でも可）。
+  デスクトップ側だけ手動なら `desktop/plugin.js` を `<desktop-plugins ルート>/cutline/plugin.js` に置き、
+  `⌘K` → **Reload desktop plugins**。
+- 旧プラグイン `commentary-editor` からの移行: 旧 `plugins/commentary-editor/` と `plugins.enabled` の旧 id を削除し、
+  `cutline` を有効化。**旧 pane id がレイアウトに残るため `⌘K` → Reset layout が必要な場合がある**。
+- 旧来の `editor/` + 別 systemd unit 構成のままでも動く（`CUTLINE_EDITOR_BASE` がヘルス応答すれば自動起動は走らない）。
+
+## 右パネルのペイン（`host.openWorkspace` / `surface: 'tool-panel'`）
+
+同じエディタを **右パネルのタブ** としても開ける（`desktop/plugin.js` の `openEditorPane`）。ペインはプラグインの
+`panes` contribution ではなく **SDK の `host.openWorkspace('cutline', { surface: 'tool-panel', ... })`** で登録する
+（参照: hermes-agent `apps/desktop/src/sdk/open-workspace.ts`）。
+
+```js
+host.openWorkspace('cutline', {
+  surface: 'tool-panel',      // portal シェルでは右カラムのツールパネル（Overview と同じゾーン）に入る
+  title: 'Cutline',
+  minWidth: '16rem',
+  render: () => jsx(EditorPage, { ctx }),
+  onClose: () => { /* 閉じたことを ctx.storage に記録 */ },
+})
 ```
 
-## Requirements document
+- **どのペインになるか**: portal シェルでは pane id **`plugin-workspace:cutline`** のホスト所有ペインとして
+  `data: { placement: 'right', dock: { pane: 'portal-overview', pos: 'center' } }` で登録され、Overview と同じ
+  右カラムのタブに並ぶ（classic シェルではメインのワークスペースタブになる。SDK の仕様）。
+  `minWidth` は既定 22rem だと右カラムの最小幅を押し広げるため **16rem** に下げてある。
+- **✕（閉じる）で閉じられる。しかもプラグインは無効化されない**: ホスト所有ペインは source が `plugin:*` でなく
+  `registerPaneCloser` を持つため、タブの ✕・右クリック Close / Close others・⌘W は `tree/store.ts` の
+  `closeTreePane` の「プラグイン唯一のペインを閉じる → `setPluginEnabled(false)`」分岐に入らず、**そのペインだけ**を
+  登録解除 + ツリーから除去する（`openPluginWorkspace` の close → `onClose`）。ルート `/cutline`・サイドバー nav・
+  ステータスバー・⌘K・7 ツールは生きたまま。
+  （プラグインの `panes` contribution として登録すると `source: 'plugin:cutline'` になり、✕ がプラグイン全体を
+  無効化する。以前の `uncloseable: true` はその回避策だったが ✕ が消えるため、openWorkspace 方式に変更した）
+- **再表示**: 閉じると登録ごと消える（dismiss ではない）ので、開き直しは `openWorkspace` の再呼び出し。
+  同じ pane id なので元の位置・状態で戻る。
+  - `⌘K` → **「Cutline を右パネルで開く」**（`cutline.openPane`）
+  - **ステータスバー項目「Cutline」**（`STATUSBAR_AREAS.right`、order 140。`host.paneVisibility('plugin-workspace:cutline')`
+    を `useValue` で購読し、`aria-pressed` に反映。クリックで閉じていれば開き、開いていれば前面へ）
+  - **`+`（Open in this panel）メニュー**: hermes-agent の `PortalPanelAddToolMenu` は panes contribution /
+    `registerToolPanelPane` 済みペイン（`isRegisteredToolPanelPane`）に加え、**プラグインが
+    `host.registerPanelOpener({ id, paneId, title, codicon, open })` で登録した常設 row** を一覧する
+    （`feat/desktop-panel-menu-plugin-panes` のパッチ適用時）。Cutline は opener `cutline:pane-opener`
+    （paneId `plugin-workspace:cutline`）を起動時に登録するので、**✕ で閉じた後（openWorkspace の登録が
+    消えた後）も「Cutline」行が残り**、クリックで `openEditorPane`（openWorkspace 再登録 + reveal）が走る。
+    ペインが開いていて pane contribution も一覧される間は pane id で 1 行に畳まれる（`pluginPanelOpenerRows`）。
+- **起動時**: プラグイン読み込み時に**毎回**自動で開く（右カラムに Cutline タブが用意され、`+` メニューにも
+  Cutline が最初から出る）。`openWorkspace` は内部で reveal するため、起動時の自動オープンでは直後に
+  `host.revealPane('portal-overview')` で前面を Overview に戻す。`openWorkspace` は右カラムを展開する
+  （折りたたみは解除される）点に注意。開いた後で ✕ で閉じた場合は ⌘K／ステータスバーで開き直す
+  （次回起動時はまた自動で開く。`ctx.storage` の `paneClosed` は直前のセッションで閉じた記録として残る）。
+- **ペインを閉じても編集中の内容は失わない**: ドキュメントはモジュールレベルの共有ストア（後述）にあり、
+  ペインを閉じてもメモリに残る。未保存の変更は閉じる（アンマウント）時に共有ストアの `saveDocWithCtx`
+  フォールバックが保存する（保存済みなら追加保存なし）。開き直すと同じ内容がそのまま表示される。
+- **旧デスクトップ**（`host.openWorkspace` が無い）ではフルページ `/cutline` にフォールバックする。
+- **起動直後の配置修復**: 起動途中は `$portalShell.get()` が確定しておらず `openWorkspace` が `placement: 'main'` のタブを作ることがある（右パネルに出ず `+` メニューにも出ない）。そこで `host.isPortalShell()` の結果を `paneOpenedInPortal` に記録し、150/800/2500ms の遅延リトライとステータスバー項目の `usePortalShell()` 変化で `ensureEditorPane(ctx)` が配置を検証する。portal=true なのに main で開いていたら閉じて tool-panel で開き直す。✕ で閉じた後（`paneClosedByUser`）は自動リトライで開き直さない。`isPortalShell` / `registerPanelOpener` が無い旧デスクトップでは従来どおり openWorkspace のみ動作する。
+- **レイアウトはアプリ全体で共有（他の BOT／プロファイルでも同じ右パネルが出る）**: Hermes Desktop の
+  レイアウトツリーは `hermes.desktop.layoutTree.v2[.portal]`（シェル × インターフェースモード別）に保存される
+  **ウィンドウ全体で 1 つ** のレイアウトで、`workspace-scope.ts` の `$workspaceMode` / `$workspaceOwnerKey` は
+  「シグナル」であってペインの表示を分けるフィルタではない（bot チャットはメインのタブ列に並ぶ普通のタブ）。
+  そのため YouTube 用プロファイルのチャットでも他の BOT のチャットでも同じ右パネルが見える。これは仕様どおりで、
+  プラグイン側（SDK）から BOT／セッション単位にスコープする手段は無い。
+- **以前の版（`area: 'panes'` の `cutline:pane`）から移行する場合**: pane id が `plugin-workspace:cutline` に
+  変わるので **`⌘K` → Reset layout** でレイアウトを初期化する（旧 `cutline:pane` は未知のタブ `missingPane` として
+  残る）。Reset layout 後は起動時に自動で右カラムへ入る。
 
-The scope and accepted design are in [`docs/CUTLINE_REQUIREMENTS.md`](docs/CUTLINE_REQUIREMENTS.md)
-(v0.2): single source of truth, human/AI parity, revision + locks + history,
-human/AI co-editing as the first milestone, TTS provider adapter next,
-cut/trim editing and telop effects deferred; character art/lip-sync is in scope later.
+### 狭い幅（ペイン）でのレイアウト
 
-## License
+コンテナ幅を `ResizeObserver` で測り、**900px 未満** で縦積みに切り替える（`layoutMode(width)`）。
 
-MIT — see [LICENSE](LICENSE).
+- ヘッダーは折り返し（2 段）になり、台本・ディレクトリ・動画・開く・保存・レンダーが溢れない
+- 上段は「プレビュー（再生バー付き）＋ その下にインスペクタ（タブ: 字幕 / 音声 / 行一覧、既定高 作業領域の 30%・170〜260px、境界ドラッグで変更可）」
+- タイムラインは下段のまま（残りの高さ約 42%、下限 240px）
+- DOM 構造は変えずクラスとスタイルだけ切り替える（ツリーを組み替えると `<video>` が作り直されるため）
+- フルページ（1440/1920）のレイアウトは従来どおり
+
+さらに **520px 未満は `ultra`**（右カラム既定幅 ~300px 想定。`layoutMode(width).ultra`）:
+
+- ヘッダー: 余白とボタンを詰め、台本・動画の select を 50% 幅で並べ、**作業ディレクトリの入力欄は隠す**（幅を優先。自動導出の値を使う）、
+  mix-only と「再生に追従」の文字ラベルは隠してチェックボックスのみ（`title` で説明）。横スクロールは出さず折り返す
+- インスペクタ: 字幕タブの 3 列グリッドを **2 列**に、音声タブの 2 列を **1 列**（縦積み）に。±0.1秒などのボタンは折り返し。
+  既定高は作業領域の 22%（130〜200px、境界ドラッグ可）
+- タイムライン: 目盛りラベル間隔を粗く（最小 96px 間隔 → 300px 幅で約 2 分刻み）。**台本を開くと自動で 4 倍ズーム**（`defaultZoom`）で
+  始まり、クリップ幅を確保（横スクロール・ズームで詳細へ）。「全体表示」で 1 倍に戻せる。
+  クリップの文字は従来ルールどおり幅 56px 未満は番号のみ
+- 高さ配分: 上段最小 200px / タイムライン最小 180px（`ce-root.is-ultra` で上限を緩和）
+
+### route と pane の二重保存対策（共有ストア）
+
+route ページ（`/cutline`）とペインは **同時にマウントされうる**。同じ台本を 2 つの `EditorPage` が
+別々に持つと、入力停止後の自動保存が互いの内容を上書きするため、次のように分けた（`createDocStore` / `createAutosave`）。
+
+- **共有（モジュールレベルの単一ストア）**: ドキュメント（meta / lines / peaks）、dirty、保存状態（未保存/保存中/保存済み/失敗）、
+  「再レンダーが必要」、Undo/Redo 履歴。どちらのインスタンスの編集も即座にもう片方へ反映される
+- **インスタンスごと**: 選択行、再生位置、ズーム、タブ、スクロールなどの表示状態
+- **保存の調停**: 自動保存タイマーは 1 本だけ（最後に dirty にした方から 1 秒後に 1 回）。保存は 1 リクエストのみ
+  （`beginSave()` が保存中は null を返す）。実行者は最後にマウントされたインスタンスで、片方が閉じても残りが保存する。
+  両方アンマウントされた場合（ペインを閉じた等）はプラグイン登録時に積んだフォールバック（`saveDocWithCtx`）が保存し、
+  アンマウント時には未保存の変更をその場で 1 回保存する
+- **保存中の編集を取りこぼさない**: `beginSave()` は保存対象 doc のスナップショット（参照 + 世代）を token として返し、
+  `markSaved(token)` は現在の doc がその token と同じ時だけ dirty を落とす。保存の await 中に編集が入っていた場合は
+  dirty を維持して再保存をスケジュールし、別台本へ切り替わっていた場合は古い完了を無視する
+- **読み込み**: 同じ台本の key を別インスタンスが読み込んでも `force` なしでは上書きしない（編集中の内容を守る）。
+  「開く」ボタンのみ明示的にサーバー内容で置き換える。別の台本を開いた側は選択欄ももう片方へ同期する
+- **キー操作**: window のキーリスナーも 2 つになるため、処理するのは「最後にポインタ/フォーカスしたインスタンス」だけ
+
+## 人と AI の同時編集（revision・楽観ロック・行ロック・履歴・外部変更の反映）
+
+台本 JSON にプロジェクト `revision`（整数）と行ごとの `id` / `locked` / `origin` を持たせ、
+人（Hermes Desktop の UI）と AI（`cutline_*` ツール）が同じ台本を安全に共有する。
+
+```json
+{ "meta": {...}, "revision": 12,
+  "lines": [ { "id": "L0007", "at": 14.0, "text": "...", "locked": false,
+               "origin": { "by": "human", "at": "2026-12-16T10:00:00Z", "revision": 11 } } ] }
+```
+
+- 旧台本（`revision` 無し・`id` 無し・`locked` 無し）は `revision: 0` として読める（`id` は `L0001`… を決定的に補う）。
+- 全保存（UI の自動保存・保存ボタン、`/api/save`、`cutline_save_project`）は **`base_revision`** を送る。サーバ現行と
+  不一致なら **409 `revision_conflict`**（`current_revision` / `base_revision` / `changed` の最小差分 / `hint`）。
+  一致した保存は revision を +1 し、変更行の `origin` を `{by, at, revision}` で更新する。**変更が無い保存は revision を増やさない**。
+  旧クライアント（`base_revision` 無し）は互換のためチェックしない。
+- **行ロック**: `locked: true` の行はツール（`by` が `tool:`）の update/move/save を **409 `locked`** で拒否する
+  （`locked_ids` を返す。bulk 系は現状無し＝あれば対象行をスキップする方針）。人が UI の「ロック」チェックで付替えでき、
+  UI 上でもロック中の行は編集・ドラッグできない（解除後に編集）。
+- **`by` は自己申告（監査用）で認証境界ではない**: クライアントが `by: "human"` を名乗れば行ロックを解除できる。
+  MVP はローカル信頼境界（127.0.0.1 / tailnet の単一利用者）前提で許容する。ツール経由は `tool:*` を自己付与し、
+  ロック保護はツール側の事前チェック（`update_line`/`move_line` が `locked` を拒否）とサーバ側の保存時チェックの二重防御。
+- **保存の排他**: `/api/save` は同一台本について `threading.Lock` + `<script>.save.lock` の `fcntl.flock` で
+  load → `apply_save` → 書き込み（一時ファイル + `os.replace` の原子的書き込み）→ 履歴追記 を直列化する。
+  同じ `base_revision` の同時 2 保存は必ず一方が 200・他方が 409 `revision_conflict` になる。
+- **履歴**: 台本の隣の `<stem>.history.jsonl` に 1 保存 1 行で追記（`revision`, `base_revision`, `by`, `at`, `changes`）。
+  `GET /api/history?script_path=&limit=20` で新しい順に取得。UI はインスペクタの「履歴」タブで表示する。
+
+### パリティ表（FR-H1: UI 操作 ↔ API ↔ エージェントツール）
+
+| UI の操作 | HTTP API（同梱 server/app.py、`plugin_api.py` 経由も同じ） | エージェントツール | 備考 |
+|---|---|---|---|
+| 台本を開く（台本/作業ディレクトリ/元動画を選択） | `GET /api/project` | `cutline_open_project` | `revision`・各行の `id`/`locked`/`origin` を返す |
+| 行一覧・検索 | `GET /api/project` の `script.lines` | `cutline_list_lines` | `index/id/at/dur/text/pos/locked/origin` + `revision`。stale なら読み直して返す |
+| 文言・開始秒・サイズ・色 | 自動保存（1.0s デバウンス）＋保存ボタン → `POST /api/save`（`base_revision`, `by:"human"`） | `cutline_update_line` → `cutline_save_project` | 409 `revision_conflict` / `locked` を JSON で返す |
+| 字幕位置 X / Y（数値・ドラッグ） | 同上 | `cutline_move_line` → `cutline_save_project` | `locked` 行は UI でもドラッグ不可 |
+| ロック / 解除 | `POST /api/save`（行の `locked` 変更） | （不可。人だけ） | ツールはロック中の行を変更できない |
+| Undo / Redo | （UI 内のみ・履歴は共有ストア） | — | 保存履歴は `/api/history` に残る |
+| 変更履歴の閲覧 | `GET /api/history?script_path=&limit=` | （API のみ） | 誰が・どの revision で・何を変えたか |
+| 外部変更の検知 | `GET /api/revision?script_path=` を 1.5 秒ごとに `ctx.setTimeout` 再帰でポーリング | 各更新ツールが `/api/revision` を確認し stale なら 409 相当 | UI: 未保存編集なし→自動再読込（選択・再生位置・動画は維持）／未保存あり→バナー（再読込 or マージ） |
+| 音量・BGM・試聴 | `POST /api/save`（`meta.audio`） | （`cutline_save_project` は meta を保持） | 既存どおり |
+| 再レンダー・進捗 | `POST /api/render` / `GET /api/job/{id}` | `cutline_render` / `cutline_job_status` | 既存どおり |
+
+### 外部変更の UI 反映（`desktop/plugin.js`）
+
+- `GET /api/revision?script_path=` を `ctx.setTimeout` の再帰で 1.5 秒ごとに確認（`setInterval` は使わない）。
+  サーバ revision が手元より進んでいたら:
+  - **未保存のローカル編集なし** → `GET /api/project` で自動再読込（`absorbRemote`）。再生位置・選択（行 id で引き直し）・
+    `<video>` 要素はそのまま（DOM を作り直さない）。
+  - **未保存のローカル編集あり** → 黙って上書きせず `.ce-extbar` バナー「外部で更新されました（サーバ rev N）」＋
+    「再読込（自分の変更を破棄）」「マージして保存」ボタンを出す。
+- 保存が **409 `revision_conflict`** になった場合も同じバナーを出し、編集内容は保持する（保存失敗で消さない）。
+- **マージ**は 3-way 行マージ（`mergeExternalDoc(baseDoc, localDoc, remoteDoc)`）: ローカルで触った行はローカル、
+  触っていない行はリモート、両方触った行はローカル（人）を優先して `conflicts` に id を残す。マージ後は自動保存。
+- ヘッダーに `rev N` バッジ、インスペクタに「履歴」タブ（現在 revision と直近 30 件の履歴）を追加。
+
+## デスクトップ UI の機能
+
+構成は 1 ページ内で「上段: プレビュー＋インスペクタ / 下段: フル幅タイムライン」。
+
+- ヘッダー: 台本 / 作業ディレクトリ / 元動画 の選択と「開く」、保存状態バッジ（未保存 → 保存中… → 保存済み → 保存失敗）、
+  「再レンダーが必要」バッジ（台本が render.mp4 より新しい）、保存、mix-only、再レンダー
+- プレビュー: 動画＋字幕オーバーレイ（ドラッグで pos 変更）、下に再生/停止・現在時刻・「この行の音声」・「再生に追従」
+- インスペクタは **3 タブ（字幕 | 音声 | 行一覧）**。上部に選択行と開始〜終了を固定表示
+  - 字幕: 本文 → 開始秒 / サイズ / 色 → X / Y / 長さ → 頭出し・中央下へ・音声・±0.1秒
+  - 音声: ナレーション dB・ゲーム音・ダッキング → BGM 選択 / 音量 / フェード / ループ / 試聴
+    （音量・BGM は保存＋再レンダーで反映、BGM 試聴のみ即時）
+  - 行一覧: 検索＋選択（選択は再生位置を変えない。時間移動は「頭出し」）
+- タイムライン: 左に固定トラック見出し（動画 / 字幕 / TTS）、目盛り、動画トラック、字幕クリップ
+  （重なりは自動レーン分け。幅 <56px は番号のみ、≥56px で文言、≥150px で開始–終了時刻、波形はテーマ変数で描画）
+- **再生ヘッドと選択を分離**: 再生ヘッド＝目盛り上のつまみ＋全トラックを貫く線＋現在時刻。選択クリップ＝輪郭＋行番号。
+  目盛り・余白クリック＝シーク、クリップ/行クリック＝選択のみ、「頭出し」でシーク
+- クリップ横ドラッグ（0.05 秒スナップ）: ドラッグ中は時刻と移動量の表示＋スナップ位置に縦ガイド、Esc で取消、確定後に自動保存
+- ズーム: スライダー / Ctrl+ホイール（カーソル位置基準）、「全体表示」で戻す
+- 境界: 上下・左右ともドラッグ／矢印キーでリサイズ、ダブルクリックで既定値。
+  既定は作業領域の約 60% を上段へ（1440x900 → 516px 前後 / 1920x1080 → 624px 前後）、インスペクタ 360 / 400px。
+  下限は上段 320px・下段 240px、高さが足りないときはインスペクタを畳む
+- キー: Space 再生/停止、←→ シーク（Shift で 5 秒）、Esc ドラッグ取消、Ctrl/Cmd+Z / Shift+Ctrl/Cmd+Z 取り消し/やり直し、
+  Ctrl/Cmd+S 保存。入力欄では編集キーを奪わない
+- 保存: 保存ボタン＋自動保存（ドラッグ確定後・入力停止 1 秒後）。成功時はトーストなし、失敗時は理由と「再試行」
+
+## エージェントツール（7 個・ツールセット `cutline`）
+
+`cutline_open_project` / `cutline_list_lines` / `cutline_update_line` /
+`cutline_move_line` / `cutline_save_project` / `cutline_render` / `cutline_job_status`
+
+実装は同梱 `server/mcp_server.py` の `call_tool` をそのまま使う（MCP と同じ振る舞い。`mcp_servers` には登録しない）。

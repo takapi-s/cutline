@@ -8,16 +8,25 @@ Exit code 0 only when every check passes; prints a JSON summary.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
-PLUGIN_DIR = ROOT / "hermes-plugin" / "cutline"
+_PKG = ROOT / "hermes-plugin" / "cutline"
+if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
+    _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
+
+PLUGIN_DIR = _PKG
 sys.path.insert(0, str(PLUGIN_DIR / "dashboard"))
+# 既定の ~/.hermes/cutline を触らないよう一時データ根を先に与える
+os.environ.setdefault("CUTLINE_DATA_DIR", tempfile.mkdtemp(prefix="cutline-api-probe-"))
+os.environ.setdefault("CUTLINE_PROJECTS_DIR", os.path.join(os.environ["CUTLINE_DATA_DIR"], "projects"))
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -120,6 +129,8 @@ def main() -> int:
     client = TestClient(app)
     base = "/api/plugins/cutline"
     plugin_api.EDITOR_BASE = f"http://127.0.0.1:{port}"
+    # フェイク editor が生きているので health は成功する。ダウン時の挙動は spawn 無効で検証する
+    plugin_api.AUTOSTART = False
 
     results: list[tuple[str, bool, str]] = []
 
@@ -132,6 +143,9 @@ def main() -> int:
     check("info 200", r.status_code == 200, r.text[:200])
     check("info reachable", j.get("reachable") is True and str(port) in j.get("editor_base", ""), str(j))
     check("info media/shape", isinstance(j.get("media_base"), str) and isinstance(j.get("scratch_dir"), str), str(j))
+    check("info defaults/fields", isinstance(j.get("projects_dir"), str) and isinstance(j.get("data_dir"), str)
+          and isinstance(j.get("autostart"), bool), str(j))
+    check("info media_base defaults to editor_base", j.get("media_base") == f"http://127.0.0.1:{port}", str(j))
 
     # --- JSON proxy
     r = client.get(f"{base}/projects")

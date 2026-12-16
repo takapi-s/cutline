@@ -2,13 +2,22 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
-import audio_settings
-import make_longform
-
 ROOT = Path(__file__).resolve().parent.parent
-PROJECT_FILES = ROOT / "editor" / "project_files.py"
+_PKG = ROOT / "hermes-plugin" / "cutline"
+if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
+    _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
+
+_SERVER = str(_PKG / "server")
+if _SERVER not in sys.path:
+    sys.path.insert(0, _SERVER)
+
+import audio_settings  # noqa: E402
+import make_longform  # noqa: E402
+
+PROJECT_FILES = _PKG / "server" / "project_files.py"
 
 # 変更前の make_longform.mix() が組み立てていたフィルタ（BGMなし・既定設定の基準）
 LEGACY_FILTER = (
