@@ -405,6 +405,17 @@ assert.deepEqual(
 )
 
 // ---- 狭い幅のレイアウト判定（ペイン表示）
+// ---- 新規台本名 → slug（サーバ側 _script_slug と同じ規則） ----
+assert.equal(T.NEW_SCRIPT_SENTINEL, '__new__')
+assert.equal(T.scriptNameSlug('new demo'), 'new-demo')
+assert.equal(T.scriptNameSlug('  テスト 台本  '), 'テスト-台本')
+assert.equal(T.scriptNameSlug('demo-script'), 'demo')
+assert.equal(T.scriptNameSlug('a/b'), '')
+assert.equal(T.scriptNameSlug('..'), '')
+assert.equal(T.scriptNameSlug('a\u0001b'), '')
+assert.equal(T.scriptNameSlug('   '), '')
+assert.equal(T.scriptNameSlug(''), '')
+
 assert.equal(T.NARROW_W, 900)
 assert.equal(T.ULTRA_W, 520)
 assert.deepEqual(T.layoutMode(560), { width: 560, narrow: true, ultra: false })

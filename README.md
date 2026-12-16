@@ -61,10 +61,14 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
 - エディタが未起動なら `plugin_api.py` が自動起動（下記「エディタの自動起動」）。起動もできない場合は
   `503` + `{"error":"editor_unreachable", "detail": …}` を返す。
 - バイナリ（動画・行音声・BGM 試聴・レンダー結果）は `ctx.rest` では扱えないため、`/info` が返す **`media_base`**
-  を `<video src>` / `<audio src>` に使う。**既定は「そのリクエストが来たゲートウェイ自身の plugins API ベース」**
-  （`<request.base_url>/api/plugins/cutline`）で、同じオリジンの `/api/plugins/cutline/media`・
-  `/line_audio`・`/bgm_audio`・`/rendered` 中継（Range 透過）へそのまま繋がる → **リモートデスクトップでも届く**。
-  `CUTLINE_MEDIA_BASE` を設定すればエディタ直参照などに上書きできる（opt-in）。
+  を `<video src>` / `<audio src>` に使う。解決順は **`CUTLINE_MEDIA_BASE`(env) → `<DATA_DIR>/media_base` ファイル →
+  リクエスト由来のゲートウェイ plugins API ベース（`<request.base_url>/api/plugins/cutline`）**。
+  - 既定（env もファイルも無し）: 同じオリジンの `/api/plugins/cutline/media`・`/line_audio`・`/bgm_audio`・
+    `/rendered` 中継（Range 透過）へ繋がる → リモートデスクトップでも届く。
+  - **ループバック限定ゲートウェイ＋トンネル構成**（HTTP リスナーが 127.0.0.1 のみ、デスクトップは SSH/Tailscale
+    トンネル越し）ではリクエスト由来のベースはデスクトップから直接届かない。`<DATA_DIR>/media_base` に
+    **デスクトップから届くエディタ URL** を 1 行で書く（例: `http://<tailnet-ip>:8770`。再起動不要・次の `/info` から反映）。
+  - `CUTLINE_MEDIA_BASE` 環境変数はさらに優先（エディタ直参照の opt-in）。
   プラグイン側は `mediaUrl()` が plugins API ベース（…/api/plugins/<id>）とエディタ直 URL の両方を吸収する。
 - 個人環境固有の既定値（個人パス・固定 IP・固有台本名）は既定値に持たない。上書きは環境変数で行う。
 
@@ -82,6 +86,12 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
   変わった保存では revision は増やさず `meta` のみ書き込む（応答は `unchanged: true, meta_updated: true`）。
 - `/api/projects`: `scripts[]` の各要素に `source_video` / `project_dir`（台本 `meta` 由来。無ければ `null`）を含める
   （JSON が壊れている台本は値 `null` で一覧には残す）。
+- **新規台本の作成（UI）**: 台本プルダウンの末尾「**＋ 新規台本を作成…**」→ 名前入力モーダル →
+  「作成」で `POST /api/new_script`。ファイルはサーバ側で `SCRIPTS_DIR/<slug>-script.json`（名前は検証、
+  `/` `\` `..` 制御文字は拒否）、`lines: []`・`revision: 0`・`meta.source_video`（現在の動画を引き継ぐ）・
+  `meta.project_dir`（未指定なら `<PROJECTS_DIR>/<slug>-render`）・既定 `meta.audio` を記録。同名が既にあれば
+  **409 `{error:"exists", script_path}`** を表示。作成後は台本一覧を再取得して新台本を選択し、動画は現在のものを
+  引き継ぐ（キャンセル時は元の選択のまま）。
 - デスクトップ UI（`pickInitialSelection` / `selectionForScript`）:
   - 初期選択の優先順位は「**台本が決まれば動画と `project_dir` はその台本の `meta` が最優先**」:
     1) 台本 = `lastProject.script_path`（scripts に存在すれば）→ 無ければ最新台本 `scripts[0]`。
@@ -115,7 +125,8 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
 | 変数 | 既定 | 用途 |
 |---|---|---|
 | `CUTLINE_EDITOR_BASE` | `http://127.0.0.1:8770` | バックエンド／ツールが叩くエディタサーバー。ループバックなら未起動時に自動起動 |
-| `CUTLINE_MEDIA_BASE` | ゲートウェイ自身の `…/api/plugins/cutline`（リクエストの base_url から算出） | デスクトップが動画・音声を取りに行く先。設定すると上書き（エディタ直 URL の opt-in） |
+| `CUTLINE_MEDIA_BASE` | 未設定なら下記ファイル → ゲートウェイ自身の `…/api/plugins/cutline` | デスクトップが動画・音声を取りに行く先。最優先の上書き |
+| `<DATA_DIR>/media_base`（ファイル） | なし | 1 行の URL。ループバック限定ゲートウェイ＋トンネル構成でデスクトップから届くエディタ URL（例 `http://<tailnet-ip>:8770`）を書く。env 未設定時に採用（再起動不要） |
 | `CUTLINE_DATA_DIR` | `~/.hermes/cutline` | データ根。`scripts/` `projects/` `logs/` を自動作成 |
 | `CUTLINE_PROJECTS_DIR` | `<DATA_DIR>/projects` | 出力プロジェクトの置き場（UI の初期作業ディレクトリの親） |
 | `CUTLINE_MEDIA_ROOTS` | （`DATA_DIR` のみ） | 動画を探す追加ルート（`os.pathsep` 区切り） |

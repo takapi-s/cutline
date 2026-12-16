@@ -102,6 +102,9 @@ const serverLines = [
 ]
 const historyEntries = []
 const projectCalls = []
+const extraScripts = []
+const newScriptCalls = []
+const EXISTING_SCRIPTS = new Set(['taken'])
 const QUERIES = {
   '/info': () => ({
     version: '0.2.0',
@@ -122,6 +125,7 @@ const QUERIES = {
         source_video: '/mnt/other.mp4',
         project_dir: '/custom/second-proj',
       },
+      ...extraScripts,
     ],
     media: [
       { path: '/mnt/v.mp4', name: 'Highlight - ケイン - 30_8_15 - Ranked Solo.mp4' },
@@ -175,6 +179,22 @@ function fakeRest(pathname, opts = {}) {
       project_dir: second ? '/custom/second-proj' : '/data/projects/first-render',
       render_stale: false,
     })
+  }
+  if (pathname === '/new_script') {
+    const b = (opts && opts.body) || {}
+    newScriptCalls.push(b)
+    const slug = String(b.name || '').trim().replace(/[^\p{L}\p{N}_.-]+/gu, '-').replace(/^-+|-+$/g, '')
+    if (EXISTING_SCRIPTS.has(slug)) {
+      const err = new Error('HTTP 409: exists')
+      err.status = 409
+      err.data = { ok: false, error: 'exists', script_path: `/data/scripts/${slug}-script.json`, hint: '同じ名前の台本が既にあります' }
+      return Promise.reject(err)
+    }
+    const sp = `/data/scripts/${slug}-script.json`
+    const proj = b.project_dir || `/data/projects/${slug}-render`
+    EXISTING_SCRIPTS.add(slug)
+    extraScripts.push({ path: sp, name: `${slug}-script.json`, source_video: b.source_video || null, project_dir: proj })
+    return Promise.resolve({ ok: true, script_path: sp, project_dir: proj, source_video: b.source_video || '', revision: 0, lines: 0 })
   }
   if (pathname === '/save') {
     savedPayloads.push(opts.body)
@@ -936,6 +956,85 @@ assert.equal(globalThis.__cePluginStorage.has('paneClosed'), false, 'explicit re
     await click(optBack)
     for (let i = 0; i < 10; i++) await flush(20)
   }
+}
+
+/* ---- 台本プルダウン: ＋ 新規台本を作成… → 名前入力 → 新台本が選択される ---- */
+{
+  const scriptSelectEl = () => rootEl.querySelector('.ce-header .stub-select')
+  const videoSelectEl = () =>
+    Array.from(rootEl.querySelectorAll('.ce-header .stub-select')).find((el) => String(el.getAttribute('data-value') || '').endsWith('.mp4'))
+  const scriptOption = (v) =>
+    Array.from(rootEl.querySelectorAll('.ce-header .stub-option')).find((el) => el.getAttribute('data-value') === v)
+  const modal = () => rootEl.querySelector('.ce-modal')
+  const modalBtn = (label) =>
+    modal() ? Array.from(modal().querySelectorAll('button')).find((b) => b.textContent.includes(label)) : null
+  const beforeVideo = String(videoSelectEl().getAttribute('data-value') || '')
+
+  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/first-script.json')
+  const newOpt = scriptOption('__new__')
+  assert.ok(newOpt, 'sentinel option ＋ 新規台本を作成… present')
+  assert.ok(newOpt.textContent.includes('＋ 新規台本を作成…'))
+
+  // 選択→モーダル。選択自体は変わらない。キャンセルで元のまま
+  await click(newOpt)
+  assert.ok(modal(), 'modal opens on sentinel selection')
+  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/first-script.json', 'selection unchanged while modal open')
+  await click(modalBtn('キャンセル'))
+  assert.equal(modal(), null, 'cancel closes modal')
+  assert.equal(newScriptCalls.length, 0, 'cancel sends no request')
+  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/first-script.json')
+
+  // 空名はクライアント検証でエラー・送信しない
+  await click(scriptOption('__new__'))
+  await setInput(modal().querySelector('.ce-modal-inp'), '   ')
+  await click(modalBtn('作成'))
+  assert.ok(modal() && modal().textContent.includes('台本名を入力してください'), 'empty name validation shown')
+  assert.equal(newScriptCalls.length, 0, 'empty name not sent')
+
+  // 409 exists は理由を表示してモーダル維持（選択も変わらない）
+  await setInput(modal().querySelector('.ce-modal-inp'), 'taken')
+  assert.ok(modal().textContent.includes('taken-script.json'), 'file name preview shown')
+  await click(modalBtn('作成'))
+  for (let i = 0; i < 10; i++) await flush(20)
+  assert.equal(newScriptCalls.length, 1, 'exists request sent once')
+  assert.deepEqual(newScriptCalls[0], {
+    name: 'taken',
+    source_video: beforeVideo,
+    project_dir: '/data/projects/taken-render',
+  }, 'POST body: name + current video + defaultProjectDir: ' + JSON.stringify(newScriptCalls[0]))
+  assert.ok(modal() && modal().textContent.includes('同じ名前の台本が既にあります'), 'exists error shown: ' + (modal() ? modal().textContent : 'no modal'))
+  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/first-script.json', 'selection unchanged after conflict')
+
+  // 正常作成: 一覧再取得後に新台本が選択され、動画は現在のものを引き継ぐ・作業ディレクトリは defaultProjectDir
+  await setInput(modal().querySelector('.ce-modal-inp'), 'new demo')
+  projectCalls.length = 0
+  await click(modalBtn('作成'))
+  for (let i = 0; i < 20; i++) {
+    await flush(20)
+    if (scriptSelectEl().getAttribute('data-value') === '/data/scripts/new-demo-script.json') break
+  }
+  assert.equal(modal(), null, 'modal closes on success')
+  assert.equal(newScriptCalls.length, 2)
+  assert.deepEqual(newScriptCalls[1], {
+    name: 'new demo',
+    source_video: beforeVideo,
+    project_dir: '/data/projects/new-demo-render',
+  }, 'POST body for new script: ' + JSON.stringify(newScriptCalls[1]))
+  assert.equal(scriptSelectEl().getAttribute('data-value'), '/data/scripts/new-demo-script.json', 'new script selected after reload')
+  assert.ok(scriptOption('/data/scripts/new-demo-script.json'), 'new script appears in the refreshed dropdown')
+  const pdirInp = Array.from(rootEl.querySelectorAll('input')).find((i) => i.placeholder === '作業ディレクトリ')
+  assert.equal(pdirInp.value, '/data/projects/new-demo-render', 'project_dir follows defaultProjectDir for new script')
+  for (let i = 0; i < 20; i++) {
+    await flush(20)
+    if (projectCalls.some((c) => c.script_path === '/data/scripts/new-demo-script.json')) break
+  }
+  const pcNew = projectCalls.find((c) => c.script_path === '/data/scripts/new-demo-script.json') || {}
+  assert.equal(pcNew.project_dir, '/data/projects/new-demo-render', 'project request uses new project_dir: ' + JSON.stringify(pcNew))
+  assert.equal(pcNew.source_video, beforeVideo, 'project request keeps current video: ' + JSON.stringify(pcNew))
+  const storedNew = globalThis.__cePluginStorage.get('lastProject') || {}
+  assert.equal(storedNew.script_path, '/data/scripts/new-demo-script.json')
+  assert.equal(storedNew.project_dir, '/data/projects/new-demo-render')
+  assert.equal(storedNew.source_video, beforeVideo)
 }
 
 const finalClips = clipEls().length

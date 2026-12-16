@@ -51,10 +51,30 @@ def _env_bool(name: str, default: bool) -> bool:
 router = APIRouter()
 
 EDITOR_BASE = os.environ.get("CUTLINE_EDITOR_BASE", "http://127.0.0.1:8770").rstrip("/")
-# 未設定なら /info 時点の EDITOR_BASE をそのまま使う（動的に決まる）
-MEDIA_BASE = (os.environ.get("CUTLINE_MEDIA_BASE") or "").rstrip("/")
 DATA_DIR = Path(os.environ.get("CUTLINE_DATA_DIR") or (Path.home() / ".hermes" / "cutline")).expanduser()
 PROJECTS_DIR = Path(os.environ.get("CUTLINE_PROJECTS_DIR") or (DATA_DIR / "projects")).expanduser()
+
+
+def _media_base_override() -> str:
+    """CUTLINE_MEDIA_BASE（env）→ <DATA_DIR>/media_base ファイル → 空（/info はリクエスト由来の
+    ゲートウェイ plugins API ベースを既定に使う）。
+
+    ゲートウェイの HTTP リスナーがループバックのみで、リモートデスクトップがトンネル経由で
+    繋いでいる構成では、リクエスト由来のベースはデスクトップから直接届かない。デスクトップから
+    届くエディタ URL（例: http://<tailnet-ip>:8770）をこのファイルに 1 行で書けば上書きできる。
+    """
+    v = os.environ.get("CUTLINE_MEDIA_BASE") or ""
+    if not v.strip():
+        f = DATA_DIR / "media_base"
+        try:
+            if f.is_file():
+                v = f.read_text(encoding="utf-8").strip()
+        except OSError:
+            v = ""
+    return v.strip().rstrip("/")
+
+
+MEDIA_BASE = _media_base_override()
 SCRATCH_DIR = str(DATA_DIR)
 TIMEOUT = float(os.environ.get("CUTLINE_EDITOR_TIMEOUT", "90"))
 AUTOSTART = _env_bool("CUTLINE_EDITOR_AUTOSTART", True)
@@ -349,7 +369,12 @@ async def info(request: Request) -> dict:
     CUTLINE_MEDIA_BASE があれば従来どおりそれを優先（エディタ直参照の opt-in）。
     """
     ok, detail = await ensure_editor()
-    media_base = MEDIA_BASE or (str(request.base_url).rstrip("/") + "/api/plugins/cutline")
+    # 優先順位: CUTLINE_MEDIA_BASE(env) → <DATA_DIR>/media_base ファイル → リクエスト由来の plugins API ベース
+    media_base = (
+        MEDIA_BASE
+        or _media_base_override()
+        or (str(request.base_url).rstrip("/") + "/api/plugins/cutline")
+    )
     return {
         "version": VERSION,
         "editor_base": EDITOR_BASE,
@@ -424,6 +449,16 @@ async def save(request: Request) -> JSONResponse:
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=400, content={"error": "bad_request", "detail": str(exc)[:200]})
     return await _proxy_json("POST", "/api/save", body=body)
+
+
+@router.post("/new_script")
+async def new_script(request: Request) -> JSONResponse:
+    """新規台本 JSON 作成（UI の「＋ 新規台本を作成…」）。エディタの /api/new_script へ中継。"""
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=400, content={"error": "bad_request", "detail": str(exc)[:200]})
+    return await _proxy_json("POST", "/api/new_script", body=body)
 
 
 @router.post("/render")

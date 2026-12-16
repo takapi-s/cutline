@@ -96,6 +96,12 @@ const HISTORY_MAX = 60
 const CSS = `
 .ce-root{display:flex;flex-direction:column;height:100%;width:100%;min-height:0;overflow:hidden;color:var(--ui-text-primary);font-size:12px}
 .ce-root *{box-sizing:border-box}
+.ce-modal{position:absolute;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:12px;background:color-mix(in srgb, var(--ui-bg-primary) 72%, transparent)}
+.ce-modal-card{display:flex;flex-direction:column;gap:8px;width:min(320px,100%);padding:12px;border-radius:8px;border:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-tertiary);color:var(--ui-text-primary);box-shadow:0 8px 24px color-mix(in srgb, var(--ui-bg-primary) 60%, transparent)}
+.ce-modal-title{font-weight:600;font-size:13px}
+.ce-modal-hint{font-size:11px;color:var(--ui-text-secondary)}
+.ce-modal-err{color:var(--ui-red)}
+.ce-modal-actions{display:flex;justify-content:flex-end;gap:6px}
 .ce-header{display:flex;align-items:center;gap:8px;height:44px;padding:0 12px;border-bottom:1px solid var(--ui-stroke-secondary);flex:none;min-width:0;white-space:nowrap}
 .ce-title{font-weight:600;font-size:12px;letter-spacing:.02em;margin-right:2px}
 .ce-header .ce-sel{min-width:0;width:170px}
@@ -719,6 +725,26 @@ function defaultProjectDir(projectsDir, scriptPath) {
   return `${base}/${slug}-render`
 }
 
+const NEW_SCRIPT_SENTINEL = '__new__'
+
+/** 新規台本名 → slug（サーバ側 _script_slug と同じ規則。実際のファイル名はサーバが確定する）。 */
+function scriptNameSlug(name) {
+  const raw = String(name || '').trim()
+  if (!raw || /[\\/]|\.\.|[\u0000-\u001f\u007f]/.test(raw)) return ''
+  let slug = raw.replace(/[^\p{L}\p{N}_\-.]+/gu, '-').replace(/^-+/, '')
+  if (slug.endsWith('-script')) slug = slug.slice(0, -7)
+  return slug.replace(/[.-]+$/, '').replace(/-+$/, '')
+}
+
+/** エラーオブジェクトからサーバの JSON 本文を取り出す（409 exists 等の表示用）。 */
+function errorPayload(e) {
+  if (e && typeof e === 'object') {
+    if (e.data && typeof e.data === 'object') return e.data
+    if (e.body && typeof e.body === 'object') return e.body
+  }
+  return null
+}
+
 /** 台本一覧要素のメタ（/api/projects は source_video / project_dir を直下にも返す。meta 直下も許容）。 */
 function scriptMeta(script) {
   if (!script || typeof script !== 'object') return {}
@@ -1145,6 +1171,8 @@ export const __internals = {
   pickInitialSelection,
   mediaBaseFromInfo,
   mediaUrl,
+  NEW_SCRIPT_SENTINEL,
+  scriptNameSlug,
   NARROW_W,
   layoutMode,
   narrowInspectorHeight,
@@ -1217,7 +1245,8 @@ function EditorPage({ ctx }) {
   }, [ctx, instanceId])
 
   /* ---------- リモートデータ ---------- */
-  const projectsQ = useQuery({ queryKey: ['ce', 'projects'], queryFn: () => ctx.rest('/projects'), staleTime: 30000 })
+  const [projectsNonce, setProjectsNonce] = useState(0)
+  const projectsQ = useQuery({ queryKey: ['ce', 'projects', projectsNonce], queryFn: () => ctx.rest('/projects'), staleTime: 30000 })
   const infoQ = useQuery({ queryKey: ['ce', 'info'], queryFn: () => ctx.rest('/info'), staleTime: 60000 })
   const audioFilesQ = useQuery({ queryKey: ['ce', 'audio_files'], queryFn: () => ctx.rest('/audio_files'), staleTime: 60000 })
   const info = infoQ.data || null
@@ -1226,6 +1255,8 @@ function EditorPage({ ctx }) {
   /* ---------- 選択（台本・作業ディレクトリ・元動画） ---------- */
   const [sel, setSel] = useState({ script_path: '', project_dir: '', source_video: '' })
   const [selInit, setSelInit] = useState(false)
+  // 新規台本作成モーダル: null | {name, error, busy}
+  const [newScript, setNewScript] = useState(null)
   const [reloadNonce, setReloadNonce] = useState(0)
 
   useEffect(() => {
@@ -1238,6 +1269,52 @@ function EditorPage({ ctx }) {
   useEffect(() => {
     if (selInit && sel.script_path && sel.project_dir && sel.source_video) writeLastProject(ctx, sel)
   }, [selInit, sel.script_path, sel.project_dir, sel.source_video])
+
+  // ＋ 新規台本を作成: 名前を検証 → POST /new_script → 一覧を再取得して新しい台本を選択（動画は現在のものを引き継ぐ）
+  const submitNewScript = () => {
+    if (!newScript || newScript.busy) return
+    const name = String(newScript.name || '').trim()
+    const slug = scriptNameSlug(name)
+    if (!name) {
+      setNewScript((x) => (x ? { ...x, error: '台本名を入力してください' } : x))
+      return
+    }
+    if (!slug) {
+      setNewScript((x) => (x ? { ...x, error: '台本名に使えない文字が含まれています（/ \\ .. 制御文字）' } : x))
+      return
+    }
+    const projectsDir = (infoQ.data && infoQ.data.projects_dir) || (projectsQ.data && projectsQ.data.projects_dir) || ''
+    const projectDir = defaultProjectDir(projectsDir, `/x/${slug}-script.json`)
+    const keepVideo = sel.source_video || ''
+    setNewScript((x) => (x ? { ...x, busy: true, error: '' } : x))
+    ctx
+      .rest('/new_script', {
+        method: 'POST',
+        body: { name, source_video: keepVideo, project_dir: projectDir },
+      })
+      .then((res) => {
+        if (!res || res.ok === false) {
+          setNewScript((x) => (x ? { ...x, busy: false, error: '台本を作成できませんでした' } : x))
+          return
+        }
+        setNewScript(null)
+        setProjectsNonce((n) => n + 1) // 台本一覧を再取得
+        setSel({
+          script_path: res.script_path,
+          project_dir: res.project_dir || projectDir,
+          source_video: res.source_video || keepVideo,
+        })
+        setSelInit(true)
+      })
+      .catch((e) => {
+        const body = errorPayload(e)
+        const msg =
+          body && body.error === 'exists'
+            ? `同じ名前の台本が既にあります: ${String(body.script_path || '').split('/').pop()}`
+            : '台本を作成できませんでした: ' + describeError(e)
+        setNewScript((x) => (x ? { ...x, busy: false, error: msg } : x))
+      })
+  }
 
   const canLoad = Boolean(sel.script_path && sel.project_dir && sel.source_video)
   const projectQ = useQuery({
@@ -2289,13 +2366,18 @@ function EditorPage({ ctx }) {
   const headerChildren = [
     jsx('span', { className: 'ce-title', children: 'Cutline' }, 'title'),
   ]
-  if (scripts.length) {
+  if (scripts.length || projectsQ.data) {
     headerChildren.push(
       jsx(
         Select,
         {
           value: sel.script_path,
           onValueChange: (v) => {
+            // ＋ 新規台本を作成…（sentinel）はモーダルを開くだけ（選択は変えない＝キャンセルで元に戻る）
+            if (v === NEW_SCRIPT_SENTINEL) {
+              setNewScript({ name: '', error: '', busy: false })
+              return
+            }
             // 台本を選ぶと、その台本の meta.source_video / meta.project_dir に動画・作業ディレクトリが追随する
             const sList = (projectsQ.data && projectsQ.data.scripts) || []
             const mList = (projectsQ.data && projectsQ.data.media) || []
@@ -2308,9 +2390,15 @@ function EditorPage({ ctx }) {
             jsx(
               SelectContent,
               {
-                children: scripts.map((s) =>
-                  jsx(SelectItem, { value: s.path, children: s.name }, s.path)
-                ),
+                children: scripts
+                  .map((s) => jsx(SelectItem, { value: s.path, children: s.name }, s.path))
+                  .concat([
+                    jsx(
+                      SelectItem,
+                      { value: NEW_SCRIPT_SENTINEL, children: '＋ 新規台本を作成…' },
+                      'new-script'
+                    ),
+                  ]),
               },
               'ct'
             ),
@@ -3508,6 +3596,98 @@ function EditorPage({ ctx }) {
         },
         'work'
       ),
+      newScript
+        ? jsxs(
+            'div',
+            {
+              className: 'ce-modal',
+              role: 'dialog',
+              'aria-label': '新規台本を作成',
+              children: [
+                jsxs(
+                  'div',
+                  {
+                    className: 'ce-modal-card',
+                    children: [
+                      jsx('div', { className: 'ce-modal-title', children: '＋ 新規台本を作成' }, 'mt'),
+                      jsx(
+                        Input,
+                        {
+                          className: 'ce-modal-inp',
+                          value: newScript.name,
+                          placeholder: '台本名（例: demo → demo-script.json）',
+                          autoFocus: true,
+                          onChange: (e) =>
+                            setNewScript((x) => (x ? { ...x, name: e.target.value, error: '' } : x)),
+                          onKeyDown: (e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              submitNewScript()
+                            } else if (e.key === 'Escape') {
+                              setNewScript(null)
+                            }
+                          },
+                        },
+                        'inp'
+                      ),
+                      jsx(
+                        'div',
+                        {
+                          className: 'ce-modal-hint',
+                          children: `ファイル名: ${
+                            scriptNameSlug(newScript.name) ? scriptNameSlug(newScript.name) + '-script.json' : '（未入力）'
+                          } ／ 作業ディレクトリ: ${defaultProjectDir(
+                            (infoQ.data && infoQ.data.projects_dir) ||
+                              (projectsQ.data && projectsQ.data.projects_dir) ||
+                              '',
+                            `/x/${scriptNameSlug(newScript.name) || 'name'}-script.json`
+                          )}`,
+                        },
+                        'hint'
+                      ),
+                      newScript.error
+                        ? jsx('div', { className: 'ce-note ce-modal-err', role: 'alert', children: newScript.error }, 'err')
+                        : null,
+                      jsxs(
+                        'div',
+                        {
+                          className: 'ce-modal-actions',
+                          children: [
+                            jsx(
+                              Button,
+                              {
+                                size: 'xs',
+                                variant: 'ghost',
+                                disabled: Boolean(newScript.busy),
+                                onClick: () => setNewScript(null),
+                                children: 'キャンセル',
+                              },
+                              'cancel'
+                            ),
+                            jsx(
+                              Button,
+                              {
+                                size: 'xs',
+                                variant: 'primary',
+                                disabled: Boolean(newScript.busy),
+                                onClick: submitNewScript,
+                                children: newScript.busy ? '作成中…' : '作成',
+                              },
+                              'create'
+                            ),
+                          ],
+                        },
+                        'actions'
+                      ),
+                    ],
+                  },
+                  'card'
+                ),
+              ],
+            },
+            'modal'
+          )
+        : null,
     ],
   })
 }

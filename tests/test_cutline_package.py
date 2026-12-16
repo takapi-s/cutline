@@ -330,3 +330,107 @@ print(json.dumps(out))
     assert out["disk_after_save2"]["revision"] == 1 and out["disk_after_save2"]["nlines"] == 1
     # 同一内容: unchanged・meta_updated 無し
     assert out["save3"].get("unchanged") is True and "meta_updated" not in out["save3"], out["save3"]
+
+
+def test_new_script_endpoint_creates_validates_and_records_meta(tmp_path):
+    """/api/new_script: 新規台本 JSON の作成（lines:[], revision:0, meta.source_video/project_dir 記録・既定 audio）、
+    名前検証・409 exists・/api/projects 一覧反映。"""
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi + httpx が使える Python が見つかりません")
+    data_dir = tmp_path / "data"
+    projects_dir = tmp_path / "out-projects"
+    (data_dir / "scripts").mkdir(parents=True)
+    (data_dir / "projects").mkdir(parents=True)
+    video = data_dir / "demo.mp4"
+    video.write_bytes(b"v")
+    custom_proj = data_dir / "projects" / "custom"
+
+    code = r"""
+import importlib.util, json, sys
+from pathlib import Path
+server = Path(sys.argv[1])
+sys.path.insert(0, str(server))
+from fastapi.testclient import TestClient
+spec = importlib.util.spec_from_file_location("cutline_server_app_newscript_probe", server / "app.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+client = TestClient(mod.app)
+out = {}
+video = sys.argv[2]
+custom = sys.argv[3]
+
+# 1) 名前から <slug>-script.json、project_dir 未指定なら <PROJECTS_DIR>/<slug>-render
+r = client.post("/api/new_script", json={"name": "demo 1", "source_video": video})
+out["create_status"] = r.status_code
+res = r.json()
+out["create"] = res
+disk = json.loads(Path(res["script_path"]).read_text(encoding="utf-8"))
+out["disk"] = disk
+lst = client.get("/api/projects").json()["scripts"]
+entry = [s for s in lst if s["path"] == res["script_path"]]
+out["listed"] = entry
+
+# 2) 既存 meta を渡すと保持・explicit project_dir は検証して採用
+r2 = client.post("/api/new_script", json={"name": "with meta", "source_video": video, "project_dir": custom, "meta": {"voice": "Ono_Anna"}})
+out["create2"] = r2.json()
+out["disk2_meta"] = json.loads(Path(r2.json()["script_path"]).read_text(encoding="utf-8"))["meta"]
+
+# 3) 同名は 409 exists、ファイルは変わらない
+before = Path(res["script_path"]).stat().st_mtime_ns
+r3 = client.post("/api/new_script", json={"name": "demo 1", "source_video": video})
+out["dup_status"] = r3.status_code
+out["dup"] = r3.json()
+out["dup_unchanged"] = Path(res["script_path"]).stat().st_mtime_ns == before
+
+# 4) 不正名は 400
+bad = {}
+for nm in ["", "   ", "a/b", "a\\b", "..", "x\u0001y", "/", "..\\evil"]:
+    rr = client.post("/api/new_script", json={"name": nm})
+    bad[nm] = rr.status_code
+out["bad"] = bad
+
+# 5) 名前 "foo-script" は二重にならず foo-script.json
+r5 = client.post("/api/new_script", json={"name": "foo-script"})
+out["name5_status"] = r5.status_code
+out["name5_path"] = r5.json().get("script_path")
+print(json.dumps(out, ensure_ascii=False))
+"""
+    env = os.environ.copy()
+    env.update({
+        "CUTLINE_DATA_DIR": str(data_dir),
+        "CUTLINE_PROJECTS_DIR": str(projects_dir),
+        "CUTLINE_PROJECT_ROOTS": "",
+        "CUTLINE_MEDIA_ROOTS": "",
+        "CUTLINE_AUDIO_ROOTS": "",
+    })
+    r = subprocess.run([py, "-c", code, str(PKG / "server"), str(video), str(custom_proj)],
+                       capture_output=True, text=True, timeout=90, env=env)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    res = out["create"]
+    assert out["create_status"] == 200 and res["ok"] is True, res
+    assert res["script_path"] == str(data_dir / "scripts" / "demo-1-script.json"), res
+    assert res["project_dir"] == str(projects_dir / "demo-1-render"), res
+    assert res["source_video"] == str(video) and res["revision"] == 0 and res["lines"] == 0, res
+    disk = out["disk"]
+    assert disk["lines"] == [] and disk["revision"] == 0, disk
+    assert disk["meta"]["source_video"] == str(video), disk["meta"]
+    assert disk["meta"]["project_dir"] == str(projects_dir / "demo-1-render"), disk["meta"]
+    audio = disk["meta"]["audio"]
+    assert audio["voice_db"] == 0.0 and audio["game_volume"] == 0.3 and audio["ducking"] is True and audio["bgm"]["path"] is None, audio
+    # 一覧に meta 由来の source_video / project_dir が出る
+    assert len(out["listed"]) == 1, out["listed"]
+    assert out["listed"][0]["source_video"] == str(video) and out["listed"][0]["project_dir"] == str(projects_dir / "demo-1-render"), out["listed"]
+    # meta 渡し + 明示 project_dir
+    assert out["create2"]["project_dir"] == str(custom_proj), out["create2"]
+    assert out["disk2_meta"]["voice"] == "Ono_Anna" and out["disk2_meta"]["source_video"] == str(video)
+    assert out["disk2_meta"]["project_dir"] == str(custom_proj)
+    # 409 exists
+    assert out["dup_status"] == 409 and out["dup"]["error"] == "exists", out["dup"]
+    assert out["dup"]["script_path"] == str(data_dir / "scripts" / "demo-1-script.json")
+    assert out["dup_unchanged"] is True
+    # 不正名 400
+    assert all(v == 400 for v in out["bad"].values()), out["bad"]
+    # -script の二重回避
+    assert out["name5_status"] == 200 and out["name5_path"] == str(data_dir / "scripts" / "foo-script.json"), out

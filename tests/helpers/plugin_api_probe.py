@@ -108,6 +108,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "saved": body.get("script_path"), "lines": len(body.get("lines", []))})
         if u.path == "/api/render":
             return self._json(200, {"job_id": "abc123", "out": "/o.mp4", "log": "/l"})
+        if u.path == "/api/new_script":
+            if body.get("name") == "dup":
+                return self._json(409, {"ok": False, "error": "exists", "script_path": "/data/scripts/dup-script.json"})
+            if not str(body.get("name") or "").strip():
+                return self._json(400, {"detail": "name must not be empty"})
+            return self._json(200, {
+                "ok": True,
+                "script_path": f"/data/scripts/{body.get('name')}-script.json",
+                "project_dir": "/data/projects/new-render",
+                "source_video": body.get("source_video") or "",
+                "revision": 0,
+                "lines": 0,
+            })
         return self._json(404, {"detail": "not found"})
 
 
@@ -157,6 +170,26 @@ def main() -> int:
     r_def = client.get(f"{base}/info")
     check("info media_base returns to default base", r_def.json().get("media_base") == "http://testserver/api/plugins/cutline",
           r_def.text[:200])
+    # media_base ファイル（<DATA_DIR>/media_base）: env 未設定時はファイルの URL を採用、env が優先、無ければ既定
+    data_dir = Path(os.environ["CUTLINE_DATA_DIR"])
+    mb_file = data_dir / "media_base"
+    mb_file.write_text("http://198.51.100.7:8770/\n", encoding="utf-8")
+    try:
+        jf = client.get(f"{base}/info").json()
+        check("media_base file used when env absent", jf.get("media_base") == "http://198.51.100.7:8770", str(jf.get("media_base")))
+        check("_media_base_override reads file", plugin_api._media_base_override() == "http://198.51.100.7:8770",
+              str(plugin_api._media_base_override()))
+        os.environ["CUTLINE_MEDIA_BASE"] = "http://198.51.100.8:9999/"
+        try:
+            je = client.get(f"{base}/info").json()
+            check("env CUTLINE_MEDIA_BASE beats media_base file", je.get("media_base") == "http://198.51.100.8:9999", str(je.get("media_base")))
+        finally:
+            os.environ.pop("CUTLINE_MEDIA_BASE", None)
+    finally:
+        mb_file.unlink(missing_ok=True)
+    jr = client.get(f"{base}/info").json()
+    check("after removing file falls back to request-derived base",
+          jr.get("media_base") == "http://testserver/api/plugins/cutline", str(jr.get("media_base")))
 
     # --- JSON proxy
     r = client.get(f"{base}/projects")
@@ -179,7 +212,6 @@ def main() -> int:
         out = Path(td) / "render.mp4"
         out.write_bytes(b"x")
         os_utime = time.time() - 100
-        import os
 
         os.utime(sp, (os_utime, os_utime))  # 台本を古くする
         r = client.get(f"{base}/project", params={"script_path": str(sp), "project_dir": td, "source_video": "/m/v.mp4"})
@@ -205,6 +237,16 @@ def main() -> int:
     check("job bad id 400", r.status_code in (400, 404) and len(CALLS) == n_before, r.text[:200])
     r = client.get(f"{base}/job/deadbeef")
     check("job upstream 404 -> 404 editor_error", r.status_code == 404 and r.json()["error"] == "editor_error", r.text[:200])
+
+    r = client.post(f"{base}/new_script", json={"name": "ui-new", "source_video": "/m/v.mp4", "project_dir": "/p/new-render"})
+    jn = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    check("new_script proxy 200", r.status_code == 200 and jn.get("ok") is True and jn.get("script_path") == "/data/scripts/ui-new-script.json",
+          r.text[:300])
+    r = client.post(f"{base}/new_script", json={"name": "dup"})
+    check("new_script proxy 409 exists pass-through", r.status_code == 409 and r.json().get("error") == "exists"
+          and r.json().get("script_path") == "/data/scripts/dup-script.json", r.text[:300])
+    r = client.post(f"{base}/new_script", json={"name": ""})
+    check("new_script proxy 400", r.status_code == 400, r.text[:200])
 
     r = client.get(f"{base}/audio_files")
     check("audio_files proxied", r.status_code == 200 and r.json()["files"][0]["name"] == "a.mp3", r.text[:200])

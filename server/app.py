@@ -16,6 +16,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -165,6 +166,14 @@ class SavePayload(BaseModel):
     base_revision: int | None = None
     # 変更者: "human"（既定）/ "tool:cutline_update_line" / "model:..."。履歴と origin に記録する
     by: str | None = None
+
+
+class NewScriptPayload(BaseModel):
+    """新規台本 JSON 作成（POST /api/new_script）。"""
+    name: str
+    source_video: str | None = None
+    project_dir: str | None = None
+    meta: dict | None = None
 
 
 class EditLinesPayload(BaseModel):
@@ -422,6 +431,85 @@ def _commit_script(
                "changed": len(entry["changes"]), "by": entry["by"], "at": entry["at"]}
         out.update(extra)
         return out
+
+
+def _script_slug(name: str) -> str:
+    """台本名 → ファイル名 slug。空・/ \\ .. 制御文字は拒否（HTTPException 400）。"""
+    raw = str(name or "").strip()
+    if not raw:
+        raise HTTPException(400, "name must not be empty")
+    if "/" in raw or "\\" in raw or ".." in raw:
+        raise HTTPException(400, "name contains forbidden characters")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise HTTPException(400, "name contains control characters")
+    slug = re.sub(r"[^\w\-.]+", "-", raw, flags=re.UNICODE).strip("-")
+    if slug.endswith("-script"):
+        slug = slug[: -len("-script")]
+    slug = slug.rstrip(".-").strip("-")
+    if not slug:
+        raise HTTPException(400, "name has no usable characters")
+    if len(slug) > 80:
+        slug = slug[:80].rstrip(".-")
+    return slug
+
+
+def _default_project_dir(projects_dir: Path, script_path: Path) -> str:
+    """projects_dir/<slug>-render（台本ファイル名から -script.json を除いた slug）。"""
+    name = script_path.name
+    slug = name[: -len("-script.json")] if name.endswith("-script.json") else script_path.stem
+    return str(Path(projects_dir) / f"{slug}-render")
+
+
+class _ScriptExistsError(Exception):
+    def __init__(self, script_path: Path):
+        self.script_path = script_path
+        super().__init__(str(script_path))
+
+
+@app.post("/api/new_script")
+def new_script(payload: NewScriptPayload):
+    """新しい台本 JSON（lines: [], revision: 0）を作成し、meta.source_video / meta.project_dir を記録する。
+
+    - ファイル名はサーバ側で `<slug>-script.json` に生成（SCRIPTS_DIR 配下、名前は検証）
+    - 既存ファイルと衝突したら 409 {"ok": False, "error": "exists", "script_path": ...}
+    - meta 未指定時は既定の meta（audio 既定値込み）。meta.source_video / project_dir は必ず記録
+    - project_dir 未指定なら `<PROJECTS_DIR>/<slug>-render`
+    - 書き込みは通常保存と同じ排他・原子書き込み（_commit_script）を通す
+    """
+    slug = _script_slug(payload.name)
+    sp = (SCRIPTS_DIR / f"{slug}-script.json").resolve()
+    try:
+        sp.relative_to(SCRIPTS_DIR.resolve())
+    except ValueError:
+        raise HTTPException(400, "name resolves outside scripts dir") from None
+    if payload.source_video:
+        _safe(payload.source_video, MEDIA_ROOTS)
+    if payload.project_dir:
+        _safe(payload.project_dir, OUTPUT_ROOTS)
+    source_video = payload.source_video or ""
+    project_raw = payload.project_dir or _default_project_dir(PROJECTS_DIR, sp)
+    project_dir = str(_safe(project_raw, OUTPUT_ROOTS))
+
+    meta_in = dict(payload.meta or {})
+    meta_in["audio"] = audio_settings.normalize_audio(meta_in.get("audio"))
+    meta = _prepare_meta(meta_in, source_video, project_dir)
+
+    def transform(current):
+        if sp.is_file():
+            raise _ScriptExistsError(sp)
+        return meta, [], {}
+
+    try:
+        out = _commit_script(sp, meta, [], 0, "human", transform=transform)
+    except _ScriptExistsError as exc:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "error": "exists", "script_path": str(exc.script_path),
+            "hint": "同じ名前の台本が既にあります",
+        })
+    if isinstance(out, dict):
+        out = {**out, "ok": True, "script_path": str(sp), "project_dir": project_dir,
+               "source_video": source_video, "revision": collab.revision_of(_load(sp)), "lines": 0}
+    return out
 
 
 @app.post("/api/save")
