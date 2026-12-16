@@ -203,8 +203,18 @@ const PANE_ID = 'plugin-workspace:cutline'
 const hostCalls = []
 let paneVisible = false
 let workspacePane = null
+const openerRegs = []
+let portalShellFlag = true
 const hostStub = {
   navigate: (p) => hostCalls.push(['navigate', p]),
+  isPortalShell: () => portalShellFlag,
+  registerPanelOpener: (opener) => {
+    openerRegs.push(opener)
+    return () => {
+      const i = openerRegs.indexOf(opener)
+      if (i >= 0) openerRegs.splice(i, 1)
+    }
+  },
   revealPane: (id) => {
     hostCalls.push(['revealPane', id])
     if (id === PANE_ID) paneVisible = true
@@ -328,6 +338,7 @@ const plugin = (await import(pathToFileURL(tmpPlugin).href)).default
 /* ---- 登録 ---- */
 const contributions = []
 const disposers = []
+globalThis.__ceTimers = []
 const ctx = {
   rest: fakeRest,
   register: (c) => {
@@ -341,7 +352,9 @@ const ctx = {
   onDispose: (fn) => disposers.push(fn),
   setTimeout: (fn, ms) => {
     const id = setTimeout(fn, ms)
-    return () => clearTimeout(id)
+    const cancel = () => clearTimeout(id)
+    globalThis.__ceTimers.push(cancel)
+    return cancel
   },
   addEventListener: (target, type, listener) => {
     target.addEventListener(type, listener)
@@ -404,6 +417,13 @@ assert.deepEqual(hostCalls, [
 ], 'boot opens the pane silently and leaves Overview in front: ' + JSON.stringify(hostCalls))
 paneVisible = false // Overview が前面（Cutline はタブとして存在、非アクティブ）
 hostCalls.length = 0
+// 常設の + メニュー opener（閉じても消えない行）
+assert.equal(openerRegs.length, 1, 'persistent + menu opener registered at boot')
+assert.equal(openerRegs[0].id, 'cutline:pane-opener')
+assert.equal(openerRegs[0].paneId, PANE_ID)
+assert.equal(openerRegs[0].title, 'Cutline')
+assert.equal(openerRegs[0].codicon, 'film')
+assert.equal(typeof openerRegs[0].open, 'function')
 
 /* ---- 描画（フルページとペインを同時にマウント） ---- */
 const errors = []
@@ -828,10 +848,24 @@ const histRowText = Array.from(rootEl.querySelectorAll('.ce-histrow')).map((e) =
 assert.ok(histRowText.includes('human') || histRowText.includes('tool:'), 'history shows the editor (by): ' + histRowText.slice(0, 140))
 assert.ok(/rev \d+/.test(histRowText), 'history shows revisions: ' + histRowText.slice(0, 140))
 assert.ok(textIn(rootEl).includes('現在の revision: ' + serverRevision), 'history tab shows current revision')
+/* ---- 常設 opener: 開いているときは前面化、✕ で閉じた後でも + メニューから開き直せる ---- */
+hostCalls.length = 0
+openerRegs[0].open()
+assert.deepEqual(hostCalls, [['revealPane', PANE_ID]], 'opener fronts the registered pane (no duplicate registration): ' + JSON.stringify(hostCalls))
+hostCalls.length = 0
+workspacePane.close()
+assert.equal(workspacePane, null, 'pane closed')
+hostCalls.length = 0
+openerRegs[0].open()
+assert.deepEqual(hostCalls, [['openWorkspace', PANE_ID, 'tool-panel']], 'opener re-opens the closed pane: ' + JSON.stringify(hostCalls))
+assert.ok(workspacePane, 'pane registered again via the persistent opener')
+assert.equal(globalThis.__cePluginStorage.has('paneClosed'), false, 'explicit re-open clears the closed flag')
+
 const finalClips = clipEls().length
 await act(async () => {
   rootA.unmount()
 })
+for (const cancel of globalThis.__ceTimers.splice(0)) cancel()
 
 console.error = origError
 const bad = errors.filter((e) => !/not wrapped in act|Warning: An update to|Not implemented: HTMLMediaElement/.test(e))

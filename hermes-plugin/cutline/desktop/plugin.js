@@ -35,6 +35,7 @@ import {
   host,
   useQuery,
   useMutation,
+  usePortalShell,
   useValue,
 } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
@@ -3408,6 +3409,18 @@ function EditorPage({ ctx }) {
 let pluginCtx = null
 let paneClose = null // host.openWorkspace が返す disposer（null = 未登録＝閉じている）
 let paneDisposing = false
+// 起動直後 openWorkspace が tool-panel として登録したか（false のままなら main タブ扱い＝要再オープン）
+let paneOpenedInPortal = null
+let paneClosedByUser = false // ✕ で閉じた（起動時リトライで勝手に開き直さない）
+
+/** host.isPortalShell が使えるなら現在のシェル（true=portal / false=classic）、旧 SDK は null。 */
+function portalShellNow() {
+  try {
+    return host && typeof host.isPortalShell === 'function' ? Boolean(host.isPortalShell()) : null
+  } catch (e) {
+    return null
+  }
+}
 
 function readPaneClosed(ctx) {
   try {
@@ -3447,11 +3460,16 @@ function openEditorPane(ctx, opts) {
       render: () => jsx(EditorPage, { ctx }),
       onClose: () => {
         paneClose = null
-        if (!paneDisposing) writePaneClosed(ctx, true)
+        if (!paneDisposing) {
+          paneClosedByUser = true
+          writePaneClosed(ctx, true)
+        }
       },
     })
     if (typeof close !== 'function') return false
     paneClose = close
+    paneClosedByUser = false
+    paneOpenedInPortal = portalShellNow()
     writePaneClosed(ctx, false)
     if (opts && opts.background) {
       // 起動時の自動オープンはタブを用意するだけ（openWorkspace の reveal で前面に出る分を戻す）。
@@ -3465,6 +3483,35 @@ function openEditorPane(ctx, opts) {
   } catch (e) {
     return false
   }
+}
+
+/** 開いているペインを閉じる（起動直後の誤配置の開き直し用）。onClose は paneDisposing で抑止。 */
+function closeEditorPane() {
+  const close = paneClose
+  paneClose = null
+  paneOpenedInPortal = null
+  if (!close) return
+  paneDisposing = true
+  try {
+    close()
+  } catch (e) {
+    /* noop */
+  }
+  paneDisposing = false
+}
+
+/** 起動直後の自動オープンの検証・修復。
+ *  - 未登録かつユーザーが閉じたわけでなければ開く
+ *  - portal なのに main タブとして登録されていた（openWorkspace 実行時の $portalShell が
+ *    起動途中で false だった等）なら、閉じて tool-panel で開き直す */
+function ensureEditorPane(ctx) {
+  if (!ctx || paneClosedByUser) return false
+  if (!paneClose) return openEditorPane(ctx, { background: true })
+  if (paneOpenedInPortal === false && portalShellNow() === true) {
+    closeEditorPane()
+    return openEditorPane(ctx, { background: true })
+  }
+  return false
 }
 
 let paneAtomCache = null
@@ -3519,6 +3566,11 @@ function EditorStatusWithAtom({ atom }) {
 }
 
 function EditorStatusItem() {
+  // portal シェル判定が後から確定する環境でもペインを正しい配置へ寄せる（Effect は毎回同じ順で呼ぶ）
+  const portal = typeof usePortalShell === 'function' ? usePortalShell() : null
+  useEffect(() => {
+    ensureEditorPane(pluginCtx)
+  }, [portal])
   const atom = paneVisibilityAtom()
   if (atom) return jsx(EditorStatusWithAtom, { atom })
   return jsx(EditorStatusButton, { visible: null })
@@ -3531,6 +3583,8 @@ export default {
     pluginCtx = ctx
     paneClose = null
     paneDisposing = false
+    paneOpenedInPortal = null
+    paneClosedByUser = false
     const style = document.createElement('style')
     style.textContent = CSS
     document.head.append(style)
@@ -3594,8 +3648,29 @@ export default {
         render: () => jsx(EditorStatusItem, {}),
       },
     ])
-    // 起動時は毎回、右パネルのタブとして開く（+ メニューに Cutline が出るのは登録済みペインなので、
-    // ブートからペインを登録しておく）。開いた後の ✕ は通常どおり使え、次回起動ではまた開く。
-    openEditorPane(ctx, { background: true })
+    // 常設の `+`（Open in this panel）行: ペインを ✕ で閉じると openWorkspace の登録が消えるため、
+    // プラグイン側の opener を登録しておく（閉じた後も + メニューに Cutline が出て、クリックで開き直せる）。
+    if (host && typeof host.registerPanelOpener === 'function') {
+      try {
+        const offOpener = host.registerPanelOpener({
+          id: 'cutline:pane-opener',
+          paneId: PANE_FULL_ID,
+          title: 'Cutline',
+          codicon: 'film',
+          open: () => {
+            openEditorPane(ctx)
+          },
+        })
+        if (typeof offOpener === 'function') ctx.onDispose(() => offOpener())
+      } catch (e) {
+        /* 旧デスクトップ: opener なしでも ⌘K・ステータスバーで開ける */
+      }
+    }
+    // 起動時は右パネルのタブとして開く。openWorkspace の tool-panel 判定（$portalShell）が起動途中で
+    // まだ false の環境に備え、少し遅らせた再確認でも配置を修復する（ensureEditorPane）。
+    ensureEditorPane(ctx)
+    for (const delay of [150, 800, 2500]) {
+      ctx.setTimeout(() => ensureEditorPane(ctx), delay)
+    }
   },
 }

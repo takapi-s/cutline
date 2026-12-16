@@ -124,10 +124,13 @@ host.openWorkspace('cutline', {
   - `⌘K` → **「Cutline を右パネルで開く」**（`cutline.openPane`）
   - **ステータスバー項目「Cutline」**（`STATUSBAR_AREAS.right`、order 140。`host.paneVisibility('plugin-workspace:cutline')`
     を `useValue` で購読し、`aria-pressed` に反映。クリックで閉じていれば開き、開いていれば前面へ）
-  - **`+`（Open in this panel）メニュー**: hermes-agent の `PortalPanelAddToolMenu` は panes contribution と
-    `registerToolPanelPane` 済みペイン（`isRegisteredToolPanelPane`）から項目を作るため、**ペインが開いている間は
-    「Cutline」行が出る**（`feat/desktop-panel-menu-plugin-panes` のパッチ適用時。クリックで前面化）。
-    閉じると登録が消えるので、**閉じた後に `+` メニューから出すことはできない** → ⌘K かステータスバーを使う。
+  - **`+`（Open in this panel）メニュー**: hermes-agent の `PortalPanelAddToolMenu` は panes contribution /
+    `registerToolPanelPane` 済みペイン（`isRegisteredToolPanelPane`）に加え、**プラグインが
+    `host.registerPanelOpener({ id, paneId, title, codicon, open })` で登録した常設 row** を一覧する
+    （`feat/desktop-panel-menu-plugin-panes` のパッチ適用時）。Cutline は opener `cutline:pane-opener`
+    （paneId `plugin-workspace:cutline`）を起動時に登録するので、**✕ で閉じた後（openWorkspace の登録が
+    消えた後）も「Cutline」行が残り**、クリックで `openEditorPane`（openWorkspace 再登録 + reveal）が走る。
+    ペインが開いていて pane contribution も一覧される間は pane id で 1 行に畳まれる（`pluginPanelOpenerRows`）。
 - **起動時**: プラグイン読み込み時に**毎回**自動で開く（右カラムに Cutline タブが用意され、`+` メニューにも
   Cutline が最初から出る）。`openWorkspace` は内部で reveal するため、起動時の自動オープンでは直後に
   `host.revealPane('portal-overview')` で前面を Overview に戻す。`openWorkspace` は右カラムを展開する
@@ -137,6 +140,7 @@ host.openWorkspace('cutline', {
   ペインを閉じてもメモリに残る。未保存の変更は閉じる（アンマウント）時に共有ストアの `saveDocWithCtx`
   フォールバックが保存する（保存済みなら追加保存なし）。開き直すと同じ内容がそのまま表示される。
 - **旧デスクトップ**（`host.openWorkspace` が無い）ではフルページ `/cutline` にフォールバックする。
+- **起動直後の配置修復**: 起動途中は `$portalShell.get()` が確定しておらず `openWorkspace` が `placement: 'main'` のタブを作ることがある（右パネルに出ず `+` メニューにも出ない）。そこで `host.isPortalShell()` の結果を `paneOpenedInPortal` に記録し、150/800/2500ms の遅延リトライとステータスバー項目の `usePortalShell()` 変化で `ensureEditorPane(ctx)` が配置を検証する。portal=true なのに main で開いていたら閉じて tool-panel で開き直す。✕ で閉じた後（`paneClosedByUser`）は自動リトライで開き直さない。`isPortalShell` / `registerPanelOpener` が無い旧デスクトップでは従来どおり openWorkspace のみ動作する。
 - **レイアウトはアプリ全体で共有（他の BOT／プロファイルでも同じ右パネルが出る）**: Hermes Desktop の
   レイアウトツリーは `hermes.desktop.layoutTree.v2[.portal]`（シェル × インターフェースモード別）に保存される
   **ウィンドウ全体で 1 つ** のレイアウトで、`workspace-scope.ts` の `$workspaceMode` / `$workspaceOwnerKey` は

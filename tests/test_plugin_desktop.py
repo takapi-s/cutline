@@ -134,6 +134,11 @@ def test_sdk_contract_usage():
     assert "host.revealPane" in src and "host.paneVisibility" in src
     assert "openEditorPane(ctx, { background: true })" in src, "boot always auto-opens the pane (+ menu lists Cutline)"
     assert "if (!readPaneClosed(ctx)) openEditorPane" not in src, "boot auto-open is not gated by previous close"
+    # 常設 + メニュー行（opener）と起動直後の配置修復（isPortalShell / ensureEditorPane）
+    assert "registerPanelOpener" in src and "paneId: PANE_FULL_ID" in src
+    assert "isPortalShell" in src and "paneOpenedInPortal" in src
+    assert "function ensureEditorPane(ctx)" in src and "ensureEditorPane(ctx)" in src
+    assert "usePortalShell" in src
     # 狭幅は 2 段階（narrow <900 / ultra <520）で、ultra は 4 倍ズームで開く
     assert "const ULTRA_W = 520" in src
     assert "const ULTRA_ZOOM = 4" in src
