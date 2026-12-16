@@ -1,0 +1,12 @@
+name: cutline
+version: "0.1.0"
+description: "Cutline — YouTube ハイライト向け動画編集（字幕エディタ）プラグイン。エージェントツールと Hermes Desktop のフルページ／右パネルを提供する。"
+author: Takapi
+provides_tools:
+  - cutline_open_project
+  - cutline_list_lines
+  - cutline_update_line
+  - cutline_move_line
+  - cutline_save_project
+  - cutline_render
+  - cutline_job_status

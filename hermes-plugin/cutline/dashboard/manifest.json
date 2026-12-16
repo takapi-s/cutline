@@ -1,0 +1,7 @@
+{
+  "name": "cutline",
+  "label": "Cutline",
+  "description": "Cutline（動画編集プラグイン・字幕エディタ）のバックエンド。エディタサーバーを中継する",
+  "version": "0.1.0",
+  "api": "plugin_api.py"
+}

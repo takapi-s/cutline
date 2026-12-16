@@ -1,0 +1,3600 @@
+/**
+ * Cutline — 動画編集プラグイン（Hermes Desktop 版）。旧「字幕エディタ」を改名したもの
+ *
+ * 導入手順・設計メモ:
+ *  - このファイルは $HERMES_HOME/desktop-plugins/cutline/plugin.js に置く（フォルダ名 = id）。
+ *    ファイルはコンパイルされずに ESM として読み込まれるため、JSX 構文は使わず jsx()/jsxs() で書く。
+ *    import できるのは '@hermes/plugin-sdk' / 'react' / 'react/jsx-runtime' のみ。
+ *  - データは ctx.rest('/…') → ゲートウェイの /api/plugins/cutline/…（dashboard/plugin_api.py）へ。
+ *    バックエンドはエディタサーバー（editor/app.py, 127.0.0.1:8770）を JSON プロキシする。
+ *  - 動画・行音声・BGM 試聴などのバイナリは ctx.rest では扱えない（JSON専用）ため、
+ *    バックエンドの /info が返す media_base（既定 http://100.77.14.110:8770 = tailnet のエディタサーバー）を
+ *    <video src> / <audio src> に直接指定する。Electron のレンダラーは http ページ相当で CSP も無く、
+ *    tailnet 内の http に直接届く想定。届かない環境向けに /api/plugins/cutline/{media,line_audio,bgm_audio}
+ *    の中継路もバックエンドに用意してある（media_base をゲートウェイURLに差し替えれば切り替わる）。
+ *  - 色はすべてテーマ変数（var(--ui-*)）を使い、ハードコードしない。
+ *  - レイアウトは ResizeObserver で実寸を追従させて計算する（動画枠・レーン高さ・分割位置）。
+ */
+
+import {
+  PALETTE_AREA,
+  ROUTES_AREA,
+  SIDEBAR_NAV_AREA,
+  STATUSBAR_AREAS,
+  Button,
+  Checkbox,
+  GlyphSpinner,
+  Input,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Switch,
+  Textarea,
+  host,
+  useQuery,
+  useMutation,
+  useValue,
+} from '@hermes/plugin-sdk'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
+const ID = 'cutline'
+const SNAP = 0.05
+const MIN_CLIP_PX = 2
+const RULER_H = 26
+const VTRACK_H = 52
+const LANE_MIN = 54
+const LANE_MAX = 96
+const LANE_GAP = 8
+const CLIP_MAX_H = 72
+const MIN_TOP = 320
+const MIN_TIMELINE = 240
+const TRANSPORT_H = 40
+const INSP_MIN = 300
+const INSP_MAX = 480
+const INSP_W_DEFAULT = 360
+const INSP_W_WIDE = 400
+const TOP_RATIO = 0.604
+const ZOOM_MAX = 64
+const STAGE_PAD = 20
+const AUTOSAVE_MS = 1000
+const HEAD_W = 92
+const CLIP_TIMES_MIN_W = 150
+const POLL_MS = 1500
+const REV_POLL_MS = 1500 // 外部変更（revision）確認のポーリング間隔。ctx.setTimeout の再帰で行う（setInterval 禁止）
+const HISTORY_LIMIT = 30
+const NO_BGM = '__none__'
+const NARROW_W = 900 // これ未満の幅（ペイン表示など）は縦積みレイアウト
+const ULTRA_W = 520 // これ未満は右カラム幅など極端に狭い帯（ultra）: 2列グリッド・表示を間引く
+const ULTRA_ZOOM = 4 // ultra で台本を開いたときの初期ズーム（クリップが数pxの縦棒になるのを避ける）
+const TICK_MIN_PX = 72
+const TICK_MIN_PX_ULTRA = 96
+// 右パネルのペインは host.openWorkspace(key, { surface: 'tool-panel' }) で登録する。
+// sdk/open-workspace.ts が振る pane id は `plugin-workspace:<key>`（key = プラグイン id）。
+// プラグインの panes contribution として登録すると source が 'plugin:<id>' になり、tree/store.ts の
+// closeTreePane が「プラグイン唯一のペインを閉じる = setPluginEnabled(pluginId,false)」を走らせて、
+// ✕ を押した瞬間にプラグイン全体（route / nav / ステータスバー / ⌘K / 7 ツール）が消えてしまう。
+// openWorkspace はホスト所有のペイン（source なし + registerPaneCloser）なので、✕ で閉じても
+// そのペインだけが片付き、プラグインは無効化されない（詳細は下の「右パネルのペイン」節）。
+const WORKSPACE_KEY = ID
+const PANE_FULL_ID = 'plugin-workspace:' + WORKSPACE_KEY
+const PANE_CLOSED_STORE_KEY = 'paneClosed'
+const PANE_MIN_WIDTH = '16rem' // 既定 22rem だと右カラムの最小幅を押し広げるため緩める
+// 右カラムの Overview タブ（hermes-agent store/overview-pane.ts の OVERVIEW_PANE_ID）。
+// 起動時の自動オープンはタブを用意するだけで前面には出さず、Overview に戻すのに使う。
+const OVERVIEW_PANE_ID = 'portal-overview'
+const INSP_STACK_MIN = 150
+const HISTORY_MAX = 60
+
+/* ------------------------------------------------------------------ CSS
+ * Tailwind はディスクプラグインを走査しないので、レイアウトは自分で持つ。
+ * 色はテーマ変数のみ。 */
+const CSS = `
+.ce-root{display:flex;flex-direction:column;height:100%;width:100%;min-height:0;overflow:hidden;color:var(--ui-text-primary);font-size:12px}
+.ce-root *{box-sizing:border-box}
+.ce-header{display:flex;align-items:center;gap:8px;height:44px;padding:0 12px;border-bottom:1px solid var(--ui-stroke-secondary);flex:none;min-width:0;white-space:nowrap}
+.ce-title{font-weight:600;font-size:12px;letter-spacing:.02em;margin-right:2px}
+.ce-header .ce-sel{min-width:0;width:170px}
+.ce-header .ce-path{width:270px;min-width:120px}
+.ce-grow{flex:1 1 auto;min-width:0}
+.ce-tag{font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--ui-stroke-secondary);color:var(--ui-text-secondary);white-space:nowrap}
+.ce-tag.is-dirty{color:var(--ui-yellow);border-color:var(--ui-yellow)}
+.ce-tag.is-saved{color:var(--ui-green);border-color:var(--ui-green)}
+.ce-work{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;position:relative}
+.ce-top{flex:none;display:flex;min-width:0;min-height:0;overflow:hidden}
+.ce-preview-pane{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column}
+.ce-stage{position:relative;flex:1 1 auto;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:0;background:var(--ui-bg-tertiary)}
+.ce-wrap{position:relative;flex:none}
+.ce-wrap video{display:block;width:100%;height:100%}
+.ce-overlay{position:absolute;inset:0;pointer-events:none}
+.ce-sub{position:absolute;transform:translate(-50%,-50%);pointer-events:auto;cursor:grab;white-space:pre;font-weight:700;user-select:none;padding:2px 6px;border:1px dashed color-mix(in srgb,var(--ui-accent) 60%,transparent);border-radius:4px;line-height:1.2;text-shadow:-2px -2px 0 var(--ui-bg-tertiary),2px -2px 0 var(--ui-bg-tertiary),-2px 2px 0 var(--ui-bg-tertiary),2px 2px 0 var(--ui-bg-tertiary),0 2px 0 var(--ui-bg-tertiary)}
+.ce-sub.is-drag{cursor:grabbing;border-color:var(--ui-accent)}
+.ce-transport{flex:none;display:flex;align-items:center;gap:8px;height:40px;padding:0 10px;border-top:1px solid var(--ui-stroke-secondary)}
+.ce-time{font-variant-numeric:tabular-nums;color:var(--ui-text-secondary);min-width:130px;font-size:12px}
+.ce-checkrow{display:flex;align-items:center;gap:6px;color:var(--ui-text-secondary);font-size:11px}
+.ce-vsplit{flex:none;width:8px;cursor:col-resize;position:relative;touch-action:none}
+.ce-vsplit::after{content:'';position:absolute;left:3px;top:50%;width:2px;height:36px;margin-top:-18px;border-radius:2px;background:var(--ui-stroke-secondary)}
+.ce-vsplit:hover::after{background:var(--ui-accent)}
+.ce-inspector{flex:none;min-width:0;overflow:hidden;display:flex;flex-direction:column;gap:8px;padding:12px;border-left:1px solid var(--ui-stroke-secondary)}
+.ce-insp-head{display:flex;align-items:center;gap:8px;color:var(--ui-text-secondary);font-size:11px;min-width:0}
+.ce-insp-head b{color:var(--ui-text-primary);font-size:12px}
+.ce-num{font-variant-numeric:tabular-nums}
+.ce-fields{display:flex;flex-direction:column;gap:8px;min-width:0}
+.ce-fields.is-off{opacity:.5;pointer-events:none}
+.ce-fields textarea{min-height:64px;height:80px;resize:vertical}
+.ce-grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 8px}
+.ce-grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 8px}
+.ce-field{display:grid;gap:2px;color:var(--ui-text-secondary);font-size:11px;min-width:0}
+.ce-field b{color:var(--ui-text-primary);font-weight:600;font-variant-numeric:tabular-nums}
+.ce-colorfield{display:flex;gap:4px;min-width:0}
+.ce-colorfield input[type=color]{width:30px;flex:none;height:28px;padding:1px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;background:transparent}
+.ce-readout{height:28px;line-height:26px;padding:0 6px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;color:var(--ui-text-secondary);font-variant-numeric:tabular-nums;font-size:11px}
+.ce-actions{display:flex;gap:4px;flex-wrap:nowrap}
+.ce-actions>button{flex:1 1 auto}
+.ce-range{width:100%;accent-color:var(--ui-accent);height:16px;margin:0}
+.ce-audiobox{border:1px solid var(--ui-stroke-secondary);border-radius:6px;padding:6px 8px 8px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.ce-audiobox-head{display:flex;align-items:center;gap:6px;color:var(--ui-text-secondary);font-size:11px;user-select:none;cursor:pointer}
+.ce-audiobox-head b{color:var(--ui-text-primary);font-size:11.5px;font-weight:600}
+.ce-checkrow input[type=checkbox]{accent-color:var(--ui-accent)}
+.ce-fade{display:flex;gap:4px;align-items:center;min-width:0}
+.ce-fade input{width:56px;flex:none}
+.ce-note{color:var(--ui-text-quaternary);font-size:10px;line-height:1.4}
+.ce-list-title{color:var(--ui-text-secondary);font-size:11px}
+.ce-linelist{flex:1 1 auto;min-height:60px;overflow:auto;border:1px solid var(--ui-stroke-secondary);border-radius:6px}
+.ce-linerow{display:flex;gap:8px;align-items:baseline;padding:3px 8px;cursor:pointer;font-size:11.5px;white-space:nowrap;overflow:hidden;min-width:0;border-bottom:1px solid var(--ui-stroke-tertiary)}
+.ce-linerow:hover{background:var(--ui-row-hover-background)}
+.ce-linerow.is-sel{background:var(--ui-row-active-background);color:var(--ui-text-primary)}
+.ce-linerow .ce-lno{color:var(--ui-text-tertiary);width:22px;flex:none;font-variant-numeric:tabular-nums}
+.ce-linerow .ce-lat{color:var(--ui-accent);width:46px;flex:none;font-variant-numeric:tabular-nums}
+.ce-linerow .ce-ltxt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ce-hsplit{flex:none;height:8px;cursor:row-resize;position:relative;touch-action:none}
+.ce-hsplit::after{content:'';position:absolute;left:50%;top:3px;height:2px;width:44px;margin-left:-22px;border-radius:2px;background:var(--ui-stroke-secondary)}
+.ce-hsplit:hover::after{background:var(--ui-accent)}
+.ce-timeline{flex:1 1 auto;min-height:0;min-width:0;display:flex;flex-direction:column}
+.ce-tlbar{flex:none;display:flex;align-items:center;gap:8px;height:36px;padding:0 12px;border-bottom:1px solid var(--ui-stroke-secondary);overflow:hidden}
+.ce-tlbar b{font-size:12px;font-weight:600;white-space:nowrap}
+.ce-zoom{width:110px;accent-color:var(--ui-accent)}
+.ce-zoombox{color:var(--ui-text-secondary);font-size:11px;min-width:44px;font-variant-numeric:tabular-nums}
+.ce-hint{margin-left:auto;color:var(--ui-text-quaternary);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ce-tlscroll{flex:1 1 auto;min-height:0;overflow-x:auto;overflow-y:auto;position:relative;background:var(--ui-bg-tertiary)}
+.ce-tlcontent{position:relative;min-width:100%}
+.ce-ruler{position:relative;height:26px;border-bottom:1px solid var(--ui-stroke-secondary)}
+.ce-tick{position:absolute;top:0;bottom:0;border-left:1px solid var(--ui-stroke-secondary);padding-left:4px;color:var(--ui-text-tertiary);font-size:10px;line-height:24px;font-variant-numeric:tabular-nums;pointer-events:none}
+.ce-tick.is-minor{border-left-color:var(--ui-stroke-tertiary)}
+.ce-vtrack{position:relative;height:52px;border-bottom:1px solid var(--ui-stroke-secondary)}
+.ce-vband{position:absolute;top:6px;height:40px;border-radius:6px;border:1px solid var(--ui-stroke-secondary);background:color-mix(in srgb,var(--ui-accent) 14%,transparent);color:var(--ui-text-secondary);font-size:11px;line-height:38px;padding:0 10px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;pointer-events:none}
+.ce-lanearea{position:relative;min-height:54px}
+.ce-lanebg{position:absolute;left:0;right:0;border-bottom:1px dashed var(--ui-stroke-tertiary);pointer-events:none}
+.ce-clip{position:absolute;border-radius:6px;cursor:grab;overflow:hidden;touch-action:none;user-select:none;border:1px solid color-mix(in srgb,var(--ui-accent) 55%,transparent);background:color-mix(in srgb,var(--ui-accent) 22%,transparent);color:var(--ui-text-primary)}
+.ce-clip:hover{border-color:var(--ui-accent)}
+.ce-clip.is-sel{background:color-mix(in srgb,var(--ui-accent) 55%,transparent);border-color:var(--ui-text-primary)}
+.ce-clip.is-playing{box-shadow:inset 0 0 0 1px var(--ui-text-secondary)}
+.ce-clip.is-drag{cursor:grabbing;z-index:5}
+.ce-wave{position:absolute;inset:0;width:100%;height:100%;opacity:.5;pointer-events:none;display:none}
+.ce-clip.has-wave .ce-wave{display:block}
+.ce-wave path{fill:var(--ui-text-primary);stroke:none}
+.ce-clipbar{position:relative;display:flex;align-items:center;gap:4px;justify-content:center;padding:4px 5px;font-size:10.5px;white-space:nowrap}
+.ce-clip.is-wide .ce-clipbar{justify-content:flex-start;background:color-mix(in srgb,var(--ui-bg-tertiary) 80%,transparent)}
+.ce-clipno{font-weight:700;font-size:10.5px}
+.ce-cliptxt{display:none;overflow:hidden;text-overflow:ellipsis}
+.ce-clip.is-wide .ce-cliptxt{display:block}
+.ce-playhead{position:absolute;top:0;width:2px;margin-left:-1px;background:var(--ui-red);pointer-events:none;z-index:20}
+.ce-log{flex:none;height:34px;overflow:auto;padding:4px 10px;border-top:1px solid var(--ui-stroke-secondary);font-family:var(--font-mono,monospace);font-size:10px;color:var(--ui-text-tertiary);white-space:pre-wrap}
+.ce-status{flex:none;display:flex;align-items:center;gap:6px;min-height:22px;padding:2px 12px;border-top:1px solid var(--ui-stroke-secondary);font-size:11px;line-height:16px;color:var(--ui-text-secondary);white-space:nowrap;overflow:hidden}
+.ce-status .ce-msg{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ce-status .ce-err{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ce-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;height:100%;color:var(--ui-text-secondary);font-size:12px}
+.ce-theads{flex:none;width:92px;display:flex;flex-direction:column;border-right:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-tertiary);overflow:hidden;font-size:10.5px;color:var(--ui-text-tertiary)}
+.ce-thead{display:flex;padding:0 8px;border-bottom:1px solid var(--ui-stroke-secondary);flex:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ce-thead.is-ruler{height:26px}
+.ce-thead.is-video{height:52px;align-items:center}
+.ce-thead.is-lanes{min-height:54px;align-items:flex-start;padding-top:8px;flex:1 1 auto;border-bottom:0}
+.ce-tlbody{flex:1 1 auto;min-height:0;display:flex;min-width:0}
+.ce-playhead::before{content:'';position:absolute;top:0;left:-5px;width:0;height:0;border:6px solid transparent;border-top-color:var(--ui-red);border-bottom-width:0;border-top-width:8px}
+.ce-ghost{position:absolute;top:0;width:0;border-left:1px dashed var(--ui-accent);pointer-events:none;z-index:16}
+.ce-cliptimes{display:none;font-variant-numeric:tabular-nums;font-size:9.5px;color:var(--ui-text-secondary);white-space:nowrap;flex:none}
+.ce-clip.is-xtra .ce-cliptimes{display:inline}
+.ce-clip.is-xtra .ce-cliptxt{flex:1;min-width:0}
+.ce-dragreadout{color:var(--ui-yellow);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ce-tabs{display:flex;gap:4px;flex:none}
+.ce-tab{appearance:none;border:1px solid transparent;background:transparent;color:var(--ui-text-secondary);font-size:11.5px;padding:3px 10px;border-radius:5px;cursor:pointer;font-family:inherit}
+.ce-tab:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
+.ce-tab.is-on{background:var(--ui-row-active-background);color:var(--ui-text-primary);border-color:var(--ui-stroke-secondary);font-weight:600}
+.ce-tabpane{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:8px;padding-right:2px}
+.ce-split:focus-visible{outline:1px solid var(--ui-accent);outline-offset:-1px}
+.ce-searchrow{flex:none}
+.ce-err{color:var(--ui-red);font-size:11px;white-space:pre-wrap}
+.ce-header.is-narrow{height:auto;min-height:40px;flex-wrap:wrap;padding:6px 10px;row-gap:4px;white-space:normal}
+.ce-header.is-narrow .ce-title{display:none}
+.ce-header.is-narrow .ce-sel{width:132px;flex:1 1 104px;min-width:92px}
+.ce-header.is-narrow .ce-path{width:132px;flex:1 1 110px}
+.ce-header.is-narrow .ce-grow{display:none}
+.ce-header.is-narrow .ce-tag{font-size:10px;padding:0 6px}
+.ce-header.is-narrow>button{flex:0 0 auto}
+.ce-work.is-narrow>.ce-top{flex:1 1 58%;height:auto;min-height:300px;flex-direction:column}
+.ce-work.is-narrow>.ce-top>.ce-vsplit{width:auto;height:8px;flex:none;cursor:row-resize}
+.ce-work.is-narrow>.ce-top>.ce-vsplit::after{left:50%;top:3px;width:44px;height:2px;margin:0 0 0 -22px}
+.ce-work.is-narrow>.ce-top>.ce-inspector{width:auto!important;flex:none;border-left:0;border-top:1px solid var(--ui-stroke-secondary)}
+.ce-work.is-narrow>.ce-timeline{flex:1 1 42%;min-height:240px}
+.ce-work.is-narrow>.ce-timeline .ce-tlbar .ce-hint{display:none}
+.ce-work.is-narrow>.ce-top .ce-preview-pane{min-height:130px}
+.ce-root.is-ultra .ce-work.is-narrow>.ce-top{min-height:200px;flex:1 1 56%}
+.ce-root.is-ultra .ce-work.is-narrow>.ce-timeline{min-height:180px;flex:1 1 44%}
+.ce-header.is-ultra{padding:4px 8px;gap:4px 6px}
+.ce-header.is-ultra .ce-path{display:none}
+.ce-header.is-ultra .ce-sel{flex:1 1 calc(50% - 3px);width:auto;min-width:0}
+.ce-header.is-ultra button{font-size:11px;padding-left:6px;padding-right:6px}
+.ce-header.is-ultra .ce-checkrow span{display:none}
+.ce-header.is-ultra .ce-tag{font-size:9.5px;padding:0 5px}
+.ce-root.is-ultra .ce-stage{padding:0}
+.ce-root.is-ultra .ce-transport{gap:6px;padding:0 8px;overflow:hidden}
+.ce-root.is-ultra .ce-time{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ce-root.is-ultra .ce-transport .ce-checkrow span{display:none}
+.ce-root.is-ultra .ce-fields .ce-grid3{grid-template-columns:repeat(2,minmax(0,1fr))}
+.ce-root.is-ultra .ce-audiobox .ce-grid2{grid-template-columns:minmax(0,1fr)}
+.ce-root.is-ultra .ce-actions{flex-wrap:wrap}
+.ce-root.is-ultra .ce-actions>button{flex:1 1 40%}
+.ce-root.is-ultra .ce-fields input,.ce-root.is-ultra .ce-fields textarea{width:100%;min-width:0}
+.ce-root.is-ultra .ce-inspector{padding:8px}
+.ce-root.is-ultra .ce-colorfield input[type=text]{min-width:0;flex:1 1 auto}
+.ce-root.is-ultra .ce-tab{padding:3px 7px}
+.ce-root.is-ultra .ce-tlbar{gap:6px;padding:0 8px}
+.ce-root.is-ultra .ce-zoom{width:70px}
+.ce-statusbar{display:inline-flex;align-items:center;gap:5px;height:18px;padding:0 6px;border:0;border-radius:4px;background:transparent;color:var(--ui-text-secondary);font-family:inherit;font-size:11px;line-height:1;cursor:pointer;white-space:nowrap}
+.ce-statusbar:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
+.ce-statusbar.is-on{color:var(--ui-text-primary)}
+.ce-statusdot{width:6px;height:6px;border-radius:50%;background:var(--ui-text-quaternary);flex:none}
+.ce-statusbar.is-on .ce-statusdot{background:var(--ui-green)}
+.ce-extbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none;padding:6px 12px;border-bottom:1px solid var(--ui-stroke-secondary);background:var(--ui-row-active-background);color:var(--ui-text-primary);font-size:11.5px}
+.ce-extmsg{flex:1 1 180px;min-width:0}
+.ce-rev{font-variant-numeric:tabular-nums}
+.ce-clip.is-locked{outline:1px dashed var(--ui-yellow);outline-offset:-2px}
+.ce-linerow.is-locked .ce-ltxt{color:var(--ui-text-secondary)}
+.ce-lockrow{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ui-text-secondary)}
+.ce-histrow{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;margin-bottom:6px;font-size:11.5px}
+.ce-histhead{display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:var(--ui-text-secondary)}
+.ce-histby{font-weight:600;color:var(--ui-text-primary)}
+.ce-histchg{color:var(--ui-text-secondary);word-break:break-all}
+`
+
+/* ------------------------------------------------------------------ 純粋関数
+ * DOM も SDK も触らないので node から単体テストできる（__internals で公開）。 */
+
+function round3(v) {
+  return Math.round(v * 1000) / 1000
+}
+
+function clamp(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v))
+}
+
+function clampSplit(value, min, max) {
+  return Math.min(Math.max(min, max), Math.max(min, Math.min(max, value)))
+}
+
+function secondsToPx(seconds, pxPerSec) {
+  return seconds * pxPerSec
+}
+
+function pxToSeconds(px, pxPerSec) {
+  if (!(pxPerSec > 0)) return 0
+  return px / pxPerSec
+}
+
+function snapTo(seconds, step) {
+  const s = step > 0 ? step : SNAP
+  return round3(Math.round(seconds / s) * s)
+}
+
+function clipWidthPx(durationSec, pxPerSec, minPx) {
+  const minWidth = minPx === undefined ? MIN_CLIP_PX : minPx
+  return Math.max(minWidth, (durationSec || 0) * pxPerSec)
+}
+
+function timelineDuration(videoDuration, clips) {
+  let end = Math.max(0, videoDuration || 0)
+  for (let i = 0; i < (clips || []).length; i++) {
+    const c = clips[i]
+    end = Math.max(end, (c.at || 0) + (c.dur || 0))
+  }
+  return end > 0 ? end : 1
+}
+
+function fitPxPerSec(totalSec, viewportPx, padPx) {
+  const pad = padPx === undefined ? 24 : padPx
+  return Math.max(0.001, (viewportPx - pad) / Math.max(0.001, totalSec))
+}
+
+function zoomPxPerSec(basePxPerSec, zoom) {
+  return basePxPerSec * clamp(zoom, 1, ZOOM_MAX)
+}
+
+function zoomFromSlider(v) {
+  return Math.pow(ZOOM_MAX, clamp(Number(v) || 0, 0, 100) / 100)
+}
+
+function sliderFromZoom(z) {
+  return 100 * Math.log(clamp(z, 1, ZOOM_MAX)) / Math.log(ZOOM_MAX)
+}
+
+function zoomAround(scrollLeft, cursorX, oldPxPerSec, newPxPerSec) {
+  const t = pxToSeconds(scrollLeft + cursorX, oldPxPerSec)
+  return Math.max(0, secondsToPx(t, newPxPerSec) - cursorX)
+}
+
+function tickStep(pxPerSec, minLabelPx) {
+  const minPx = minLabelPx === undefined ? 72 : minLabelPx
+  const steps = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]
+  for (let i = 0; i < steps.length; i++) {
+    if (steps[i] * pxPerSec >= minPx) return steps[i]
+  }
+  return steps[steps.length - 1]
+}
+
+function ticks(totalSec, pxPerSec, minLabelPx) {
+  const step = tickStep(pxPerSec, minLabelPx)
+  const out = []
+  for (let t = 0; t <= totalSec + 1e-9; t += step) out.push(round3(t))
+  return out
+}
+
+/** クリップを重ならないレーンへ詰める。clips は [{at, dur}]。 */
+function layoutClips(clips, pxPerSec, minPx) {
+  const order = (clips || [])
+    .map((c, i) => ({ i, at: c.at || 0, dur: c.dur || 0 }))
+    .sort((a, b) => a.at - b.at || a.i - b.i)
+  const laneEnds = []
+  const items = []
+  for (let k = 0; k < order.length; k++) {
+    const c = order[k]
+    let lane = -1
+    for (let j = 0; j < laneEnds.length; j++) {
+      if (laneEnds[j] <= c.at + 1e-6) {
+        lane = j
+        break
+      }
+    }
+    if (lane < 0) {
+      lane = laneEnds.length
+      laneEnds.push(0)
+    }
+    laneEnds[lane] = c.at + c.dur
+    items.push({
+      index: c.i,
+      lane,
+      left: secondsToPx(c.at, pxPerSec),
+      width: clipWidthPx(c.dur, pxPerSec, minPx),
+    })
+  }
+  return { items, laneCount: Math.max(1, laneEnds.length) }
+}
+
+function moveClipStart(startAt, pointerDeltaPx, pxPerSec, snap) {
+  const raw = startAt + pxToSeconds(pointerDeltaPx, pxPerSec)
+  return Math.max(0, snapTo(Math.max(0, raw), snap === undefined ? SNAP : snap))
+}
+
+function nudgeSeconds(at, delta, snap) {
+  return Math.max(0, snapTo(at + delta, snap === undefined ? SNAP : snap))
+}
+
+function seekSeconds(pxInContent, pxPerSec, maxSeconds) {
+  let t = pxToSeconds(pxInContent, pxPerSec)
+  if (t < 0) t = 0
+  if (maxSeconds !== undefined && maxSeconds !== null) t = Math.min(maxSeconds, t)
+  return round3(t)
+}
+
+function isActiveAt(clip, t) {
+  const at = clip.at || 0
+  const dur = clip.dur || 0
+  return t >= at && t <= at + dur
+}
+
+function activeIndexAt(clips, t) {
+  for (let i = 0; i < (clips || []).length; i++) {
+    if (isActiveAt(clips[i], t)) return i
+  }
+  return -1
+}
+
+function formatRulerLabel(seconds) {
+  const s = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = s % 60
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
+  return (h > 0 ? h + ':' : '') + mm + ':' + String(sec).padStart(2, '0')
+}
+
+function formatTime(seconds) {
+  const t = Math.max(0, seconds || 0)
+  const h = Math.floor(t / 3600)
+  const m = Math.floor((t % 3600) / 60)
+  const s = t % 60
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
+  const ss = s.toFixed(2).padStart(5, '0')
+  return (h > 0 ? h + ':' : '') + mm + ':' + ss
+}
+
+function fitBox(boxW, boxH, aspect) {
+  if (!(boxW > 0) || !(boxH > 0) || !(aspect > 0)) return { w: 0, h: 0 }
+  if (boxW / boxH > aspect) return { w: boxH * aspect, h: boxH }
+  return { w: boxW, h: boxW / aspect }
+}
+
+/** 上段の既定高。作業領域（ヘッダーとステータスを除いた高さ）の約 60% を上段へ。 */
+function defaultTopHeight(opts) {
+  const workH = opts.workH > 0 ? opts.workH : 800
+  const minTop = opts.minTop === undefined ? MIN_TOP : opts.minTop
+  const minTimeline = opts.minTimeline === undefined ? MIN_TIMELINE : opts.minTimeline
+  const ratio = opts.ratio === undefined ? TOP_RATIO : opts.ratio
+  const maxTop = Math.max(minTop, workH - minTimeline - 8)
+  return Math.round(clamp(workH * ratio, minTop, maxTop))
+}
+
+/** インスペクタ幅の既定値（1440幅→360px、1920幅→400px）。 */
+function defaultInspectorWidth(workH) {
+  return workH >= 1000 ? INSP_W_WIDE : INSP_W_DEFAULT
+}
+
+function timelineGeometry(viewH, fixedH, laneCount, minLane, gap, maxClipH, maxLaneH) {
+  const lanes = Math.max(1, laneCount || 1)
+  const minL = minLane === undefined ? 54 : minLane
+  const maxL = maxLaneH === undefined ? 96 : maxLaneH
+  const g = gap === undefined ? 8 : gap
+  const maxClip = maxClipH === undefined ? 72 : maxClipH
+  const avail = (viewH || 0) - (fixedH || 0)
+  const laneHeight = Math.max(minL, Math.min(maxL, Math.floor(avail / lanes)))
+  const clipHeight = Math.max(24, Math.min(maxClip, laneHeight - g))
+  return { lanesHeight: laneHeight * lanes, laneHeight, clipHeight }
+}
+
+function numOr(v, d, lo, hi) {
+  const f = Number(v)
+  if (!Number.isFinite(f)) return d
+  return Math.min(hi, Math.max(lo, f))
+}
+
+/** meta.audio を既定値で埋める（バックエンド audio_settings.normalize_audio と同じ規則）。 */
+function normalizeAudio(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {}
+  const b = r.bgm && typeof r.bgm === 'object' ? r.bgm : {}
+  const path = typeof b.path === 'string' ? b.path.trim() : ''
+  return {
+    voice_db: numOr(r.voice_db, 0, -24, 12),
+    game_volume: numOr(r.game_volume, 0.3, 0, 2),
+    ducking: r.ducking === undefined || r.ducking === null ? true : Boolean(r.ducking),
+    bgm: {
+      path: path || null,
+      volume: numOr(b.volume, 0.15, 0, 2),
+      loop: b.loop === undefined || b.loop === null ? true : Boolean(b.loop),
+      fade_in: numOr(b.fade_in, 1.5, 0, 30),
+      fade_out: numOr(b.fade_out, 1.5, 0, 30),
+    },
+  }
+}
+
+/** 波形SVGの path d（viewBox 0 0 100 100）。幅に応じてピークを間引く。 */
+function wavePath(peaks, widthPx) {
+  if (!peaks || !peaks.length) return ''
+  const n = peaks.length
+  const groups = Math.max(4, Math.min(n, Math.round((widthPx || 80) / 3)))
+  const vals = []
+  for (let g = 0; g < groups; g++) {
+    const a = Math.floor((g * n) / groups)
+    const b = Math.max(a + 1, Math.floor(((g + 1) * n) / groups))
+    let m = 0
+    for (let k = a; k < b && k < n; k++) m = Math.max(m, peaks[k])
+    vals.push(m)
+  }
+  const xs = []
+  const amps = []
+  for (let k = 0; k < groups; k++) {
+    xs.push(+(((k + 0.5) / groups) * 100).toFixed(2))
+    amps.push((0.1 + 0.9 * Math.pow(vals[k], 0.8)) * 44)
+  }
+  let d = ''
+  for (let k = 0; k < groups; k++) d += `${k === 0 ? 'M' : 'L'}${xs[k]} ${(50 - amps[k]).toFixed(1)}`
+  for (let k = groups - 1; k >= 0; k--) d += `L${xs[k]} ${(50 + amps[k]).toFixed(1)}`
+  return d + 'Z'
+}
+
+/** 字幕の色データの既定値。UI のテーマ色ではなく台本JSONに入る文字色（subtitle_style.py の既定と同じ）。 */
+const DEFAULT_SUBTITLE_COLOR = '#FFFFFF'
+
+function toHex6(v) {
+  const s = String(v || '').trim()
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : DEFAULT_SUBTITLE_COLOR.toLowerCase()
+}
+
+function effectiveSize(line, meta) {
+  return Number((line && line.size) || (meta && meta.subtitle && meta.subtitle.size) || 46)
+}
+
+function effectiveColor(line, meta) {
+  return (line && line.color) || (meta && meta.subtitle && meta.subtitle.color) || DEFAULT_SUBTITLE_COLOR
+}
+
+/** 字幕のpos（未指定なら中央下の既定位置）。 */
+function linePos(line, video, meta) {
+  if (line && line.pos && line.pos.x != null && line.pos.y != null) return line.pos
+  const w = video && video.width ? video.width : 1920
+  const h = video && video.height ? video.height : 1080
+  return { x: Math.round(w / 2), y: Math.round(h - effectiveSize(line, meta) * 1.55) }
+}
+
+/** /api/save に送る本文（エディタサーバーと同じ形）。
+ *  base_revision で楽観ロックし、by に変更者（UI は 'human'）を載せる。id/locked も送る。 */
+function buildPayload(doc, opts) {
+  const o = opts || {}
+  return {
+    script_path: doc.script_path,
+    project_dir: doc.project_dir,
+    source_video: doc.video.path,
+    meta: doc.meta,
+    base_revision: o.baseRevision === undefined ? null : o.baseRevision,
+    by: o.by || 'human',
+    lines: doc.lines.map((l) => ({
+      ...(l.id !== undefined && l.id !== null ? { id: String(l.id) } : {}),
+      at: Number(l.at),
+      text: l.text,
+      locked: Boolean(l.locked),
+      ...(l.pos ? { pos: l.pos } : {}),
+      ...(l.size ? { size: l.size } : {}),
+      ...(l.color ? { color: l.color } : {}),
+    })),
+  }
+}
+
+/** /api/project の応答を共有ドキュメントに変換する（既存の台本読込と同じ形）。 */
+function docFromProject(d, sel) {
+  const meta = JSON.parse(JSON.stringify((d && d.script && d.script.meta) || {}))
+  meta.audio = normalizeAudio(meta.audio)
+  const lines = ((d && d.script && d.script.lines) || []).map((l) => ({ ...l }))
+  return {
+    meta,
+    lines,
+    peaks: (d && d.peaks) || [],
+    video: d.video,
+    project_dir: sel.project_dir,
+    script_path: (d && d.script_path) || sel.script_path,
+    renderStale: Boolean(d && d.render_stale),
+  }
+}
+
+/** 行の比較用（dur/origin は無視。id と編集対象のフィールドだけ）。 */
+function normLineForMerge(l) {
+  if (!l) return ''
+  const pos = l.pos ? { x: Number(l.pos.x), y: Number(l.pos.y) } : null
+  return JSON.stringify([
+    l.id === undefined || l.id === null ? '' : String(l.id),
+    Number(l.at || 0),
+    String(l.text === undefined || l.text === null ? '' : l.text),
+    pos,
+    l.size === undefined ? null : l.size,
+    l.color === undefined ? null : l.color,
+    Boolean(l.locked),
+  ])
+}
+
+/** 3-way line merge: remote を土台に、local で触った行だけ local を採用する。
+ *  - local が変えていない行 → remote（AI／他者の更新）を取る
+ *  - local だけ変えた行 → local（未保存の人の編集）を残す
+ *  - 両方変わった行 → local を残し conflicts に id を入れる（人が優先）
+ *  戻り値 {doc, conflicts}。conflicts があっても編集は失わない。 */
+function mergeExternalDoc(baseDoc, localDoc, remoteDoc) {
+  const toMap = (arr) => {
+    const m = new Map()
+    ;(arr || []).forEach((l) => {
+      if (l && l.id !== undefined && l.id !== null) m.set(String(l.id), l)
+    })
+    return m
+  }
+  const baseLines = (baseDoc && baseDoc.lines) || []
+  const localLines = (localDoc && localDoc.lines) || []
+  const remoteLines = (remoteDoc && remoteDoc.lines) || []
+  const base = toMap(baseLines)
+  const local = toMap(localLines)
+  const remote = toMap(remoteLines)
+  const out = []
+  const conflicts = []
+  const taken = new Set()
+  for (const rl of remoteLines) {
+    const id = rl && rl.id !== undefined && rl.id !== null ? String(rl.id) : ''
+    const ll = id ? local.get(id) : undefined
+    const bl = id ? base.get(id) : undefined
+    if (!ll) {
+      if (id && bl) continue // ローカルで削除した行（remote が同じ行を残しているだけ）
+      out.push({ ...rl }) // remote の新規追加
+      if (id) taken.add(id)
+      continue
+    }
+    const localChanged = bl ? normLineForMerge(ll) !== normLineForMerge(bl) : true
+    const remoteChanged = bl ? normLineForMerge(rl) !== normLineForMerge(bl) : true
+    if (localChanged && remoteChanged && normLineForMerge(ll) !== normLineForMerge(rl)) {
+      conflicts.push(id)
+      out.push({ ...ll })
+    } else if (localChanged) {
+      out.push({ ...ll })
+    } else {
+      out.push({ ...rl })
+    }
+    if (id) taken.add(id)
+  }
+  for (const ll of localLines) {
+    const id = ll && ll.id !== undefined && ll.id !== null ? String(ll.id) : ''
+    if (id && (taken.has(id) || remote.has(id))) continue
+    if (id && base.has(id) && !remote.has(id)) {
+      // remote で削除された行。ローカルで変更していなければ削除を受け入れ、変更していれば残す。
+      if (normLineForMerge(ll) === normLineForMerge(base.get(id))) continue
+      conflicts.push(id)
+    }
+    out.push({ ...ll })
+  }
+  const baseMeta = JSON.stringify((baseDoc && baseDoc.meta) || {})
+  const localMeta = JSON.stringify((localDoc && localDoc.meta) || {})
+  const remoteMeta = JSON.stringify((remoteDoc && remoteDoc.meta) || {})
+  const meta = localMeta !== baseMeta ? localDoc.meta : remoteMeta !== baseMeta ? remoteDoc.meta : localDoc.meta
+  const merged = { ...remoteDoc, meta, lines: out, renderStale: Boolean(remoteDoc.renderStale || (localMeta !== baseMeta)) }
+  return { doc: merged, conflicts }
+}
+
+/** ctx.rest('/save') の失敗が 409（revision_conflict / locked）ならその本文を返す。 */
+function conflictOfError(e) {
+  const isConflict = (o) => o && typeof o === 'object' && (o.error === 'revision_conflict' || o.error === 'locked')
+  const cands = []
+  if (e && typeof e === 'object') {
+    cands.push(e, e.data, e.body, e.payload, e.response, e.detail)
+    const m = String(e.message || '')
+    if (m.indexOf('{') >= 0) {
+      try {
+        cands.push(JSON.parse(m.slice(m.indexOf('{'))))
+      } catch (x) {
+        /* noop */
+      }
+    }
+  }
+  for (const c of cands) {
+    if (isConflict(c)) return c
+    if (c && typeof c === 'object' && isConflict(c.detail)) return c.detail
+  }
+  const status = e && typeof e === 'object' ? e.status || e.statusCode : null
+  const text = String((e && e.message) || e || '')
+  if (status === 409 || /revision_conflict|"locked"|\blocked\b/.test(text)) {
+    let parsed = null
+    try {
+      parsed = JSON.parse(text.slice(text.indexOf('{')))
+    } catch (x) {
+      /* noop */
+    }
+    return parsed && isConflict(parsed) ? parsed : { error: /"locked"|\blocked\b/.test(text) && !/revision_conflict/.test(text) ? 'locked' : 'revision_conflict' }
+  }
+  return null
+}
+
+/** /info の値からメディアのベースURLを決める（末尾スラッシュ無し）。 */
+function mediaBaseFromInfo(info) {
+  const base = (info && (info.media_base || info.editor_base)) || ''
+  return String(base).replace(/\/+$/, '')
+}
+
+/** 幅からレイアウト種別を決める（<900px で縦積み、<520px は ultra: さらに詰める）。 */
+function layoutMode(width) {
+  const w = Number(width) || 0
+  return { width: w, narrow: w > 0 && w < NARROW_W, ultra: w > 0 && w < ULTRA_W }
+}
+
+/** 狭い幅での縦積みインスペクタの既定高（ultra はさらに低く抑える）。 */
+function narrowInspectorHeight(workH, ultra) {
+  const h = workH > 0 ? workH : 700
+  if (ultra) return Math.round(clamp(h * 0.22, 130, 200))
+  return Math.round(clamp(h * 0.3, 170, 260))
+}
+
+/** レイアウト種別ごとの初期ズーム。ultra では 4 倍（横スクロールで詳細を見る）。 */
+function defaultZoom(mode) {
+  return mode && mode.ultra ? ULTRA_ZOOM : 1
+}
+
+function docKeyOf(doc) {
+  if (!doc) return ''
+  return [doc.script_path || '', doc.project_dir || '', doc.video && doc.video.path ? doc.video.path : ''].join('|')
+}
+
+/* ------------------------------------------------------------------ 共有ストア
+ * route ページ（/cutline）とペイン（area: 'panes'）は同時にマウントされうる。
+ * 同じ台本を 2 つの EditorPage が別々に持つと、入力停止後の自動保存が互いの内容を
+ * 上書きしてしまう。そこでドキュメント（meta/lines）・dirty・保存状態・再レンダー要否・
+ * Undo/Redo 履歴をモジュールレベルの単一ストアに置き、保存タイマーも 1 本に集約する。
+ * 選択行・再生位置・ズームなどの表示状態はインスタンスごとのまま。 */
+export function createDocStore() {
+  let state = {
+    doc: null,
+    docKey: '',
+    revision: 0, // 最後に同期したサーバ側 revision（保存の base_revision）
+    baseDoc: null, // 同期時点のドキュメント（3-way マージの基準）
+    external: null, // {revision, baseRevision, reason:'external_update'|'save_conflict'|'locked', changed}
+    dirty: false,
+    saveState: 'saved',
+    saveErr: '',
+    renderStale: false,
+    rev: 0,
+  }
+  let past = []
+  let future = []
+  // 保存中は 1 件だけ。token に「保存対象の doc と世代」を持ち、完了時に doc が進んでいれば dirty を残す。
+  let inFlight = null
+  let generation = 0
+  const listeners = new Set()
+  function emit() {
+    for (const l of listeners) l()
+  }
+  function put(patch) {
+    state = { ...state, ...patch, rev: state.rev + 1 }
+    emit()
+  }
+  function get() {
+    return state
+  }
+  function subscribe(l) {
+    listeners.add(l)
+    return () => {
+      listeners.delete(l)
+    }
+  }
+  /** 台本を読み込む。同じ key の既存ドキュメントは force なしでは上書きしない（別インスタンスの編集を守る）。 */
+  function load(doc, opts) {
+    const key = docKeyOf(doc)
+    if (!opts || !opts.force) {
+      if (state.doc && state.docKey === key) return { loaded: false, doc: state.doc }
+    }
+    past = []
+    future = []
+    generation += 1
+    inFlight = null
+    const revision = opts && opts.revision !== undefined ? Number(opts.revision) || 0 : Number(doc.revision) || 0
+    put({
+      doc,
+      docKey: key,
+      revision,
+      baseDoc: doc,
+      external: null,
+      dirty: false,
+      saveState: 'saved',
+      saveErr: '',
+      renderStale: Boolean(doc.renderStale),
+    })
+    return { loaded: true, doc }
+  }
+  function mutate(fn) {
+    const prev = state.doc
+    if (!prev) return false
+    const next = fn(prev)
+    if (!next || next === prev) return false
+    past.push(prev)
+    if (past.length > HISTORY_MAX) past.shift()
+    future = []
+    put({ doc: next, dirty: true, saveState: inFlight ? 'saving' : 'dirty' })
+    return true
+  }
+  /** ドラッグ中の一時反映（履歴も dirty も触らない）。 */
+  function replaceDoc(next) {
+    if (!next || next === state.doc) return
+    put({ doc: next })
+  }
+  function pushHistory(snapshot) {
+    if (!snapshot) return
+    past.push(snapshot)
+    if (past.length > HISTORY_MAX) past.shift()
+    future = []
+  }
+  function setDirty() {
+    const nextState = inFlight ? 'saving' : 'dirty'
+    if (state.dirty && state.saveState === nextState) return
+    put({ dirty: true, saveState: nextState })
+  }
+  function undo() {
+    const prev = past.pop()
+    if (!prev || !state.doc) return false
+    future.push(state.doc)
+    put({ doc: prev, dirty: true, saveState: inFlight ? 'saving' : 'dirty' })
+    return true
+  }
+  function redo() {
+    const next = future.pop()
+    if (!next || !state.doc) return false
+    past.push(state.doc)
+    put({ doc: next, dirty: true, saveState: inFlight ? 'saving' : 'dirty' })
+    return true
+  }
+  /** 保存開始。保存対象のスナップショット（doc 参照 + 世代）を token として返す。保存中なら null。 */
+  function beginSave() {
+    if (inFlight) return null
+    const token = { doc: state.doc, rev: state.rev, gen: generation, revision: state.revision }
+    inFlight = token
+    put({ saveState: 'saving', saveErr: '' })
+    return token
+  }
+  /**
+   * 保存成功の確定。token で指定した内容が現在の doc のままなら dirty を落として 'saved'。
+   * 保存中に編集が進んでいた（doc が別オブジェクト）なら dirty を維持し 'dirty' のまま返し、
+   * 呼び出し側が最新 doc を再保存する。戻り値 true = 最新まで保存済み。
+   * 保存中に別台本へ切り替わっていた（世代違い）場合は、今の状態には触らず true を返す。
+   */
+  function markSaved(token, revision) {
+    const snap = token || inFlight
+    if (inFlight === snap) inFlight = null
+    if (!snap || snap.gen !== generation) return true
+    const stale = snap.doc !== state.doc
+    const nextRevision = revision !== undefined && revision !== null ? Number(revision) || 0 : state.revision
+    put({
+      dirty: stale,
+      saveState: stale ? 'dirty' : 'saved',
+      saveErr: '',
+      renderStale: true,
+      revision: nextRevision,
+      baseDoc: stale ? state.baseDoc : snap.doc,
+      external: null,
+    })
+    return !stale
+  }
+  function markSaveError(msg, token) {
+    if (!token || inFlight === token) inFlight = null
+    put({ saveState: 'error', saveErr: msg })
+  }
+  function isSaving() {
+    return Boolean(inFlight)
+  }
+  /** 外部変更を反映したドキュメントで置き換える（dirty=false: サーバ内容そのまま／true: マージ結果）。
+   *  baseDoc はサーバ（remote）の内容、revision はサーバの revision。 */
+  function absorbRemote(nextDoc, remoteDoc, revision, isDirty) {
+    past = []
+    future = []
+    generation += 1
+    inFlight = null
+    put({
+      doc: nextDoc,
+      docKey: docKeyOf(nextDoc),
+      revision: Number(revision) || 0,
+      baseDoc: remoteDoc,
+      external: null,
+      dirty: Boolean(isDirty),
+      saveState: isDirty ? 'dirty' : 'saved',
+      saveErr: '',
+      renderStale: Boolean(nextDoc.renderStale),
+    })
+  }
+  function setExternal(info) {
+    if (!info) return
+    put({ external: info })
+  }
+  function clearExternal() {
+    if (state.external) put({ external: null })
+  }
+  function setRenderStale(v) {
+    if (state.renderStale === Boolean(v)) return
+    put({ renderStale: Boolean(v) })
+  }
+  return {
+    get,
+    subscribe,
+    load,
+    mutate,
+    replaceDoc,
+    pushHistory,
+    setDirty,
+    undo,
+    redo,
+    beginSave,
+    markSaved,
+    markSaveError,
+    isSaving,
+    absorbRemote,
+    setExternal,
+    clearExternal,
+    setRenderStale,
+    historyLength: () => ({ past: past.length, future: future.length }),
+  }
+}
+
+/** 自動保存タイマーの調停役。route と pane のどちらから dirty になっても、保存は 1 本のタイマーで 1 回だけ。 */
+export function createAutosave() {
+  let cancel = null
+  const fns = []
+  function register(f) {
+    fns.push(f)
+    return () => {
+      const i = fns.indexOf(f)
+      if (i >= 0) fns.splice(i, 1)
+    }
+  }
+  function clear() {
+    if (cancel) {
+      try {
+        cancel()
+      } catch (err) {
+        /* noop */
+      }
+      cancel = null
+    }
+  }
+  function schedule(c, delay) {
+    clear()
+    cancel = c.setTimeout(() => {
+      cancel = null
+      // 実行者は最後に登録されたインスタンス（route か pane）。片方が閉じても残りが保存する。
+      const f = fns.length ? fns[fns.length - 1] : null
+      if (f) void f(true)
+    }, delay)
+  }
+  return { register, schedule, clear, saverCount: () => fns.length }
+}
+
+const sharedDocStore = createDocStore()
+const sharedAutosave = createAutosave()
+
+/** ペイン（openWorkspace の render）と route の両方がアンマウントされた後でも、予約済みの自動保存と
+ *  未保存の変更を落とさないためのフォールバック保存。ctx.rest はプラグインが生きている間ずっと使える。
+ *  EditorPage の saveNow と同じく beginSave/markSaved の token で保存中の変更を取りこぼさない。 */
+async function saveDocWithCtx(ctx, auto) {
+  const s = sharedDocStore.get()
+  if (!s.doc) return false
+  if (auto && !s.dirty) return true
+  const token = sharedDocStore.beginSave() // 保存中なら null（別インスタンスの保存と重複しない）
+  if (!token) return false
+  try {
+    const res = await ctx.rest('/save', { method: 'POST', body: buildPayload(token.doc, { baseRevision: token.revision, by: 'human' }) })
+    if (res && res.ok) {
+      const upToDate = sharedDocStore.markSaved(token, res.revision)
+      if (!upToDate) sharedAutosave.schedule(ctx, AUTOSAVE_MS)
+      return true
+    }
+    sharedDocStore.markSaveError(res && res.message ? String(res.message) : JSON.stringify(res), token)
+    return false
+  } catch (e) {
+    const conflict = conflictOfError(e)
+    if (conflict) {
+      const rev = conflict.current_revision
+      const msg = conflict.error === 'locked' ? 'ロック中の行があります（保存していません）' : `台本が外部で更新されました（サーバ rev ${rev ?? '?'}）`
+      sharedDocStore.markSaveError(msg, token)
+      sharedDocStore.setExternal({ revision: rev ?? null, baseRevision: token.revision, reason: conflict.error === 'locked' ? 'locked' : 'save_conflict', changed: conflict.changed || [], lockedIds: conflict.locked_ids || [] })
+      return false
+    }
+    sharedDocStore.markSaveError(describeError(e), token)
+    return false
+  }
+}
+
+/* route と pane が同時にマウントされると window の keydown リスナーも 2 つになる。
+ * Space や Ctrl+Z の二重実行を防ぐため、キーを扱うのは「最後に操作したインスタンス」だけにする。 */
+const mountedPages = new Set()
+let activePageId = ''
+
+export const __internals = {
+  SNAP,
+  clamp,
+  clampSplit,
+  snapTo,
+  secondsToPx,
+  pxToSeconds,
+  clipWidthPx,
+  timelineDuration,
+  fitPxPerSec,
+  zoomPxPerSec,
+  zoomFromSlider,
+  sliderFromZoom,
+  zoomAround,
+  tickStep,
+  ticks,
+  layoutClips,
+  moveClipStart,
+  nudgeSeconds,
+  seekSeconds,
+  isActiveAt,
+  activeIndexAt,
+  formatRulerLabel,
+  formatTime,
+  fitBox,
+  defaultTopHeight,
+  defaultInspectorWidth,
+  timelineGeometry,
+  LANE_MAX,
+  CLIP_MAX_H,
+  numOr,
+  normalizeAudio,
+  wavePath,
+  toHex6,
+  effectiveSize,
+  effectiveColor,
+  linePos,
+  buildPayload,
+  mediaBaseFromInfo,
+  NARROW_W,
+  layoutMode,
+  narrowInspectorHeight,
+  defaultZoom,
+  ULTRA_W,
+  ULTRA_ZOOM,
+  WORKSPACE_KEY,
+  PANE_FULL_ID,
+  PANE_MIN_WIDTH,
+  REV_POLL_MS,
+  docFromProject,
+  mergeExternalDoc,
+  conflictOfError,
+  docKeyOf,
+  createDocStore,
+  createAutosave,
+}
+
+/* ------------------------------------------------------------------ React
+ * すべて jsx()/jsxs() 呼び出し（JSX構文なし）。フックは EditorPage の先頭に固定。 */
+
+function describeError(e) {
+  if (!e) return 'unknown error'
+  if (typeof e === 'string') return e
+  if (e.message) return String(e.message)
+  try {
+    return JSON.stringify(e)
+  } catch (err) {
+    return String(e)
+  }
+}
+
+/** 要素の clientWidth/clientHeight を ResizeObserver で追従する。 */
+function useElementSize(ref) {
+  const [size, setSize] = useState({ w: 0, h: 0 })
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return undefined
+    const update = () => {
+      const w = el.clientWidth || 0
+      const h = el.clientHeight || 0
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
+    }
+    update()
+    if (typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [ref])
+  return size
+}
+
+function EditorPage({ ctx }) {
+  /* ---------- インスタンス識別（キー操作の調停用） ---------- */
+  const instanceIdRef = useRef('ce-' + Math.random().toString(36).slice(2))
+  const instanceId = instanceIdRef.current
+  useEffect(() => {
+    mountedPages.add(instanceId)
+    activePageId = instanceId
+    // キーボードだけでフォーカス移動した場合も、キー操作の持ち主を切り替える
+    const offFocus = ctx.addEventListener(document, 'focusin', () => {
+      const root = rootRef.current
+      if (root && document.activeElement && root.contains(document.activeElement)) activePageId = instanceId
+    })
+    return () => {
+      mountedPages.delete(instanceId)
+      if (activePageId === instanceId) activePageId = ''
+      if (offFocus) offFocus()
+    }
+  }, [ctx, instanceId])
+
+  /* ---------- リモートデータ ---------- */
+  const projectsQ = useQuery({ queryKey: ['ce', 'projects'], queryFn: () => ctx.rest('/projects'), staleTime: 30000 })
+  const infoQ = useQuery({ queryKey: ['ce', 'info'], queryFn: () => ctx.rest('/info'), staleTime: 60000 })
+  const audioFilesQ = useQuery({ queryKey: ['ce', 'audio_files'], queryFn: () => ctx.rest('/audio_files'), staleTime: 60000 })
+  const info = infoQ.data || null
+  const mediaBase = mediaBaseFromInfo(info)
+  const scratch = (info && info.scratch_dir) || ''
+
+  /* ---------- 選択（台本・作業ディレクトリ・元動画） ---------- */
+  const [sel, setSel] = useState({ script_path: '', project_dir: '', source_video: '' })
+  const [selInit, setSelInit] = useState(false)
+  const [reloadNonce, setReloadNonce] = useState(0)
+
+  useEffect(() => {
+    if (selInit || !projectsQ.data || !infoQ.data) return
+    const scripts = projectsQ.data.scripts || []
+    const media = projectsQ.data.media || []
+    const kainFull = scripts.find((s) => String(s.name).includes('kain30full'))
+    const kain = kainFull || scripts.find((s) => String(s.name).includes('kain30')) || scripts[0] || null
+    const vid =
+      (kainFull && media.find((m) => String(m.name) === 'League of Legends - 2026-12-12T15-14-18.mp4')) ||
+      media.find((m) => String(m.name).includes('ケイン - 30_8_15')) ||
+      media[0] ||
+      null
+    let pd = ''
+    if (kain && scratch) {
+      const slug = String(kain.path).split('/').pop().replace('-script.json', '')
+      pd = kainFull && slug.endsWith('full')
+        ? String(kain.path).replace('/scripts/', '/projects/').replace(/-script\.json$/, '-render')
+        : `${scratch}/${slug}-render`
+    }
+    setSel({ script_path: kain ? kain.path : '', project_dir: pd, source_video: vid ? vid.path : '' })
+    setSelInit(true)
+  }, [projectsQ.data, infoQ.data, selInit, scratch])
+
+  const canLoad = Boolean(sel.script_path && sel.project_dir && sel.source_video)
+  const projectQ = useQuery({
+    queryKey: ['ce', 'project', sel.script_path, sel.project_dir, sel.source_video, reloadNonce],
+    queryFn: () =>
+      ctx.rest(
+        '/project?' +
+          new URLSearchParams({
+            script_path: sel.script_path,
+            project_dir: sel.project_dir,
+            source_video: sel.source_video,
+          }).toString()
+      ),
+    enabled: canLoad,
+    staleTime: Infinity,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    retry: 1,
+  })
+
+  /* ---------- ドキュメント（台本・音声設定・波形）— route と pane で共有する単一ストア ---------- */
+  const st = useSyncExternalStore(sharedDocStore.subscribe, sharedDocStore.get)
+  const doc = st.doc
+  const dirty = st.dirty
+  const saveState = st.saveState // 'saved' | 'dirty' | 'saving' | 'error'
+  const saveErr = st.saveErr
+  const renderStale = st.renderStale
+  const [selected, setSelected] = useState(-1)
+  const [tab, setTab] = useState('sub')
+  const [search, setSearch] = useState('')
+  const [dragInfo, setDragInfo] = useState(null)
+  const [statusMsg, setStatusMsg] = useState('読み込み待ち')
+  const forceReloadRef = useRef(false)
+
+  useEffect(() => {
+    const d = projectQ.data
+    if (!d || !d.script) return
+    const serverDoc = docFromProject(d, sel)
+    const lines = serverDoc.lines
+    const force = forceReloadRef.current
+    forceReloadRef.current = false
+    // 同じ台本を別インスタンスが既に開いていれば、サーバー内容で上書きせず共有内容を維持する
+    const res = sharedDocStore.load(serverDoc, { force, revision: Number(d.revision || 0) })
+    setStatusMsg(
+      `${res.loaded ? '読み込み完了' : '共有中の内容を表示中'}: ${lines.length}行 / 動画 ${d.video.width}x${d.video.height} ${Number(d.video.duration || 0).toFixed(1)}秒`
+    )
+  }, [projectQ.data])
+
+  // 別インスタンスが別の台本を開いたら、こちらの選択欄も合わせる（同じ台本を二重に編集しない）
+  useEffect(() => {
+    if (!doc || !doc.video) return
+    const k = docKeyOf(doc)
+    const cur = [sel.script_path, sel.project_dir, sel.source_video].join('|')
+    if (k && k !== cur) {
+      setSel({
+        script_path: doc.script_path || sel.script_path,
+        project_dir: doc.project_dir || sel.project_dir,
+        source_video: doc.video.path || sel.source_video,
+      })
+    }
+  }, [st.docKey])
+
+  // 台本が切り替わったら、このインスタンスの表示状態（選択・再生位置・ズーム・ジョブ）を初期化
+  const prevKeyRef = useRef('')
+  useEffect(() => {
+    if (st.docKey === prevKeyRef.current) return
+    prevKeyRef.current = st.docKey
+    setSelected(-1)
+    setOverrideIdx(null)
+    setDragInfo(null)
+    setZoom(defaultZoom(layoutMode(rootSize.w))) // ultra は 4 倍で開く（クリップを縦棒にしない）
+    setTime(0)
+    setJobId(null)
+    setJobOut('')
+  }, [st.docKey])
+
+  const docRef = useRef(null)
+  docRef.current = doc
+  const selectedRef = useRef(-1)
+  selectedRef.current = selected
+  const mediaBaseRef = useRef('')
+  mediaBaseRef.current = mediaBase
+  const lines = doc ? doc.lines : []
+  const linesRef = useRef(lines)
+  linesRef.current = lines
+  const audio = doc ? doc.meta.audio : normalizeAudio(null)
+
+  /* ---------- ビュー状態 ---------- */
+  const [zoom, setZoom] = useState(1)
+  const [basePx, setBasePx] = useState(1)
+  const [topH, setTopH] = useState(null)
+  const [inspW, setInspW] = useState(null)
+  const [time, setTime] = useState(0)
+  const [playing, setPlaying] = useState(false)
+  const [follow, setFollow] = useState(true)
+  const [overrideIdx, setOverrideIdx] = useState(null)
+  const [mixOnly, setMixOnly] = useState(false)
+  const [bgmPlaying, setBgmPlaying] = useState(false)
+  const [jobId, setJobId] = useState(null)
+  const [jobOut, setJobOut] = useState('')
+  const [jobTail, setJobTail] = useState('')
+  const [fitNonce, setFitNonce] = useState(0)
+
+  const zoomRef = useRef(1)
+  zoomRef.current = zoom
+  const basePxRef = useRef(1)
+  basePxRef.current = basePx
+  const followRef = useRef(true)
+  followRef.current = follow
+  const overrideRef = useRef(null)
+  overrideRef.current = overrideIdx
+  const pxRef = useRef(1)
+
+  /* ---------- レイアウト計測 ---------- */
+  const rootRef = useRef(null)
+  const workRef = useRef(null)
+  const previewPaneRef = useRef(null)
+  const stageRef = useRef(null)
+  const tlScrollRef = useRef(null)
+  const wrapRef = useRef(null)
+  const videoRef = useRef(null)
+  const lineAudioRef = useRef(null)
+  const bgmAudioRef = useRef(null)
+
+  const rootSize = useElementSize(rootRef)
+  const workSize = useElementSize(workRef)
+  const stageSize = useElementSize(stageRef)
+  const tlSize = useElementSize(tlScrollRef)
+
+  // 幅 < 900px（ペイン表示など）は縦積み。DOM は同じままクラスとスタイルだけ切り替える
+  // （ツリーを組み替えると <video> が作り直されて読み込み直しになるため）。
+  const mode = layoutMode(rootSize.w)
+  const narrow = mode.narrow
+  const ultra = mode.ultra
+  const aspect = doc && doc.video.height ? doc.video.width / doc.video.height : 16 / 9
+  const maxTopPx = Math.max(MIN_TOP, workSize.h - MIN_TIMELINE - 8)
+  const autoTopPx = defaultTopHeight({ workH: workSize.h || 800, minTop: MIN_TOP, minTimeline: MIN_TIMELINE })
+  const topPx = clampSplit(topH === null ? autoTopPx : topH, MIN_TOP, maxTopPx)
+  const collapseInsp = workSize.h > 0 && workSize.h < 520 // 高さ不足時はインスペクタを畳む
+  const maxInspPx = Math.max(INSP_MIN, Math.min(INSP_MAX, workSize.w - 520))
+  const inspPx = collapseInsp
+    ? 0
+    : clampSplit(inspW === null ? defaultInspectorWidth(workSize.h) : inspW, INSP_MIN, maxInspPx)
+  const [inspStackH, setInspStackH] = useState(null)
+  const inspStackPx = clampSplit(
+    inspStackH === null ? narrowInspectorHeight(workSize.h, ultra) : inspStackH,
+    INSP_STACK_MIN,
+    Math.max(INSP_STACK_MIN, workSize.h - MIN_TIMELINE - 120)
+  )
+  const wrapBox = fitBox(Math.max(0, stageSize.w - STAGE_PAD), Math.max(0, stageSize.h - STAGE_PAD), aspect)
+
+  /* ---------- タイムラインのスケール ---------- */
+  useEffect(() => {
+    if (!doc || tlSize.w < 50) return
+    const span = timelineDuration(
+      doc.video.duration || 0,
+      doc.lines.map((l) => ({ at: l.at || 0, dur: l.dur || 0 }))
+    )
+    setBasePx(fitPxPerSec(span, Math.max(200, tlSize.w), 28))
+  }, [tlSize.w, fitNonce, doc ? doc.video.path : null, reloadNonce])
+
+  const pxPerSec = zoomPxPerSec(basePx, zoom)
+  pxRef.current = pxPerSec
+  const clips = useMemo(() => (doc ? doc.lines.map((l) => ({ at: l.at || 0, dur: l.dur || 0 })) : []), [doc ? doc.lines : null])
+  const spanDur = doc ? timelineDuration(doc.video.duration || 0, clips) : 1
+  const clipLayout = useMemo(() => layoutClips(clips, pxPerSec), [clips, pxPerSec])
+  const geom = timelineGeometry(tlSize.h, RULER_H + VTRACK_H, clipLayout.laneCount, LANE_MIN, LANE_GAP, CLIP_MAX_H, LANE_MAX)
+  const tickMinPx = ultra ? TICK_MIN_PX_ULTRA : TICK_MIN_PX
+  const tickStepSec = tickStep(pxPerSec, tickMinPx)
+  const tickList = doc ? ticks(spanDur, pxPerSec, tickMinPx) : []
+  const contentW = doc ? Math.max(tlSize.w, Math.ceil(secondsToPx(spanDur, pxPerSec))) : 0
+
+  /* ---------- 保存・オートセーブ（共有ストア + 1 本のタイマーで調停） ---------- */
+  const saveMut = useMutation({ mutationFn: (body) => ctx.rest('/save', { method: 'POST', body }) })
+  const mountedRef = useRef(true)
+  const saveImplRef = useRef(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    // 自動保存の実行者は最後にマウントされたインスタンス（route か pane）。タイマー自体はモジュール共有で 1 本。
+    const off = sharedAutosave.register((auto) => {
+      const f = saveImplRef.current
+      return f ? f(auto) : Promise.resolve(false)
+    })
+    return () => {
+      mountedRef.current = false
+      off()
+      // ペインを閉じる等でアンマウントされても未保存の変更は落とさない（保存中なら beginSave が
+      // null を返して何もしない）。共有ストアはモジュールレベルなので、再オープン時はそのまま残る。
+      if (sharedDocStore.get().dirty) void saveDocWithCtx(ctx, true)
+    }
+  }, [])
+
+  async function saveNow(auto) {
+    if (!sharedDocStore.get().doc) return false
+    if (auto && !sharedDocStore.get().dirty) return true
+    const token = sharedDocStore.beginSave() // {doc, rev, gen, revision}。保存中は null（別インスタンスの保存を含む）
+    if (!token) return false
+    try {
+      // base_revision で楽観ロック（サーバ現行と不一致なら 409 revision_conflict）
+      const res = await saveMut.mutateAsync(buildPayload(token.doc, { baseRevision: token.revision, by: 'human' }))
+      if (res && res.ok) {
+        const upToDate = sharedDocStore.markSaved(token, res.revision) // 古い内容のまま 'saved' にしない
+        if (mountedRef.current) {
+          setStatusMsg(
+            `${auto ? '自動保存' : '保存'}しました: ${res.saved}${res.revision !== undefined ? `（rev ${res.revision}）` : ''}${upToDate ? '' : '（保存中の変更を続けて保存します）'}`
+          )
+        }
+        if (!upToDate) scheduleAutosave() // 保存中に入った変更を最新 doc で保存し直す
+        return true
+      }
+      const msg = res && res.message ? String(res.message) : JSON.stringify(res)
+      sharedDocStore.markSaveError(msg, token)
+      if (mountedRef.current) setStatusMsg('保存失敗: ' + msg)
+      return false
+    } catch (e) {
+      const conflict = conflictOfError(e)
+      if (conflict) {
+        // 409: 編集内容は残したまま、外部更新（または行ロック）をバナーで知らせる
+        const rev = conflict.current_revision
+        const msg =
+          conflict.error === 'locked'
+            ? 'ロック中の行があります（保存していません）'
+            : `台本が外部で更新されました（サーバ rev ${rev ?? '?'}）`
+        sharedDocStore.markSaveError(msg, token)
+        sharedDocStore.setExternal({
+          revision: rev === undefined ? null : rev,
+          baseRevision: token.revision,
+          reason: conflict.error === 'locked' ? 'locked' : 'save_conflict',
+          changed: conflict.changed || [],
+          lockedIds: conflict.locked_ids || [],
+        })
+        if (mountedRef.current) setStatusMsg('保存競合: ' + msg + '（再読込かマージを選んでください）')
+        return false
+      }
+      const msg = describeError(e)
+      sharedDocStore.markSaveError(msg, token)
+      if (mountedRef.current) setStatusMsg('保存失敗: ' + msg)
+      return false
+    }
+  }
+  saveImplRef.current = saveNow
+
+  function scheduleAutosave() {
+    sharedAutosave.schedule(ctx, AUTOSAVE_MS)
+  }
+
+  function markDirty() {
+    sharedDocStore.setDirty()
+    scheduleAutosave()
+  }
+
+  /* ---------- 外部変更の再読込・マージ（ポーリングとバナーから使う） ---------- */
+  const selectedIdRef = useRef('')
+  useEffect(() => {
+    const d = sharedDocStore.get().doc
+    selectedIdRef.current = d && selected >= 0 && d.lines[selected] ? String(d.lines[selected].id || '') : ''
+  }, [selected, st.docKey, st.revision])
+
+  async function applyExternalDoc(mode) {
+    try {
+      const d0 = sharedDocStore.get().doc
+      const curSel = sel
+      const target = {
+        script_path: (d0 && d0.script_path) || curSel.script_path,
+        project_dir: (d0 && d0.project_dir) || curSel.project_dir,
+        source_video: (d0 && d0.video && d0.video.path) || curSel.source_video,
+      }
+      const data = await ctx.rest('/project?' + new URLSearchParams(target).toString())
+      const remoteDoc = docFromProject(data, target)
+      const revision = Number(data.revision || 0)
+      const stNow = sharedDocStore.get()
+      const prevId = selectedIdRef.current
+      if (mode === 'merge' && stNow.doc) {
+        const merged = mergeExternalDoc(stNow.baseDoc || stNow.doc, stNow.doc, remoteDoc)
+        sharedDocStore.absorbRemote(merged.doc, remoteDoc, revision, true)
+        scheduleAutosave()
+        setStatusMsg(
+          merged.conflicts.length
+            ? `マージしました（両方変更の ${merged.conflicts.length} 行は自分の編集を優先: ${merged.conflicts.join(', ')}）— 保存します`
+            : 'マージしました — 保存します'
+        )
+      } else {
+        // 再読込: サーバ内容で置き換える。選択・再生位置・動画再生は壊さない（同じ DOM のまま doc だけ差し替え）
+        sharedDocStore.absorbRemote(remoteDoc, remoteDoc, revision, false)
+        setStatusMsg(
+          mode === 'auto'
+            ? `外部の更新を反映しました（rev ${revision}）`
+            : `再読込しました（rev ${revision}）— 自分の未保存編集は破棄されました`
+        )
+      }
+      if (prevId) {
+        const nowLines = (sharedDocStore.get().doc && sharedDocStore.get().doc.lines) || []
+        const idx = nowLines.findIndex((l) => String(l.id || '') === prevId)
+        if (idx >= 0) setSelected(idx)
+      }
+      return true
+    } catch (e) {
+      setStatusMsg('再読込に失敗: ' + describeError(e))
+      return false
+    }
+  }
+
+  /* ---------- 外部変更のポーリング（軽量 /revision。ctx.setTimeout の再帰で行う。setInterval 禁止） ---------- */
+  const pollKey = st.docKey
+  useEffect(() => {
+    if (!pollKey) return undefined
+    const state = { alive: true, cancel: null }
+    const tick = () => {
+      if (!state.alive) return
+      const cur = sharedDocStore.get()
+      const d0 = cur.doc
+      if (!d0 || !d0.script_path) return
+      Promise.resolve()
+        .then(() => ctx.rest('/revision?script_path=' + encodeURIComponent(d0.script_path)))
+        .then((info) => {
+          if (!state.alive) return
+          const now = sharedDocStore.get()
+          if (!now.doc) return
+          const serverRev = info && info.revision !== undefined && info.revision !== null ? Number(info.revision) : NaN
+          const mine = Number(now.revision || 0)
+          if (!Number.isFinite(serverRev) || serverRev <= mine) return
+          if (sharedDocStore.isSaving()) return // 自分の保存が飛んでいる間のサーバ revision は競合ではない
+          if (!now.dirty) {
+            void applyExternalDoc('auto') // 未保存ローカル編集なし → 自動で再読込（選択・再生位置は保持）
+          } else {
+            // 未保存の人の編集あり → 黙って上書きしない。バナーで「外部で更新された」を出す
+            sharedDocStore.setExternal({ revision: serverRev, baseRevision: mine, reason: 'external_update' })
+          }
+        })
+        .catch(() => {})
+        .then(() => {
+          if (state.alive) state.cancel = ctx.setTimeout(tick, REV_POLL_MS)
+        })
+    }
+    state.cancel = ctx.setTimeout(tick, REV_POLL_MS)
+    return () => {
+      state.alive = false
+      if (state.cancel) {
+        try {
+          state.cancel()
+        } catch (e) {
+          /* noop */
+        }
+      }
+    }
+  }, [pollKey])
+
+  /* ---------- 変更履歴（履歴タブが開いているときだけ取得。保存で revision が進むと取り直す） ---------- */
+  const historyQ = useQuery({
+    queryKey: ['ce', 'history', st.docKey, st.revision, tab === 'hist' ? 1 : 0],
+    queryFn: () => ctx.rest('/history?script_path=' + encodeURIComponent((doc && doc.script_path) || '') + '&limit=' + HISTORY_LIMIT),
+    enabled: Boolean(doc && doc.script_path && tab === 'hist'),
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    retry: 0,
+  })
+
+  /* ---------- レンダーのジョブ（React Query でポーリング） ---------- */
+  const jobQ = useQuery({
+    queryKey: ['ce', 'job', jobId],
+    queryFn: () => ctx.rest('/job/' + jobId),
+    enabled: Boolean(jobId),
+    refetchInterval: jobId ? POLL_MS : false,
+    refetchOnWindowFocus: false,
+    staleTime: 0,
+    gcTime: 0,
+    retry: 0,
+  })
+
+  useEffect(() => {
+    const j = jobQ.data
+    if (!j || !jobId) return
+    setJobTail(j.tail || '')
+    if (j.status && j.status !== 'running') {
+      setJobId(null)
+      if (j.status === 'ok') {
+        sharedDocStore.setRenderStale(false)
+        setStatusMsg(`完成: ${j.out || jobOut}`)
+      } else setStatusMsg(`レンダー失敗: ${j.status} / 出力: ${j.out || jobOut}`)
+    } else {
+      setStatusMsg(`レンダー running / ${j.elapsed}s / 出力: ${j.out || jobOut}`)
+    }
+  }, [jobQ.data, jobId, jobOut])
+
+  async function startRender() {
+    const d = docRef.current
+    if (!d) return
+    if (sharedDocStore.get().dirty) await saveNow(false)
+    setJobId(null)
+    setJobTail('')
+    setStatusMsg('レンダー開始…')
+    try {
+      const res = await ctx.rest('/render', {
+        method: 'POST',
+        body: {
+          script_path: d.script_path,
+          project_dir: d.project_dir,
+          source_video: d.video.path,
+          start: 0,
+          length: null,
+          out_name: 'render.mp4',
+          mix_only: mixOnly,
+        },
+      })
+      setJobOut(res.out || '')
+      setJobId(res.job_id)
+    } catch (e) {
+      setStatusMsg('レンダー開始失敗: ' + describeError(e))
+    }
+  }
+
+  /* ---------- 行・音声の更新（共有ドキュメント。Undo/Redo 履歴はストア側が持つ） ---------- */
+  function mutate(fn) {
+    if (sharedDocStore.mutate(fn)) scheduleAutosave()
+  }
+
+  function undo() {
+    if (sharedDocStore.undo()) scheduleAutosave()
+  }
+
+  function redo() {
+    if (sharedDocStore.redo()) scheduleAutosave()
+  }
+
+  function updateLine(index, patch) {
+    mutate((prev) => {
+      if (index < 0 || index >= prev.lines.length) return prev
+      const cur = prev.lines[index]
+      if (cur.locked && !Object.prototype.hasOwnProperty.call(patch || {}, 'locked')) return prev // ロック中は解除後に編集
+      let changed = false
+      for (const k of Object.keys(patch)) {
+        if (cur[k] !== patch[k] && !(k === 'pos' && cur.pos && patch.pos && cur.pos.x === patch.pos.x && cur.pos.y === patch.pos.y)) changed = true
+      }
+      if (!changed) return prev
+      const next = prev.lines.slice()
+      next[index] = { ...cur, ...patch }
+      return { ...prev, lines: next }
+    })
+  }
+
+  function updateAudio(patch) {
+    mutate((prev) => ({ ...prev, meta: { ...prev.meta, audio: { ...prev.meta.audio, ...patch } } }))
+  }
+
+  function updateBgm(patch) {
+    mutate((prev) => ({
+      ...prev,
+      meta: { ...prev.meta, audio: { ...prev.meta.audio, bgm: { ...prev.meta.audio.bgm, ...patch } } },
+    }))
+  }
+
+  /* ---------- 動画・シーク・再生 ---------- */
+  function seekTo(t) {
+    const v = videoRef.current
+    if (!v) return
+    const d = docRef.current
+    const max = Number.isFinite(v.duration) ? v.duration : d ? d.video.duration : 0
+    const next = Math.max(0, Math.min(t, max || t))
+    try {
+      v.currentTime = next
+    } catch (e) {
+      /* seek できない状態でも致命ではない */
+    }
+    setOverrideIdx(null)
+    setTime(next)
+  }
+
+  function togglePlay() {
+    const v = videoRef.current
+    if (!v) return
+    if (v.paused) {
+      const p = v.play()
+      if (p && p.catch) p.catch(() => {})
+    } else {
+      v.pause()
+    }
+  }
+
+  function playLineAudio(index) {
+    const a = lineAudioRef.current
+    const d = docRef.current
+    if (!a || !d || index < 0) return
+    const base = mediaBaseRef.current
+    a.src = `${base}/api/line_audio?project_dir=${encodeURIComponent(d.project_dir)}&index=${index}`
+    try {
+      a.currentTime = 0
+    } catch (e) {
+      /* noop */
+    }
+    const p = a.play()
+    if (p && p.catch) p.catch(() => {})
+  }
+
+  function toggleBgmPreview() {
+    const a = bgmAudioRef.current
+    const d = docRef.current
+    if (!a || !d || !d.meta.audio.bgm.path) return
+    const bgm = d.meta.audio.bgm
+    if (a.paused) {
+      const url = `${mediaBaseRef.current}/api/bgm_audio?path=${encodeURIComponent(bgm.path)}`
+      if (a.dataset.path !== url) {
+        a.src = url
+        a.dataset.path = url
+      }
+      a.loop = Boolean(bgm.loop)
+      a.volume = Math.min(1, Math.max(0, bgm.volume))
+      try {
+        a.currentTime = 0
+      } catch (e) {
+        /* noop */
+      }
+      const p = a.play()
+      if (p && p.catch) p.catch(() => setBgmPlaying(false))
+    } else {
+      a.pause()
+    }
+  }
+
+  /* ---------- 選択・クリップ操作 ---------- */
+  const dragRef = useRef(null)
+  const posDragRef = useRef(null)
+  const splitRef = useRef(null)
+  const pendingScrollRef = useRef(null)
+
+  function replaceDoc(next) {
+    sharedDocStore.replaceDoc(next)
+  }
+
+  function pushHistory(snapshot) {
+    sharedDocStore.pushHistory(snapshot)
+  }
+
+  /** ドラッグ中の一時更新（履歴は確定時に 1 回だけ積む）。 */
+  function dragSetAt(index, at) {
+    const prev = sharedDocStore.get().doc
+    if (!prev || !prev.lines[index]) return
+    if ((prev.lines[index].at || 0) === at) return
+    const lines = prev.lines.slice()
+    lines[index] = { ...lines[index], at }
+    replaceDoc({ ...prev, lines })
+  }
+
+  function dragSetPos(index, pos) {
+    const prev = sharedDocStore.get().doc
+    if (!prev || !prev.lines[index]) return
+    const cur = prev.lines[index].pos
+    if (cur && cur.x === pos.x && cur.y === pos.y) return
+    const lines = prev.lines.slice()
+    lines[index] = { ...lines[index], pos }
+    replaceDoc({ ...prev, lines })
+  }
+
+  /** 選択だけを行う（再生位置は変えない。頭出しは明示操作）。 */
+  function selectClip(index) {
+    setSelected(index)
+    const d = docRef.current
+    if (!d || !d.lines[index]) return
+    setOverrideIdx(index)
+  }
+
+  /** ドラッグ取消（Esc）。開始前のドキュメントへ戻す。 */
+  function cancelDrag() {
+    const g = dragRef.current
+    if (g) {
+      dragRef.current = null
+      setDragInfo(null)
+      if (g.startDoc) replaceDoc(g.startDoc)
+      return true
+    }
+    const p = posDragRef.current
+    if (p) {
+      posDragRef.current = null
+      if (p.startDoc) replaceDoc(p.startDoc)
+      return true
+    }
+    return false
+  }
+
+  function onClipPointerDown(index, e) {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    const d = docRef.current
+    if (!d) return
+    selectClip(index)
+    if (d.lines[index].locked) return // ロック中の行はドラッグ移動しない（タブで選択と頭出しのみ）
+    dragRef.current = {
+      index,
+      startX: e.clientX,
+      startAt: d.lines[index].at || 0,
+      moved: false,
+      startDoc: d,
+    }
+    try {
+      if (e.currentTarget && e.currentTarget.setPointerCapture) e.currentTarget.setPointerCapture(e.pointerId)
+    } catch (err) {
+      /* noop */
+    }
+    const v = videoRef.current
+    if (v) v.pause()
+  }
+
+  function onClipPointerMove(e) {
+    const g = dragRef.current
+    if (!g) return
+    const dx = e.clientX - g.startX
+    if (!g.moved && Math.abs(dx) < 3) return
+    g.moved = true
+    const d = docRef.current
+    if (!d) return
+    const next = moveClipStart(g.startAt, dx, pxRef.current)
+    dragSetAt(g.index, next)
+    setOverrideIdx(g.index)
+    setDragInfo({ index: g.index, at: next, startAt: g.startAt })
+  }
+
+  function onClipPointerUp() {
+    const g = dragRef.current
+    if (!g) return
+    dragRef.current = null
+    setDragInfo(null)
+    const d = docRef.current
+    if (!d) return
+    if (g.moved && g.startDoc && g.startDoc !== d) {
+      pushHistory(g.startDoc)
+      markDirty()
+    }
+    // クリックは選択のみ。再生位置は動かさない（頭出しは明示操作）。
+  }
+
+  function onSubPointerDown(e) {
+    if (e.button !== 0) return
+    const d = docRef.current
+    const wrap = wrapRef.current
+    const idx = overrideRef.current !== null ? overrideRef.current : activeIndexAt(
+      (d ? d.lines : []).map((l) => ({ at: l.at || 0, dur: l.dur || 0 })),
+      (videoRef.current && videoRef.current.currentTime) || 0
+    )
+    if (!d || !wrap || idx < 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    const line = d.lines[idx]
+    const pos = linePos(line, d.video, d.meta)
+    const r = wrap.getBoundingClientRect()
+    posDragRef.current = {
+      idx,
+      px: e.clientX,
+      py: e.clientY,
+      x: pos.x,
+      y: pos.y,
+      w: Math.max(1, r.width),
+      h: Math.max(1, r.height),
+      startDoc: d,
+    }
+    try {
+      if (e.currentTarget && e.currentTarget.setPointerCapture) e.currentTarget.setPointerCapture(e.pointerId)
+    } catch (err) {
+      /* noop */
+    }
+    const v = videoRef.current
+    if (v) v.pause()
+  }
+
+  function onSubPointerMove(e) {
+    const g = posDragRef.current
+    const d = docRef.current
+    if (!g || !d) return
+    const nx = g.x + ((e.clientX - g.px) / g.w) * d.video.width
+    const ny = g.y + ((e.clientY - g.py) / g.h) * d.video.height
+    dragSetPos(g.idx, {
+      x: clamp(Math.round(nx), 0, d.video.width),
+      y: clamp(Math.round(ny), 0, d.video.height),
+    })
+  }
+
+  function onSubPointerUp() {
+    const g = posDragRef.current
+    posDragRef.current = null
+    if (!g) return
+    const d = docRef.current
+    if (g.startDoc && d && g.startDoc !== d) {
+      pushHistory(g.startDoc)
+      markDirty()
+    }
+  }
+
+  function nudge(delta) {
+    const idx = selectedRef.current
+    const d = docRef.current
+    if (idx < 0 || !d) return
+    const line = d.lines[idx]
+    if (!line) return
+    const next = nudgeSeconds(line.at || 0, delta)
+    updateLine(idx, { at: next })
+    seekTo(next + 0.01)
+    markDirty()
+  }
+
+  /* ---------- スプリッタ ---------- */
+  function onSplitDown(axis, e) {
+    if (e.button !== 0) return
+    e.preventDefault()
+    splitRef.current = { axis, x: e.clientX, y: e.clientY, top: topPx, insp: inspPx, inspH: inspStackPx, moved: false }
+    try {
+      if (e.currentTarget && e.currentTarget.setPointerCapture) e.currentTarget.setPointerCapture(e.pointerId)
+    } catch (err) {
+      /* noop */
+    }
+  }
+
+  function onSplitMove(e) {
+    const g = splitRef.current
+    if (!g) return
+    const dx = e.clientX - g.x
+    const dy = e.clientY - g.y
+    if (!g.moved && Math.abs(dx) + Math.abs(dy) < 2) return
+    g.moved = true
+    if (g.axis === 'i') setInspStackH(clampSplit(g.inspH + dy, INSP_STACK_MIN, Math.max(INSP_STACK_MIN, workSize.h - MIN_TIMELINE - 120)))
+    else applySplit(g.axis, g.top + dy, g.insp + dx)
+  }
+
+  function onSplitUp() {
+    splitRef.current = null
+  }
+
+  function applySplit(axis, nextTop, nextInsp) {
+    if (axis === 'h') {
+      setTopH(clampSplit(nextTop, MIN_TOP, Math.max(MIN_TOP, workSize.h - MIN_TIMELINE - 8)))
+    } else {
+      setInspW(clampSplit(nextInsp, INSP_MIN, Math.max(INSP_MIN, Math.min(INSP_MAX, workSize.w - 520))))
+    }
+  }
+
+  /** 境界の矢印キー操作・ダブルクリックで既定値へ戻す。 */
+  function onSplitKey(axis, delta) {
+    if (axis === 'h') setTopH(clampSplit(topPx + delta, MIN_TOP, Math.max(MIN_TOP, workSize.h - MIN_TIMELINE - 8)))
+    else if (axis === 'i')
+      setInspStackH(clampSplit(inspStackPx + delta, INSP_STACK_MIN, Math.max(INSP_STACK_MIN, workSize.h - MIN_TIMELINE - 120)))
+    else setInspW(clampSplit(inspPx + delta, INSP_MIN, Math.max(INSP_MIN, Math.min(INSP_MAX, workSize.w - 520))))
+  }
+
+  function onSplitReset(axis) {
+    if (axis === 'h') setTopH(null)
+    else if (axis === 'i') setInspStackH(null)
+    else setInspW(null)
+  }
+
+  /* ---------- ズーム ---------- */
+  function applyZoom(nextZoom, cursorX) {
+    const el = tlScrollRef.current
+    const oldPx = zoomPxPerSec(basePxRef.current, zoomRef.current)
+    const clamped = clamp(nextZoom, 1, ZOOM_MAX)
+    const newPx = zoomPxPerSec(basePxRef.current, clamped)
+    if (el) {
+      const cx = cursorX === undefined ? el.clientWidth / 2 : cursorX
+      pendingScrollRef.current = { left: el.scrollLeft, cx, oldPx, newPx }
+    }
+    setZoom(clamped)
+  }
+
+  function onWheel(e) {
+    if (!e.ctrlKey) return
+    e.preventDefault()
+    const el = tlScrollRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const cx = e.clientX - rect.left
+    applyZoom(zoomRef.current * (e.deltaY < 0 ? 1.2 : 1 / 1.2), cx)
+  }
+
+  useEffect(() => {
+    const p = pendingScrollRef.current
+    const el = tlScrollRef.current
+    if (p && el) {
+      el.scrollLeft = zoomAround(p.left, p.cx, p.oldPx, p.newPx)
+      pendingScrollRef.current = null
+    }
+  }, [zoom])
+
+  function fitView() {
+    setZoom(1)
+    setFitNonce((n) => n + 1)
+    const el = tlScrollRef.current
+    if (el) el.scrollLeft = 0
+  }
+
+  /* ---------- 動画イベント ---------- */
+  function onVideoTimeUpdate() {
+    const v = videoRef.current
+    if (!v) return
+    setTime(v.currentTime || 0)
+    if (overrideRef.current !== null && !dragRef.current && !posDragRef.current) setOverrideIdx(null)
+    if (!v.paused && followRef.current) {
+      const el = tlScrollRef.current
+      if (el) {
+        const x = secondsToPx(v.currentTime || 0, pxRef.current)
+        const left = el.scrollLeft
+        const right = left + el.clientWidth
+        if (x < left + 40 || x > right - 60) el.scrollLeft = Math.max(0, x - el.clientWidth * 0.25)
+      }
+    }
+  }
+
+  /* ---------- キーボード ---------- */
+  const actionsRef = useRef({})
+  actionsRef.current = { togglePlay, undo, redo, save: () => saveNow(false), cancelDrag, seekBy }
+
+  function seekBy(delta) {
+    const v = videoRef.current
+    const d = docRef.current
+    if (!v || !d) return
+    const cur = v.currentTime || 0
+    const max = Number.isFinite(v.duration) ? v.duration : d.video.duration || 0
+    seekTo(clamp(cur + delta, 0, max || cur + delta))
+  }
+
+  useEffect(() => {
+    const onKey = (e) => {
+      // 複数インスタンス時は操作中のものだけがキーを扱う
+      if (mountedPages.size > 1 && activePageId && activePageId !== instanceIdRef.current) return
+      const t = e.target || {}
+      const tag = String(t.tagName || '').toLowerCase()
+      const typing =
+        tag === 'input' || tag === 'textarea' || tag === 'select' || t.isContentEditable === true
+      const a = actionsRef.current
+      // 入力欄では編集キーを奪わない（Esc のドラッグ取消だけは除く）
+      if (e.key === 'Escape') {
+        if (a.cancelDrag()) e.preventDefault()
+        return
+      }
+      if (typing) return
+      const mod = e.ctrlKey || e.metaKey
+      if (mod && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault()
+        if (e.shiftKey) a.redo()
+        else a.undo()
+        return
+      }
+      if (mod && (e.key === 'y' || e.key === 'Y')) {
+        e.preventDefault()
+        a.redo()
+        return
+      }
+      if (mod && (e.key === 's' || e.key === 'S')) {
+        e.preventDefault()
+        void a.save()
+        return
+      }
+      if (mod || e.altKey) return
+      if (e.code === 'Space' && tag !== 'button') {
+        e.preventDefault()
+        a.togglePlay()
+        return
+      }
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault()
+        const step = e.shiftKey ? 5 : 1
+        a.seekBy(e.key === 'ArrowLeft' ? -step : step)
+      }
+    }
+    const off = ctx.addEventListener(window, 'keydown', onKey)
+    return () => {
+      try {
+        if (off) off()
+      } catch (err) {
+        /* noop */
+      }
+    }
+  }, [ctx])
+
+  /* ---------- 描画用の値 ---------- */
+  const selLine = selected >= 0 && selected < lines.length ? lines[selected] : null
+  const activeIdx =
+    overrideIdx !== null
+      ? overrideIdx
+      : activeIndexAt(clips, time)
+  const overlayLine = activeIdx >= 0 && activeIdx < lines.length ? lines[activeIdx] : null
+  const overlayPos = overlayLine ? linePos(overlayLine, doc.video, doc.meta) : null
+  const scripts = (projectsQ.data && projectsQ.data.scripts) || []
+  const videos = (projectsQ.data && projectsQ.data.media) || []
+  const audioFiles = (audioFilesQ.data && audioFilesQ.data.files) || []
+  const bgmOptions = [{ value: NO_BGM, label: '（BGMなし）' }].concat(
+    audioFiles.map((f) => ({ value: f.path, label: f.name }))
+  )
+  const bgmValue = audio.bgm.path || NO_BGM
+  if (audio.bgm.path && !audioFiles.some((f) => f.path === audio.bgm.path)) {
+    // 候補一覧に無い既存設定でも選択状態を表示する
+    bgmOptions.push({ value: audio.bgm.path, label: String(audio.bgm.path).split('/').pop() })
+  }
+  const loadErr = projectQ.error ? describeError(projectQ.error) : ''
+  const projectsErr = projectsQ.error ? describeError(projectsQ.error) : ''
+  const ticksEls = []
+  for (let i = 0; i < tickList.length; i++) {
+    const t = tickList[i]
+    ticksEls.push(
+      jsx('div', { className: 'ce-tick', style: { left: secondsToPx(t, pxPerSec) + 'px' }, children: formatRulerLabel(t) }, 't' + t)
+    )
+  }
+  if ((tickStepSec / 2) * pxPerSec >= 14) {
+    for (let t = tickStepSec / 2; t <= spanDur; t += tickStepSec) {
+      ticksEls.push(
+        jsx('div', { className: 'ce-tick is-minor', style: { left: secondsToPx(t, pxPerSec) + 'px' } }, 'm' + t)
+      )
+    }
+  }
+
+  const clipEls = clipLayout.items.map((item) => {
+    const line = lines[item.index]
+    const cls =
+      'ce-clip' +
+      (item.index === selected ? ' is-sel' : '') +
+      (item.index === activeIdx ? ' is-playing' : '') +
+      (item.width >= 56 ? ' is-wide' : '') +
+      (item.width >= CLIP_TIMES_MIN_W ? ' is-xtra' : '') +
+      (dragInfo && dragInfo.index === item.index ? ' is-drag' : '') +
+      (item.width >= 16 ? ' has-wave' : '') +
+      (line.locked ? ' is-locked' : '')
+    const dAttr = wavePath(doc.peaks ? doc.peaks[item.index] : null, item.width)
+    return jsxs(
+      'div',
+      {
+        className: cls,
+        title: `#${item.index + 1}${line.locked ? ' 🔒ロック中' : ''}  ${Number(line.at || 0).toFixed(2)}s  +${Number(line.dur || 0).toFixed(2)}s\n${line.text}`,
+        style: {
+          left: item.left + 'px',
+          width: item.width + 'px',
+          top: item.lane * geom.laneHeight + Math.round((geom.laneHeight - geom.clipHeight) / 2) + 'px',
+          height: geom.clipHeight + 'px',
+        },
+        onPointerDown: (e) => onClipPointerDown(item.index, e),
+        onPointerMove: onClipPointerMove,
+        onPointerUp: onClipPointerUp,
+        onPointerCancel: onClipPointerUp,
+        children: [
+          jsx(
+            'svg',
+            {
+              className: 'ce-wave',
+              viewBox: '0 0 100 100',
+              preserveAspectRatio: 'none',
+              children: dAttr ? jsx('path', { d: dAttr }) : null,
+            },
+            'w'
+          ),
+          jsxs(
+            'div',
+            {
+              className: 'ce-clipbar',
+              children: [
+                jsx('span', { className: 'ce-clipno', children: String(item.index + 1) }, 'n'),
+                jsx('span', { className: 'ce-cliptxt', children: line.text }, 't'),
+                jsx('span', {
+                  className: 'ce-cliptimes',
+                  children: `${Number(line.at || 0).toFixed(2)}–${(Number(line.at || 0) + Number(line.dur || 0)).toFixed(2)}`,
+                }, 'x'),
+              ],
+            },
+            'b'
+          ),
+        ],
+      },
+      'clip' + item.index
+    )
+  })
+
+  const laneBgs = []
+  for (let i = 0; i < clipLayout.laneCount; i++) {
+    laneBgs.push(
+      jsx(
+        'div',
+        {
+          className: 'ce-lanebg',
+          style: { top: i * geom.laneHeight + 'px', height: geom.laneHeight + 'px' },
+        },
+        'lane' + i
+      )
+    )
+  }
+
+  const listRows = lines.map((line, i) =>
+    jsxs(
+      'div',
+      {
+        className: 'ce-linerow' + (i === selected ? ' is-sel' : '') + (line.locked ? ' is-locked' : ''),
+        title: (line.locked ? '🔒 ' : '') + line.text,
+        onClick: () => selectClip(i),
+        children: [
+          jsx('span', { className: 'ce-lno', children: String(i + 1) + (line.locked ? '🔒' : '') }, 'n'),
+          jsx('span', { className: 'ce-lat', children: Number(line.at || 0).toFixed(2) + 's' }, 'a'),
+          jsx('span', { className: 'ce-ltxt', children: line.text }, 't'),
+        ],
+      },
+      'row' + i
+    )
+  )
+
+  const histEntries = (historyQ.data && historyQ.data.entries) || []
+  const histRows = histEntries.map((e, hi) => {
+    const parts = []
+    for (const ch of e.changes || []) {
+      if (ch.removed) parts.push(`削除 ${ch.id}`)
+      else if (ch.added) parts.push(`追加 ${ch.id}`)
+      else {
+        const t = ch.fields && ch.fields.text
+        const ks = Object.keys(ch.fields || {})
+        if (t) parts.push(`${ch.id} 文言「${String(t.from === null || t.from === undefined ? '' : t.from).slice(0, 14)}」→「${String(t.to === null || t.to === undefined ? '' : t.to).slice(0, 14)}」`)
+        else parts.push(`${ch.id} ${ks.join(',')}`)
+      }
+    }
+    return jsxs(
+      'div',
+      {
+        className: 'ce-histrow',
+        children: [
+          jsxs('div', {
+            className: 'ce-histhead',
+            children: [
+              jsx('span', { className: 'ce-histby', children: String(e.by || 'human') }),
+              jsx('span', { children: 'rev ' + String(e.revision) }),
+              jsx('span', { children: String(e.at || '').replace('T', ' ').replace('Z', '') }),
+            ],
+          }),
+          jsx('div', { className: 'ce-histchg', children: parts.join(' / ') || '（行の変更なし）' }),
+        ],
+      },
+      'hist' + hi
+    )
+  })
+
+  const tabButton = (id, label) =>
+    jsx(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': tab === id,
+        className: 'ce-tab' + (tab === id ? ' is-on' : ''),
+        onClick: () => setTab(id),
+        children: label,
+      },
+      'tab-' + id
+    )
+
+  const query = search.trim().toLowerCase()
+  const filteredRows = query
+    ? listRows.filter((_row, i) => String(lines[i].text || '').toLowerCase().includes(query) || String(i + 1) === query)
+    : listRows
+
+  const headerChildren = [
+    jsx('span', { className: 'ce-title', children: 'Cutline' }, 'title'),
+  ]
+  if (scripts.length) {
+    headerChildren.push(
+      jsx(
+        Select,
+        {
+          value: sel.script_path,
+          onValueChange: (v) => setSel((s) => ({ ...s, script_path: v })),
+          children: [
+            jsx(SelectTrigger, { className: 'ce-sel', title: '台本JSON', children: jsx(SelectValue, {}) }, 'tr'),
+            jsx(
+              SelectContent,
+              {
+                children: scripts.map((s) =>
+                  jsx(SelectItem, { value: s.path, children: s.name }, s.path)
+                ),
+              },
+              'ct'
+            ),
+          ],
+        },
+        'script'
+      )
+    )
+  }
+  headerChildren.push(
+    jsx(
+      Input,
+      {
+        className: 'ce-path',
+        value: sel.project_dir,
+        placeholder: '作業ディレクトリ',
+        title: '作業ディレクトリ（voice.wav と lines/ がある場所）',
+        onChange: (e) => setSel((s) => ({ ...s, project_dir: e.target.value })),
+      },
+      'pdir'
+    )
+  )
+  if (videos.length) {
+    headerChildren.push(
+      jsx(
+        Select,
+        {
+          value: sel.source_video,
+          onValueChange: (v) => setSel((s) => ({ ...s, source_video: v })),
+          children: [
+            jsx(SelectTrigger, { className: 'ce-sel', title: '元動画', children: jsx(SelectValue, {}) }, 'tr'),
+            jsx(
+              SelectContent,
+              {
+                children: videos.map((m) =>
+                  jsx(SelectItem, { value: m.path, children: m.name }, m.path)
+                ),
+              },
+              'ct'
+            ),
+          ],
+        },
+        'video'
+      )
+    )
+  }
+  headerChildren.push(
+    jsx(
+      Button,
+      {
+        variant: 'secondary',
+        size: 'sm',
+        disabled: !canLoad || projectQ.isFetching,
+        onClick: () => {
+          forceReloadRef.current = true // 明示的な「開く」は共有ドキュメントをサーバー内容で置き換える
+          setReloadNonce((n) => n + 1)
+        },
+        children: '開く',
+      },
+      'open'
+    ),
+    jsx('span', { className: 'ce-grow' }, 'grow'),
+    jsx(
+      'span',
+      {
+        className: 'ce-tag ce-rev',
+        title: '台本の revision（保存のたびに +1。外部変更の検知にも使う）',
+        children: 'rev ' + Number(st.revision || 0),
+      },
+      'rev'
+    ),
+    jsx(
+      'span',
+      {
+        className:
+          'ce-tag' + (saveState === 'saved' ? ' is-saved' : saveState === 'saving' ? '' : ' is-dirty'),
+        title: saveErr && saveState === 'error' ? saveErr : undefined,
+        children:
+          saveState === 'saving'
+            ? '保存中…'
+            : saveState === 'dirty'
+              ? '未保存'
+              : saveState === 'error'
+                ? '保存失敗'
+                : '保存済み',
+      },
+      'tag'
+    ),
+    renderStale && !jobId
+      ? jsx('span', {
+          className: 'ce-tag is-dirty',
+          title: '保存済みの台本が前回のレンダーより新しい（再レンダーで反映）',
+          children: '再レンダーが必要',
+        }, 'stale')
+      : null,
+    jsx(
+      Button,
+      {
+        variant: 'secondary',
+        size: 'sm',
+        disabled: !doc,
+        onClick: () => {
+          void saveNow(false)
+        },
+        children: '保存',
+      },
+      'save'
+    ),
+    jsxs(
+      'label',
+      {
+        className: 'ce-checkrow',
+        title: '音声を作り直さず既存の voice.wav で焼き直す',
+        children: [
+          jsx(Checkbox, { checked: mixOnly, onCheckedChange: (v) => setMixOnly(Boolean(v)) }, 'cb'),
+          jsx('span', { children: 'mix-only' }, 'l'),
+        ],
+      },
+      'mixonly'
+    ),
+    jsx(
+      Button,
+      {
+        size: 'sm',
+        disabled: !doc || Boolean(jobId),
+        onClick: () => {
+          void startRender()
+        },
+        children: jobId ? 'レンダー中…' : '再レンダー',
+      },
+      'render'
+    )
+  )
+
+  const inspectorChildren = [
+    jsxs(
+      'div',
+      {
+        className: 'ce-insp-head',
+        children: [
+          jsx('b', { children: selLine ? `行 ${selected + 1}` : '行を選択' }),
+          jsx('span', {
+            className: 'ce-num',
+            children: selLine
+              ? `${Number(selLine.at || 0).toFixed(2)}s 〜 ${(Number(selLine.at || 0) + Number(selLine.dur || 0)).toFixed(2)}s`
+              : '',
+          }),
+        ],
+      },
+      'head'
+    ),
+  ]
+
+  const lockedNow = Boolean(selLine && selLine.locked)
+  const fieldsChildren = [
+    jsxs(
+      'div',
+      {
+        className: 'ce-lockrow',
+        title: 'ロック中の行は AI（cutline_* ツール）から変更されません。解除すると編集できます',
+        children: [
+          jsx(Checkbox, {
+            checked: lockedNow,
+            disabled: !selLine,
+            onCheckedChange: (v) => {
+              if (selected < 0) return
+              updateLine(selected, { locked: Boolean(v) })
+              setOverrideIdx(selected)
+              markDirty()
+            },
+          }, 'lockcb'),
+          jsx('span', { children: lockedNow ? '🔒 ロック中（AI はこの行を変更しません）' : 'ロック（AI の変更を禁止）' }),
+        ],
+      },
+      'lockrow'
+    ),
+    jsx(
+      Textarea,
+      {
+        value: selLine ? selLine.text || '' : '',
+        placeholder: '字幕の文言',
+        spellCheck: false,
+        disabled: lockedNow,
+        onChange: (e) => {
+          if (selected < 0) return
+          updateLine(selected, { text: e.target.value })
+          setOverrideIdx(selected)
+          markDirty()
+        },
+      },
+      'text'
+    ),
+    jsxs(
+      'div',
+      {
+        className: 'ce-grid3',
+        children: [
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsx('span', { children: '開始（秒）' }),
+                jsx(Input, {
+                  type: 'number',
+                  step: 0.05,
+                  min: 0,
+                  value: selLine ? Number(selLine.at || 0).toFixed(2) : '',
+                  onChange: (e) => {
+                    if (selected < 0) return
+                    const v = Number(e.target.value)
+                    if (!Number.isFinite(v)) return
+                    updateLine(selected, { at: Math.max(0, round3(v)) })
+                    setOverrideIdx(selected)
+                    markDirty()
+                  },
+                }),
+              ],
+            },
+            'at'
+          ),
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsx('span', { children: 'サイズ' }),
+                jsx(Input, {
+                  type: 'number',
+                  step: 1,
+                  min: 8,
+                  value: selLine ? effectiveSize(selLine, doc.meta) : '',
+                  onChange: (e) => {
+                    if (selected < 0) return
+                    const v = Number(e.target.value)
+                    if (!Number.isFinite(v) || v < 8) return
+                    updateLine(selected, { size: Math.round(v) })
+                    setOverrideIdx(selected)
+                    markDirty()
+                  },
+                }),
+              ],
+            },
+            'size'
+          ),
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsx('span', { children: '色' }),
+                jsxs('div', {
+                  className: 'ce-colorfield',
+                  children: [
+                    jsx('input', {
+                      type: 'color',
+                      value: toHex6(selLine ? effectiveColor(selLine, doc.meta) : ''),
+                      onChange: (e) => {
+                        if (selected < 0) return
+                        updateLine(selected, { color: String(e.target.value).toUpperCase() })
+                        setOverrideIdx(selected)
+                        markDirty()
+                      },
+                    }),
+                    jsx(Input, {
+                      type: 'text',
+                      spellCheck: false,
+                      value: toHex6(selLine ? effectiveColor(selLine, doc.meta) : ''),
+                      onChange: (e) => {
+                        const v = String(e.target.value).trim()
+                        if (selected < 0 || !/^#[0-9a-fA-F]{6}$/.test(v)) return
+                        updateLine(selected, { color: v.toUpperCase() })
+                        setOverrideIdx(selected)
+                        markDirty()
+                      },
+                    }),
+                  ],
+                }),
+              ],
+            },
+            'color'
+          ),
+        ],
+      },
+      'row1'
+    ),
+    jsxs(
+      'div',
+      {
+        className: 'ce-grid3',
+        children: [
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsx('span', { children: 'X（動画px）' }),
+                jsx(Input, {
+                  type: 'number',
+                  step: 1,
+                  value: selLine ? linePos(selLine, doc.video, doc.meta).x : '',
+                  onChange: (e) => {
+                    if (selected < 0) return
+                    const v = Number(e.target.value)
+                    if (!Number.isFinite(v)) return
+                    const cur = linePos(selLine, doc.video, doc.meta)
+                    updateLine(selected, { pos: { x: clamp(Math.round(v), 0, doc.video.width), y: cur.y } })
+                    setOverrideIdx(selected)
+                    markDirty()
+                  },
+                }),
+              ],
+            },
+            'x'
+          ),
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsx('span', { children: 'Y（動画px）' }),
+                jsx(Input, {
+                  type: 'number',
+                  step: 1,
+                  value: selLine ? linePos(selLine, doc.video, doc.meta).y : '',
+                  onChange: (e) => {
+                    if (selected < 0) return
+                    const v = Number(e.target.value)
+                    if (!Number.isFinite(v)) return
+                    const cur = linePos(selLine, doc.video, doc.meta)
+                    updateLine(selected, { pos: { x: cur.x, y: clamp(Math.round(v), 0, doc.video.height) } })
+                    setOverrideIdx(selected)
+                    markDirty()
+                  },
+                }),
+              ],
+            },
+            'y'
+          ),
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsx('span', { children: '長さ' }),
+                jsx('div', {
+                  className: 'ce-readout',
+                  children: selLine ? `${Number(selLine.dur || 0).toFixed(2)} 秒` : '—',
+                }),
+              ],
+            },
+            'dur'
+          ),
+        ],
+      },
+      'row2'
+    ),
+    jsxs(
+      'div',
+      {
+        className: 'ce-actions',
+        children: [
+          jsx(
+            Button,
+            {
+              variant: 'secondary',
+              size: 'xs',
+              disabled: !selLine,
+              onClick: () => {
+                if (selLine) seekTo(Number(selLine.at || 0) + 0.01)
+              },
+              children: '頭出し',
+            },
+            'seek'
+          ),
+          jsx(
+            Button,
+            {
+              variant: 'secondary',
+              size: 'xs',
+              disabled: !selLine,
+              onClick: () => {
+                if (selected < 0 || !doc) return
+                const sz = effectiveSize(selLine, doc.meta)
+                updateLine(selected, {
+                  pos: {
+                    x: Math.round(doc.video.width / 2),
+                    y: Math.round(doc.video.height - sz * 1.55),
+                  },
+                })
+                setOverrideIdx(selected)
+                markDirty()
+              },
+              children: '中央下へ',
+            },
+            'center'
+          ),
+          jsx(
+            Button,
+            {
+              variant: 'secondary',
+              size: 'xs',
+              disabled: !selLine,
+              onClick: () => {
+                if (selected >= 0) playLineAudio(selected)
+              },
+              children: '🔊 音声',
+            },
+            'play'
+          ),
+          jsx(
+            Button,
+            {
+              variant: 'secondary',
+              size: 'xs',
+              disabled: !selLine,
+              onClick: () => nudge(-0.1),
+              children: '−0.1秒',
+            },
+            'back'
+          ),
+          jsx(
+            Button,
+            {
+              variant: 'secondary',
+              size: 'xs',
+              disabled: !selLine,
+              onClick: () => nudge(0.1),
+              children: '+0.1秒',
+            },
+            'fwd'
+          ),
+        ],
+      },
+      'actions'
+    ),
+  ]
+
+  const audioChildren = [
+    jsxs(
+      'div',
+      {
+        className: 'ce-audiobox-head',
+        children: [jsx('b', { children: '音声ミックス / BGM' })],
+      },
+      'h'
+    ),
+    jsxs(
+      'div',
+      {
+        className: 'ce-grid2',
+        children: [
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsxs('span', {
+                  children: ['ナレーション ', jsx('b', { children: `${audio.voice_db > 0 ? '+' : ''}${Number(audio.voice_db).toFixed(1)} dB` }, 'v')],
+                }),
+                jsx('input', {
+                  className: 'ce-range',
+                  type: 'range',
+                  min: -24,
+                  max: 12,
+                  step: 0.5,
+                  value: audio.voice_db,
+                  onChange: (e) => {
+                    updateAudio({ voice_db: numOr(e.target.value, 0, -24, 12) })
+                    markDirty()
+                  },
+                }),
+              ],
+            },
+            'vdb'
+          ),
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsxs('span', {
+                  children: ['ゲーム音 ', jsx('b', { children: Number(audio.game_volume).toFixed(2) }, 'v')],
+                }),
+                jsx('input', {
+                  className: 'ce-range',
+                  type: 'range',
+                  min: 0,
+                  max: 1,
+                  step: 0.01,
+                  value: audio.game_volume,
+                  onChange: (e) => {
+                    updateAudio({ game_volume: numOr(e.target.value, 0.3, 0, 2) })
+                    markDirty()
+                  },
+                }),
+              ],
+            },
+            'gv'
+          ),
+        ],
+      },
+      'mix'
+    ),
+    jsxs(
+      'label',
+      {
+        className: 'ce-checkrow',
+        children: [
+          jsx(Switch, {
+            checked: Boolean(audio.ducking),
+            onCheckedChange: (v) => {
+              updateAudio({ ducking: Boolean(v) })
+              markDirty()
+            },
+          }),
+          jsx('span', { children: '自動ダッキング（発話中はゲーム音を下げる）' }),
+        ],
+      },
+      'duck'
+    ),
+    jsx(
+      Select,
+      {
+        value: bgmValue,
+        onValueChange: (v) => {
+          updateBgm({ path: v === NO_BGM ? null : v })
+          markDirty()
+        },
+        children: [
+          jsx(SelectTrigger, { className: 'ce-sel', title: 'BGMファイル', children: jsx(SelectValue, {}) }, 'tr'),
+          jsx(
+            SelectContent,
+            {
+              children: bgmOptions.map((o) =>
+                jsx(SelectItem, { value: o.value, children: o.label }, o.value)
+              ),
+            },
+            'ct'
+          ),
+        ],
+      },
+      'bgmsel'
+    ),
+    jsxs(
+      'div',
+      {
+        className: 'ce-grid2',
+        children: [
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsxs('span', {
+                  children: ['BGM音量 ', jsx('b', { children: Number(audio.bgm.volume).toFixed(2) }, 'v')],
+                }),
+                jsx('input', {
+                  className: 'ce-range',
+                  type: 'range',
+                  min: 0,
+                  max: 1,
+                  step: 0.01,
+                  value: audio.bgm.volume,
+                  onChange: (e) => {
+                    updateBgm({ volume: numOr(e.target.value, 0.15, 0, 2) })
+                    markDirty()
+                  },
+                }),
+              ],
+            },
+            'bv'
+          ),
+          jsxs(
+            'label',
+            {
+              className: 'ce-field',
+              children: [
+                jsx('span', { children: 'フェードイン / アウト（秒）' }),
+                jsxs('span', {
+                  className: 'ce-fade',
+                  children: [
+                    jsx(Input, {
+                      type: 'number',
+                      min: 0,
+                      max: 30,
+                      step: 0.1,
+                      value: audio.bgm.fade_in,
+                      title: 'フェードイン秒',
+                      onChange: (e) => {
+                        updateBgm({ fade_in: numOr(e.target.value, 1.5, 0, 30) })
+                        markDirty()
+                      },
+                    }),
+                    jsx('span', { children: '/' }),
+                    jsx(Input, {
+                      type: 'number',
+                      min: 0,
+                      max: 30,
+                      step: 0.1,
+                      value: audio.bgm.fade_out,
+                      title: 'フェードアウト秒',
+                      onChange: (e) => {
+                        updateBgm({ fade_out: numOr(e.target.value, 1.5, 0, 30) })
+                        markDirty()
+                      },
+                    }),
+                  ],
+                }),
+              ],
+            },
+            'fades'
+          ),
+        ],
+      },
+      'bgmmix'
+    ),
+    jsxs(
+      'div',
+      {
+        className: 'ce-grid2',
+        children: [
+          jsxs(
+            'label',
+            {
+              className: 'ce-checkrow',
+              children: [
+                jsx(Checkbox, {
+                  checked: Boolean(audio.bgm.loop),
+                  onCheckedChange: (v) => {
+                    updateBgm({ loop: Boolean(v) })
+                    markDirty()
+                  },
+                }),
+                jsx('span', { children: 'ループ（動画尺に合わせる）' }),
+              ],
+            },
+            'loop'
+          ),
+          jsx(
+            Button,
+            {
+              variant: 'secondary',
+              size: 'xs',
+              disabled: !audio.bgm.path,
+              title: 'BGMをブラウザ内で試聴（動画とは同期しません）',
+              onClick: toggleBgmPreview,
+              children: bgmPlaying ? '⏸ 停止' : '▶ 試聴',
+            },
+            'preview'
+          ),
+        ],
+      },
+      'bgmrow'
+    ),
+    jsx(
+      'div',
+      {
+        className: 'ce-note',
+        children: '値は「保存」で台本JSONの meta.audio に記録され、「再レンダー」に反映されます。',
+      },
+      'note'
+    ),
+  ]
+
+  const stageChildren = doc
+    ? [
+        jsx(
+          'video',
+          {
+            ref: videoRef,
+            src: mediaBase ? mediaBase + doc.video.url : undefined,
+            playsInline: true,
+            onTimeUpdate: onVideoTimeUpdate,
+            onPlay: () => setPlaying(true),
+            onPause: () => setPlaying(false),
+            onSeeked: () => {
+              const v = videoRef.current
+              if (v) setTime(v.currentTime || 0)
+            },
+          },
+          'v'
+        ),
+        jsx(
+          'div',
+          {
+            className: 'ce-overlay',
+            children: overlayLine
+              ? jsx(
+                  'div',
+                  {
+                    className: 'ce-sub' + (posDragRef.current ? ' is-drag' : ''),
+                    title: 'ドラッグで位置を変更（動画px座標で保存）',
+                    style: {
+                      left: (overlayPos.x / doc.video.width) * 100 + '%',
+                      top: (overlayPos.y / doc.video.height) * 100 + '%',
+                      fontSize: `clamp(10px, ${(effectiveSize(overlayLine, doc.meta) / doc.video.width) * 100}%, 64px)`,
+                      color: effectiveColor(overlayLine, doc.meta),
+                    },
+                    onPointerDown: onSubPointerDown,
+                    onPointerMove: onSubPointerMove,
+                    onPointerUp: onSubPointerUp,
+                    onPointerCancel: onSubPointerUp,
+                    children: overlayLine.text,
+                  },
+                  'sub'
+                )
+              : null,
+          },
+          'ov'
+        ),
+      ]
+    : []
+
+  const external = st.external
+  const externalBar = external
+    ? jsxs(
+        'div',
+        {
+          className: 'ce-extbar',
+          role: 'status',
+          children: [
+            jsx('span', {
+              className: 'ce-extmsg',
+              children:
+                external.reason === 'locked'
+                  ? `ロック中のため保存できませんでした（サーバ rev ${external.revision === null || external.revision === undefined ? '?' : external.revision}）— 自分の編集は残しています`
+                  : external.reason === 'save_conflict'
+                    ? `保存できませんでした: 台本が外部で更新されました（サーバ rev ${external.revision === null || external.revision === undefined ? '?' : external.revision}）— 自分の編集は残しています`
+                    : `外部で更新されました（サーバ rev ${external.revision === null || external.revision === undefined ? '?' : external.revision}）— 未保存の自分の編集があります`,
+            }),
+            jsx(Button, { variant: 'secondary', size: 'xs', onClick: () => void applyExternalDoc('reload'), children: '再読込（自分の変更を破棄）' }, 'reload'),
+            jsx(Button, { variant: 'secondary', size: 'xs', onClick: () => void applyExternalDoc('merge'), children: 'マージして保存' }, 'merge'),
+            jsx(Button, { variant: 'secondary', size: 'xs', onClick: () => sharedDocStore.clearExternal(), children: '×' }, 'dismiss'),
+          ],
+        },
+        'extbar'
+      )
+    : null
+
+  return jsxs('div', {
+    ref: rootRef,
+    className: 'ce-root' + (ultra ? ' is-ultra' : ''),
+    onPointerDownCapture: () => {
+      activePageId = instanceId
+    },
+    onFocusCapture: () => {
+      activePageId = instanceId
+    },
+    children: [
+      jsxs('div', {
+        className: 'ce-header' + (narrow ? ' is-narrow' : '') + (ultra ? ' is-ultra' : ''),
+        children: headerChildren,
+      }, 'header'),
+      jsxs(
+        'div',
+        {
+          ref: workRef,
+          className: 'ce-work' + (narrow ? ' is-narrow' : '') + (ultra ? ' is-ultra' : ''),
+          children: [
+            externalBar,
+            jsxs(
+              'div',
+              {
+                className: 'ce-top' + (narrow ? ' is-narrow' : ''),
+                style: narrow ? undefined : { height: topPx + 'px' },
+                children: [
+                  jsxs(
+                    'div',
+                    {
+                      ref: previewPaneRef,
+                      className: 'ce-preview-pane',
+                      children: [
+                        jsx(
+                          'div',
+                          {
+                            ref: stageRef,
+                            className: 'ce-stage',
+                            children: doc
+                              ? jsx(
+                                  'div',
+                                  {
+                                    ref: wrapRef,
+                                    className: 'ce-wrap',
+                                    style: { width: Math.max(40, Math.floor(wrapBox.w)) + 'px', height: Math.max(20, Math.floor(wrapBox.h)) + 'px' },
+                                    children: stageChildren,
+                                  },
+                                  'wrap'
+                                )
+                              : jsxs('div', {
+                                  className: 'ce-empty',
+                                  children: [
+                                    projectQ.isFetching || projectsQ.isFetching ? jsx(GlyphSpinner, {}) : null,
+                                    jsx('span', {
+                                      children: projectsErr
+                                        ? projectsErr
+                                        : loadErr
+                                          ? loadErr
+                                          : projectQ.isFetching
+                                            ? '読み込み中…'
+                                            : '台本を選んで「開く」を押してください',
+                                    }),
+                                  ],
+                                }),
+                          },
+                          'stage'
+                        ),
+                        jsxs(
+                          'div',
+                          {
+                            className: 'ce-transport',
+                            children: [
+                              jsx(
+                                Button,
+                                {
+                                  variant: 'secondary',
+                                  size: 'xs',
+                                  disabled: !doc,
+                                  title: '再生 / 停止（Space）',
+                                  onClick: togglePlay,
+                                  children: playing ? '⏸' : '▶',
+                                },
+                                'play'
+                              ),
+                              jsx('span', {
+                                className: 'ce-time',
+                                children: `${formatTime(time)} / ${formatTime(doc ? doc.video.duration : 0)}`,
+                              }),
+                              jsx(
+                                Button,
+                                {
+                                  variant: 'secondary',
+                                  size: 'xs',
+                                  disabled: !selLine,
+                                  title: '選択した行の音声を再生',
+                                  onClick: () => {
+                                    if (selected >= 0) playLineAudio(selected)
+                                  },
+                                  children: '🔊 この行の音声',
+                                },
+                                'la'
+                              ),
+                              jsx('audio', { ref: lineAudioRef, preload: 'none' }, 'la-audio'),
+                              jsx('audio', {
+                                ref: bgmAudioRef,
+                                preload: 'none',
+                                onPlay: () => setBgmPlaying(true),
+                                onPause: () => setBgmPlaying(false),
+                                onEnded: () => setBgmPlaying(false),
+                              }, 'bgm-audio'),
+                              jsx('span', { className: 'ce-grow' }),
+                              jsxs(
+                                'label',
+                                {
+                                  className: 'ce-checkrow',
+                                  title: '再生中は再生ヘッドが画面内に収まるよう自動スクロール',
+                                  children: [
+                                    jsx(Checkbox, { checked: follow, onCheckedChange: (v) => setFollow(Boolean(v)) }),
+                                    jsx('span', { children: '再生に追従' }),
+                                  ],
+                                },
+                                'follow'
+                              ),
+                            ],
+                          },
+                          'transport'
+                        ),
+                      ],
+                    },
+                    'preview'
+                  ),
+                  collapseInsp
+                    ? null
+                    : jsx(
+                        'div',
+                        {
+                          className: 'ce-vsplit ce-split',
+                          role: 'separator',
+                          tabIndex: 0,
+                          title: narrow
+                            ? 'ドラッグ / ↑↓ でインスペクタの高さを変更（ダブルクリックで既定値）'
+                            : 'ドラッグ / ←→ でインスペクタ幅を変更（ダブルクリックで既定値）',
+                          onPointerDown: (e) => onSplitDown(narrow ? 'i' : 'v', e),
+                          onPointerMove: onSplitMove,
+                          onPointerUp: onSplitUp,
+                          onPointerCancel: onSplitUp,
+                          onKeyDown: (e) => {
+                            const axis = narrow ? 'i' : 'v'
+                            const minus = narrow ? 'ArrowUp' : 'ArrowLeft'
+                            const plus = narrow ? 'ArrowDown' : 'ArrowRight'
+                            if (e.key === minus || e.key === plus) {
+                              e.preventDefault()
+                              onSplitKey(axis, e.key === minus ? -16 : 16)
+                            }
+                          },
+                          onDoubleClick: () => onSplitReset(narrow ? 'i' : 'v'),
+                        },
+                        'vsplit'
+                      ),
+                  collapseInsp
+                    ? null
+                    : jsxs(
+                        'aside',
+                        {
+                          className: 'ce-inspector' + (narrow ? ' is-stack' : ''),
+                          style: narrow ? { height: inspStackPx + 'px' } : { width: inspPx + 'px' },
+                          children: [
+                            inspectorChildren[0],
+                            jsxs(
+                              'div',
+                              {
+                                className: 'ce-tabs',
+                                role: 'tablist',
+                                children: [
+                                  tabButton('sub', '字幕'),
+                                  tabButton('audio', '音声'),
+                                  tabButton('list', '行一覧'),
+                                  tabButton('hist', '履歴'),
+                                ],
+                              },
+                              'tabs'
+                            ),
+                            tab === 'sub'
+                              ? jsx(
+                                  'div',
+                                  {
+                                    className: 'ce-tabpane',
+                                    children: jsx(
+                                      'div',
+                                      {
+                                        className: 'ce-fields' + (selLine ? '' : ' is-off'),
+                                        children: fieldsChildren,
+                                      },
+                                      'fields'
+                                    ),
+                                  },
+                                  'pane-sub'
+                                )
+                              : tab === 'audio'
+                                ? jsxs(
+                                    'div',
+                                    {
+                                      className: 'ce-tabpane',
+                                      children: [
+                                        jsx('div', { className: 'ce-audiobox', children: audioChildren }, 'audio'),
+                                        jsx('div', {
+                                          className: 'ce-note',
+                                          children:
+                                            '音量・ダッキング・BGM は「保存」→「再レンダー」で動画に反映されます（プレビュー動画は再レンダー後に更新）。BGM 試聴だけは即時に再生します。',
+                                        }, 'anote'),
+                                      ],
+                                    },
+                                    'pane-audio'
+                                  )
+                                : tab === 'list'
+                                  ? jsxs(
+                                      'div',
+                                      {
+                                        className: 'ce-tabpane',
+                                        children: [
+                                          jsx(Input, {
+                                            className: 'ce-search',
+                                            value: search,
+                                            placeholder: '行を検索（文言・行番号）',
+                                            onChange: (e) => setSearch(e.target.value),
+                                          }, 'q'),
+                                          jsx('div', { className: 'ce-linelist', children: filteredRows }, 'list'),
+                                        ],
+                                      },
+                                      'pane-list'
+                                    )
+                                  : jsxs(
+                                      'div',
+                                      {
+                                        className: 'ce-tabpane',
+                                        children: [
+                                          jsx('div', {
+                                            className: 'ce-note',
+                                            children: `現在の revision: ${Number(st.revision || 0)}（保存のたびに +1。直近 ${HISTORY_LIMIT} 件）`,
+                                          }, 'revnote'),
+                                          jsx(
+                                            'div',
+                                            {
+                                              className: 'ce-linelist',
+                                              children:
+                                                historyQ.isLoading && !histEntries.length
+                                                  ? [jsx(GlyphSpinner, {}, 'sp')]
+                                                  : histRows.length
+                                                    ? histRows
+                                                    : [jsx('div', { className: 'ce-note', children: '履歴はまだありません' }, 'none')],
+                                            },
+                                            'hist'
+                                          ),
+                                        ],
+                                      },
+                                      'pane-hist'
+                                    ),
+                          ],
+                        },
+                        'inspector'
+                      ),
+                ],
+              },
+              'top'
+            ),
+            narrow
+              ? null
+              : jsx(
+                  'div',
+                  {
+                    className: 'ce-hsplit ce-split',
+                    role: 'separator',
+                    tabIndex: 0,
+                    title: 'ドラッグ / ↑↓ でタイムラインの高さを変更（ダブルクリックで既定値）',
+                    onPointerDown: (e) => onSplitDown('h', e),
+                    onPointerMove: onSplitMove,
+                    onPointerUp: onSplitUp,
+                    onPointerCancel: onSplitUp,
+                    onKeyDown: (e) => {
+                      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                        e.preventDefault()
+                        onSplitKey('h', e.key === 'ArrowUp' ? -16 : 16)
+                      }
+                    },
+                    onDoubleClick: () => onSplitReset('h'),
+                  },
+                  'hsplit'
+                ),
+            jsxs(
+              'div',
+              {
+                className: 'ce-timeline',
+                children: [
+                  jsxs(
+                    'div',
+                    {
+                      className: 'ce-tlbar',
+                      children: [
+                        jsx('b', { children: 'タイムライン' }),
+                        jsx(
+                          Button,
+                          {
+                            variant: 'secondary',
+                            size: 'xs',
+                            disabled: !doc,
+                            title: '全体が収まるよう表示',
+                            onClick: fitView,
+                            children: '全体表示',
+                          },
+                          'fit'
+                        ),
+                        jsx('input', {
+                          className: 'ce-zoom',
+                          type: 'range',
+                          min: 0,
+                          max: 100,
+                          step: 1,
+                          value: Math.round(sliderFromZoom(zoom)),
+                          title: 'ズーム（Ctrl+ホイールでも可）',
+                          onChange: (e) => applyZoom(zoomFromSlider(e.target.value)),
+                        }),
+                        jsx('span', { className: 'ce-zoombox', children: '×' + Number(zoom).toFixed(1) }),
+                        dragInfo
+                          ? jsx('span', {
+                              className: 'ce-dragreadout',
+                              children: `${Number(dragInfo.at).toFixed(2)}s (${dragInfo.at - dragInfo.startAt >= 0 ? '+' : ''}${(dragInfo.at - dragInfo.startAt).toFixed(2)})  Escで取消`,
+                            }, 'dragro')
+                          : jsx('span', {
+                              className: 'ce-hint',
+                              title: 'Space: 再生/停止 ・ ←→: シーク（Shiftで5秒） ・ Ctrl+Z / Shift+Ctrl+Z: 元に戻す/やり直す ・ Ctrl+S: 保存 ・ Ctrl+ホイール: ズーム ・ 余白クリック: シーク',
+                              children: 'Space 再生/停止 ・ ←→ シーク ・ Ctrl+Z 元に戻す ・ Ctrl+S 保存 ・ Ctrl+ホイール ズーム',
+                            }, 'hint'),
+                      ],
+                    },
+                    'bar'
+                  ),
+                  jsxs(
+                    'div',
+                    {
+                      className: 'ce-tlbody',
+                      children: [
+                        jsxs('div', {
+                          className: 'ce-theads',
+                          children: [
+                            jsx('div', { className: 'ce-thead is-ruler' }, 'rh'),
+                            jsx('div', { className: 'ce-thead is-video', title: '元動画のトラック', children: '動画' }, 'vh'),
+                            jsx('div', {
+                              className: 'ce-thead is-lanes',
+                              title: '字幕 / TTS のクリップ（重なりは自動でレーン分け）',
+                              children: '字幕 / TTS',
+                            }, 'lh'),
+                          ],
+                        }, 'heads'),
+                        jsx('div', {
+                    ref: tlScrollRef,
+                    className: 'ce-tlscroll',
+                    onWheel: onWheel,
+                    children: jsxs(
+                        'div',
+                        {
+                          className: 'ce-tlcontent',
+                          style: { width: Math.max(1, contentW) + 'px' },
+                          onPointerDown: (e) => {
+                            if (!doc) return
+                            if (e.target && e.target.closest && e.target.closest('.ce-clip')) return
+                            const rect = e.currentTarget.getBoundingClientRect()
+                            const x = e.clientX - rect.left
+                            seekTo(seekSeconds(x, pxRef.current, doc.video.duration || null))
+                          },
+                          children: [
+                            jsx('div', { className: 'ce-ruler', children: ticksEls }, 'ruler'),
+                            jsx(
+                              'div',
+                              {
+                                className: 'ce-vtrack',
+                                children: doc
+                                  ? jsx('div', {
+                                      className: 'ce-vband',
+                                      style: { width: Math.max(2, secondsToPx(doc.video.duration || 0, pxPerSec)) + 'px' },
+                                      children: `${doc.video.width}x${doc.video.height} / ${formatTime(doc.video.duration || 0)}`,
+                                    })
+                                  : null,
+                              },
+                              'vtrack'
+                            ),
+                            jsx(
+                              'div',
+                              {
+                                className: 'ce-lanearea',
+                                style: { height: geom.lanesHeight + 'px' },
+                                children: doc ? [laneBgs, clipEls] : null,
+                              },
+                              'lanes'
+                            ),
+                            dragInfo
+                              ? jsx('div', {
+                                  className: 'ce-ghost',
+                                  style: {
+                                    left: secondsToPx(dragInfo.at, pxPerSec) + 'px',
+                                    height: RULER_H + VTRACK_H + geom.lanesHeight + 'px',
+                                  },
+                                }, 'ghost')
+                              : null,
+                            jsx('div', {
+                              className: 'ce-playhead',
+                              style: {
+                                left: secondsToPx(time, pxPerSec) + 'px',
+                                height: RULER_H + VTRACK_H + geom.lanesHeight + 'px',
+                              },
+                            }, 'head'),
+                          ],
+                        },
+                        'content'
+                      ),
+                    },
+                    'scroll'
+                        ),
+                      ],
+                    },
+                    'tlbody'
+                  ),
+                  jsx('div', { className: 'ce-log', children: jobTail }, 'log'),
+                  jsxs(
+                    'div',
+                    {
+                      className: 'ce-status',
+                      children: [
+                        saveState === 'error'
+                          ? jsx('span', { className: 'ce-err', title: saveErr, children: '保存失敗: ' + saveErr }, 'err')
+                          : jsx('span', {
+                              className: 'ce-msg',
+                              title: loadErr && !doc ? `読み込み失敗: ${loadErr}` : statusMsg,
+                              children: loadErr && !doc ? `読み込み失敗: ${loadErr}` : statusMsg,
+                            }, 'msg'),
+                        saveState === 'error'
+                          ? jsx(Button, {
+                              variant: 'secondary',
+                              size: 'xs',
+                              title: '保存を再試行',
+                              onClick: () => {
+                                void saveNow(false)
+                              },
+                              children: '再試行',
+                            }, 'retry')
+                          : null,
+                      ],
+                    },
+                    'status'
+                  ),
+                ],
+              },
+              'timeline'
+            ),
+          ],
+        },
+        'work'
+      ),
+    ],
+  })
+}
+
+
+/* ------------------------------------------------------------------ 右パネルのペイン（openWorkspace）+ 再オープン経路
+ * ペインは host.openWorkspace('cutline', { surface: 'tool-panel', ... }) で登録する（SDK: sdk/open-workspace.ts）。
+ *  - portal シェルでは pane id `plugin-workspace:cutline` のホスト所有ペインとして、Overview と同じ右カラムに
+ *    タブで並ぶ（dock: { pane: 'portal-overview', pos: 'center' } / placement: 'right'）。classic では
+ *    メインのワークスペースタブになる（SDK の仕様。従来のペインと同じく右カラム希望なら portal シェルで使う）。
+ *  - ホスト所有（source なし + registerPaneCloser）なので、タブの ✕・右クリック Close・⌘W は tree/store.ts の
+ *    closeTreePane の「プラグイン唯一のペインを閉じる → setPluginEnabled(false)」分岐に入らず、そのペインだけを
+ *    unregister + removeTreePane する。route / nav / ステータスバー / ⌘K / 7 ツールは無効化されない。
+ *  - 閉じたペインは登録ごと消える（dismiss ではない）ので、再表示は openWorkspace をもう一度呼ぶ。
+ *    同じ pane id で再登録されるため、開いていたときと同じ位置・状態で戻る。
+ *  - `+`（Open in this panel）メニューは hermes-agent の PortalPanelAddToolMenu が panes contribution と
+ *    registerToolPanelPane 済みペイン（isRegisteredToolPanelPane）から作る。openWorkspace ペインは
+ *    tool-panel として登録されるので、**開いている間は + メニューに「Cutline」が出る**。閉じると登録が
+ *    消えるので + メニューからは出ない → 閉じた後の再表示は ⌘K「Cutline を右パネルで開く」かステータスバー
+ *    「Cutline」を使う（どちらも常設のプラグイン登録で、ペインの開閉に影響されない）。
+ *  - 起動時: ユーザーが ✕ で閉じたことを ctx.storage（paneClosed）に覚えていなければ自動で開く
+ *    （従来の「右カラムにタブがある」状態を保つ）。openWorkspace は reveal まで行うため、起動時の自動
+ *    オープンでは直後に Overview へ revealPane して前面を Overview に戻す。
+ *  - 旧デスクトップ（host.openWorkspace が無い）ではフルページ /cutline にフォールバックする。 */
+
+let pluginCtx = null
+let paneClose = null // host.openWorkspace が返す disposer（null = 未登録＝閉じている）
+let paneDisposing = false
+
+function readPaneClosed(ctx) {
+  try {
+    return ctx.storage.get(PANE_CLOSED_STORE_KEY, false) === true
+  } catch (e) {
+    return false
+  }
+}
+
+function writePaneClosed(ctx, closed) {
+  try {
+    if (closed) ctx.storage.set(PANE_CLOSED_STORE_KEY, true)
+    else ctx.storage.remove(PANE_CLOSED_STORE_KEY)
+  } catch (e) {
+    /* 記録できなくても動作は続ける */
+  }
+}
+
+/** 右パネルの「Cutline」タブを開く（未登録なら登録 + 前面化、登録済みなら前面化だけ）。 */
+function openEditorPane(ctx, opts) {
+  if (!ctx) return false
+  if (paneClose) {
+    try {
+      if (host && typeof host.revealPane === 'function') host.revealPane(PANE_FULL_ID)
+    } catch (e) {
+      /* noop */
+    }
+    writePaneClosed(ctx, false)
+    return true
+  }
+  if (!host || typeof host.openWorkspace !== 'function') return false
+  try {
+    const close = host.openWorkspace(WORKSPACE_KEY, {
+      surface: 'tool-panel',
+      title: 'Cutline',
+      minWidth: PANE_MIN_WIDTH,
+      render: () => jsx(EditorPage, { ctx }),
+      onClose: () => {
+        paneClose = null
+        if (!paneDisposing) writePaneClosed(ctx, true)
+      },
+    })
+    if (typeof close !== 'function') return false
+    paneClose = close
+    writePaneClosed(ctx, false)
+    if (opts && opts.background) {
+      // 起動時の自動オープンはタブを用意するだけ（openWorkspace の reveal で前面に出る分を戻す）。
+      try {
+        if (host && typeof host.revealPane === 'function') host.revealPane(OVERVIEW_PANE_ID)
+      } catch (e) {
+        /* noop */
+      }
+    }
+    return true
+  } catch (e) {
+    return false
+  }
+}
+
+let paneAtomCache = null
+let paneAtomLooked = false
+
+/** host.paneVisibility(<paneId>) の ReadableAtom。旧デスクトップでは null。 */
+function paneVisibilityAtom() {
+  if (!paneAtomLooked) {
+    paneAtomLooked = true
+    try {
+      if (host && typeof host.paneVisibility === 'function') paneAtomCache = host.paneVisibility(PANE_FULL_ID)
+    } catch (e) {
+      paneAtomCache = null
+    }
+  }
+  return paneAtomCache
+}
+
+/** 右パネルの「Cutline」タブを前面に出す（閉じていれば登録して開く）。旧デスクトップは /cutline へ。 */
+function revealEditorPane() {
+  if (openEditorPane(pluginCtx)) return true
+  if (host && typeof host.navigate === 'function') {
+    host.navigate('/cutline')
+    return false
+  }
+  return false
+}
+
+function EditorStatusButton({ visible }) {
+  const on = visible === true
+  return jsxs('button', {
+    type: 'button',
+    className: 'ce-statusbar' + (on ? ' is-on' : ''),
+    'aria-pressed': on,
+    title: on
+      ? 'Cutline（右パネルに表示中）— クリックで前面に出す'
+      : 'Cutline を右パネルで開く（ペインが見つからなければフルページで開きます）',
+    onClick: () => {
+      revealEditorPane()
+    },
+    children: [
+      jsx('span', { className: 'ce-statusdot' }, 'dot'),
+      jsx('span', { children: 'Cutline' }, 'label'),
+    ],
+  })
+}
+
+function EditorStatusWithAtom({ atom }) {
+  // 状態購読は葉コンポーネントで useValue（フックは条件付きで呼ばない）
+  const visible = useValue(atom)
+  return jsx(EditorStatusButton, { visible: Boolean(visible) })
+}
+
+function EditorStatusItem() {
+  const atom = paneVisibilityAtom()
+  if (atom) return jsx(EditorStatusWithAtom, { atom })
+  return jsx(EditorStatusButton, { visible: null })
+}
+
+export default {
+  id: ID,
+  name: 'Cutline',
+  register(ctx) {
+    pluginCtx = ctx
+    paneClose = null
+    paneDisposing = false
+    const style = document.createElement('style')
+    style.textContent = CSS
+    document.head.append(style)
+    ctx.onDispose(() => style.remove())
+    // 予約済みの自動保存は、ペイン／route がアンマウントされた後も実行する（最後に登録された
+    // インスタンスの保存が優先される。EditorPage はマウント時に自分の実行者を後から登録する）。
+    const offFallbackSave = sharedAutosave.register((auto) => saveDocWithCtx(ctx, auto))
+    ctx.onDispose(() => {
+      offFallbackSave()
+      // プラグイン無効化・リロード時は開いているペインも片付ける（ユーザーが閉じた扱いにはしない）。
+      const close = paneClose
+      paneClose = null
+      if (close) {
+        paneDisposing = true
+        try {
+          close()
+        } catch (e) {
+          /* noop */
+        }
+        paneDisposing = false
+      }
+      pluginCtx = null
+    })
+    ctx.registerMany([
+      {
+        id: 'page',
+        area: ROUTES_AREA,
+        data: { path: '/cutline' },
+        render: () => jsx(EditorPage, { ctx }),
+      },
+      {
+        id: 'nav',
+        area: SIDEBAR_NAV_AREA,
+        data: { path: '/cutline', label: 'Cutline', codicon: 'film' },
+      },
+      {
+        id: 'open',
+        area: PALETTE_AREA,
+        data: {
+          id: 'cutline.open',
+          label: 'Cutline を開く',
+          keywords: ['subtitle', 'cutline', '字幕', 'editor'],
+          run: () => host.navigate('/cutline'),
+        },
+      },
+      {
+        id: 'open-pane',
+        area: PALETTE_AREA,
+        data: {
+          id: 'cutline.openPane',
+          label: 'Cutline を右パネルで開く',
+          keywords: ['subtitle', 'cutline', '字幕', 'editor', 'pane', 'panel', '右パネル'],
+          run: () => revealEditorPane(),
+        },
+      },
+      {
+        // ステータスバー項目: クリックで右パネルのタブを前面に出す／閉じていれば開く。
+        id: 'status',
+        area: STATUSBAR_AREAS.right,
+        order: 140,
+        render: () => jsx(EditorStatusItem, {}),
+      },
+    ])
+    // 初回、および前回ユーザーが ✕ で閉じていない起動では、右パネルのタブとして自動で開く。
+    if (!readPaneClosed(ctx)) openEditorPane(ctx, { background: true })
+  },
+}

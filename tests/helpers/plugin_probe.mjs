@@ -1,0 +1,503 @@
+/**
+ * Node probe for hermes-plugin/cutline/desktop/plugin.js
+ *
+ * ディスクプラグインは SDK がランタイムで注入されるため node から直接 import できない。
+ * ここでは import 文をスタブに置き換えた一時 .mjs を作り、純粋関数（__internals）と
+ * default export のメタ情報を検証する。失敗時は非 0 で終了する。
+ *
+ * 使い方: node tests/helpers/plugin_probe.mjs <plugin.js>
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const file = process.argv[2]
+const src = fs.readFileSync(file, 'utf8')
+
+const stubSdk = new Proxy(
+  {},
+  {
+    get(_t, prop) {
+      if (prop === 'then') return undefined
+      return function stub() {
+        return null
+      }
+    },
+  }
+)
+globalThis.__ceSdkStub = stubSdk
+globalThis.__ceReactStub = new Proxy(
+  {},
+  {
+    get(_t, prop) {
+      if (prop === 'then') return undefined
+      // フックはコンポーネント外で呼ばれないよう何もしない関数を返す
+      return function hook() {
+        return undefined
+      }
+    },
+  }
+)
+globalThis.__ceJsxStub = {
+  jsx: (type, props, key) => ({ type, props, key }),
+  jsxs: (type, props, key) => ({ type, props, key }),
+}
+
+function stubImport(match, names, spec) {
+  const target =
+    spec === '@hermes/plugin-sdk' ? '__ceSdkStub' : spec === 'react' ? '__ceReactStub' : '__ceJsxStub'
+  const cleaned = names.replace(/\s+as\s+/g, ': ')
+  return `const { ${cleaned} } = globalThis.${target}`
+}
+
+let code = src.replace(/^import\s*\{([^}]*)\}\s*from\s*'([^']+)'/gm, stubImport)
+// 残った import があれば許可外なので失敗させる
+if (/^import\s/m.test(code)) {
+  console.error('unexpected remaining import statement')
+  process.exit(1)
+}
+code = code.replace(/^export default/m, 'const __defaultExport =')
+code += '\nexport { __defaultExport as default }\n'
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-plugin-'))
+const tmp = path.join(dir, 'plugin.mjs')
+fs.writeFileSync(tmp, code, 'utf8')
+const mod = await import(pathToFileURL(tmp).href)
+const T = mod.__internals
+const plugin = mod.default
+
+assert.equal(plugin.id, 'cutline')
+assert.equal(typeof plugin.register, 'function')
+assert.equal(typeof plugin.name, 'string')
+
+// ---- 座標変換・スナップ
+for (const [sec, pps] of [
+  [0, 2.5],
+  [2, 2.5],
+  [9.5, 3.2],
+  [221.2, 0.4],
+]) {
+  const px = T.secondsToPx(sec, pps)
+  assert.ok(Math.abs(T.pxToSeconds(px, pps) - sec) < 1e-9)
+}
+assert.equal(T.pxToSeconds(100, 0), 0)
+assert.equal(T.snapTo(1.03), 1.05)
+assert.equal(T.snapTo(1.02), 1)
+assert.equal(T.moveClipStart(2, 4, 2), 4)
+assert.equal(T.moveClipStart(1, -1000, 2), 0)
+assert.equal(T.nudgeSeconds(2, 0.1), 2.1)
+assert.equal(T.nudgeSeconds(2, -0.1), 1.9)
+assert.equal(T.nudgeSeconds(0.05, -0.1), 0)
+assert.equal(T.clipWidthPx(4.16, 2.5), 10.4)
+assert.equal(T.clipWidthPx(0.01, 1), 2)
+assert.equal(T.timelineDuration(100, [{ at: 2, dur: 4 }, { at: 216, dur: 5.2 }]), 221.2)
+assert.equal(T.timelineDuration(300, []), 300)
+assert.ok(Math.abs(T.fitPxPerSec(225.6, 640, 28) * 225.6 - 612) < 1e-6)
+assert.equal(T.zoomPxPerSec(2, 4), 8)
+assert.equal(T.zoomPxPerSec(2, 1000), 128)
+assert.equal(T.zoomPxPerSec(2, 0.1), 2)
+assert.ok(Math.abs(T.zoomAround(100, 40, 2, 4) - 240) < 1e-9)
+assert.equal(T.zoomAround(0, 0, 1, 8), 0)
+assert.ok(Math.abs(T.zoomFromSlider(T.sliderFromZoom(8)) - 8) < 1e-9)
+assert.ok(T.tickStep(0.4) > T.tickStep(3))
+assert.equal(T.ticks(10, 20)[0], 0)
+
+// ---- レーン配置
+const layout = T.layoutClips([{ at: 0, dur: 3 }, { at: 2, dur: 2 }, { at: 5, dur: 1 }], 10)
+assert.equal(layout.laneCount, 2)
+const byIndex = Object.fromEntries(layout.items.map((i) => [i.index, i]))
+assert.equal(byIndex[0].lane, 0)
+assert.equal(byIndex[1].lane, 1)
+assert.equal(byIndex[2].lane, 0)
+assert.equal(byIndex[0].left, 0)
+assert.equal(byIndex[0].width, 30)
+assert.equal(byIndex[1].left, 20)
+
+// ---- 表示中判定
+const clips = [{ at: 2, dur: 4.16 }, { at: 9, dur: 3.12 }]
+assert.equal(T.activeIndexAt(clips, 1.99), -1)
+assert.equal(T.activeIndexAt(clips, 2), 0)
+assert.equal(T.activeIndexAt(clips, 6.16), 0)
+assert.equal(T.activeIndexAt(clips, 10), 1)
+
+// ---- ラベル
+assert.equal(T.formatRulerLabel(0), '0:00')
+assert.equal(T.formatRulerLabel(65.9), '1:05')
+assert.equal(T.formatRulerLabel(3661), '1:01:01')
+assert.equal(T.formatTime(75.5), '1:15.50')
+
+// ---- レイアウト計算
+assert.ok(Math.abs(T.seekSeconds(100, 2, 225.6) - 50) < 1e-9)
+assert.equal(T.seekSeconds(-50, 2, 225.6), 0)
+assert.equal(T.seekSeconds(9999, 2, 225.6), 225.6)
+const wide = T.fitBox(1000, 300, 1720 / 720)
+assert.ok(Math.abs(wide.h - 300) < 1e-9)
+assert.ok(Math.abs(wide.w - (300 * 1720) / 720) < 1e-9)
+assert.deepEqual(T.fitBox(0, 300, 2), { w: 0, h: 0 })
+// 上段の既定高: 1440x900 → 約516px（作業領域 900-44）、1920x1080 → 約624px（1080-44）
+assert.equal(T.defaultTopHeight({ workH: 856 }), 517)
+assert.equal(T.defaultTopHeight({ workH: 1036 }), 626)
+assert.equal(T.defaultTopHeight({ workH: 400, minTop: 320, minTimeline: 240 }), 320)
+// インスペクタ幅の既定: 1440幅→360px、1920幅→400px
+assert.equal(T.defaultInspectorWidth(856), 360)
+assert.equal(T.defaultInspectorWidth(1036), 400)
+assert.equal(T.clampSplit(100, 320, 800), 320)
+assert.equal(T.clampSplit(500, 300, 200), 300)
+// レーン高は上限 96px・クリップ高は上限 72px（余白を埋めるためだけに高くしない）
+assert.deepEqual(T.timelineGeometry(400, 62, 1, 54, 8, 72, 96), { lanesHeight: 96, laneHeight: 96, clipHeight: 72 })
+assert.deepEqual(T.timelineGeometry(200, 62, 2, 54, 8, 72, 96), { lanesHeight: 138, laneHeight: 69, clipHeight: 61 })
+const g3 = T.timelineGeometry(430, 62, 3, 54, 8, 72, 96)
+assert.deepEqual(g3, { lanesHeight: 288, laneHeight: 96, clipHeight: 72 })
+assert.equal(T.LANE_MAX, 96)
+assert.equal(T.CLIP_MAX_H, 72)
+
+// ---- 音声設定の正規化（バックエンド audio_settings.normalize_audio と同じ既定値）
+assert.deepEqual(T.normalizeAudio(null), {
+  voice_db: 0,
+  game_volume: 0.3,
+  ducking: true,
+  bgm: { path: null, volume: 0.15, loop: true, fade_in: 1.5, fade_out: 1.5 },
+})
+const norm = T.normalizeAudio({ voice_db: 99, game_volume: -5, ducking: false, bgm: { path: '  /x/a.mp3  ', volume: 9, loop: 0 } })
+assert.equal(norm.voice_db, 12)
+assert.equal(norm.game_volume, 0)
+assert.equal(norm.ducking, false)
+assert.equal(norm.bgm.path, '/x/a.mp3')
+assert.equal(norm.bgm.volume, 2)
+assert.equal(norm.bgm.loop, false)
+assert.equal(T.normalizeAudio({ bgm: { path: '   ' } }).bgm.path, null)
+
+// ---- 波形パス
+const d = T.wavePath([0.1, 0.5, 0.9, 0.3, 0.2, 0.7, 0.8, 0.4], 120)
+assert.ok(d.startsWith('M') && d.endsWith('Z'))
+assert.equal(T.wavePath([], 40), '')
+assert.equal(T.wavePath(null, 40), '')
+const narrow = T.wavePath([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 24)
+assert.ok(narrow.length > 0)
+
+// ---- 字幕位置・色・サイズ
+assert.deepEqual(T.linePos({ at: 0, text: 'x' }, { width: 1720, height: 720 }, {}), { x: 860, y: 720 - Math.round(46 * 1.55) })
+assert.deepEqual(T.linePos({ pos: { x: 1, y: 2 } }, { width: 1720, height: 720 }, {}), { x: 1, y: 2 })
+assert.equal(T.effectiveSize({ size: 54 }, {}), 54)
+assert.equal(T.effectiveSize({}, { subtitle: { size: 40 } }), 40)
+assert.equal(T.effectiveColor({}, { subtitle: { color: '#00FF00' } }), '#00FF00')
+assert.equal(T.toHex6('#ABCDEF'), '#abcdef')
+assert.equal(T.toHex6('bad'), '#ffffff')
+
+// ---- 保存ペイロード（base_revision で楽観ロック、by で変更者、id/locked も送る）
+const payload = T.buildPayload(
+  {
+    script_path: '/s.json',
+    project_dir: '/p',
+    video: { path: '/v.mp4' },
+    meta: { voice: 'x', audio: { voice_db: 0 } },
+    lines: [
+      { id: 'L0001', at: 2, text: 'a', dur: 4, pos: { x: 1, y: 2 } },
+      { id: 'L0002', at: 5, text: 'b', dur: 3, size: 50, color: '#FFFFFF', locked: true, extra: 'drop me' },
+    ],
+  },
+  { baseRevision: 3, by: 'human' }
+)
+assert.deepEqual(payload, {
+  script_path: '/s.json',
+  project_dir: '/p',
+  source_video: '/v.mp4',
+  meta: { voice: 'x', audio: { voice_db: 0 } },
+  base_revision: 3,
+  by: 'human',
+  lines: [
+    { id: 'L0001', at: 2, text: 'a', locked: false, pos: { x: 1, y: 2 } },
+    { id: 'L0002', at: 5, text: 'b', locked: true, size: 50, color: '#FFFFFF' },
+  ],
+})
+// baseRevision を渡さない場合は base_revision: null（旧クライアント相当）
+assert.equal(T.buildPayload({ script_path: '/s.json', project_dir: '/p', video: { path: '/v.mp4' }, meta: {}, lines: [] }).base_revision, null)
+assert.equal(T.buildPayload({ script_path: '/s.json', project_dir: '/p', video: { path: '/v.mp4' }, meta: {}, lines: [] }).by, 'human')
+
+// ---- 409（revision_conflict / locked）のエラー判定
+assert.equal(T.conflictOfError(new Error('boom')), null)
+assert.equal(T.conflictOfError({ status: 409, data: { error: 'revision_conflict', current_revision: 5 } }).current_revision, 5)
+assert.equal(T.conflictOfError(Object.assign(new Error('HTTP 409'), { statusCode: 409 })).error, 'revision_conflict')
+assert.equal(T.conflictOfError({ status: 409, body: { error: 'locked', locked_ids: ['L0001'] } }).locked_ids[0], 'L0001')
+assert.equal(T.conflictOfError(Object.assign(new Error('409 {"error":"revision_conflict","current_revision":9}'), { status: 409 })).current_revision, 9)
+
+// ---- 外部変更の 3-way 行マージ（local の未保存編集を失わない）
+const baseDoc = {
+  meta: { voice: 'x' },
+  lines: [
+    { id: 'L0001', at: 1, text: 'A' },
+    { id: 'L0002', at: 5, text: 'B' },
+    { id: 'L0003', at: 9, text: 'C' },
+  ],
+}
+const localDoc = { meta: { voice: 'x' }, lines: [{ id: 'L0001', at: 2, text: 'A (local)' }, { id: 'L0002', at: 5, text: 'B' }, { id: 'L0003', at: 9, text: 'C' }] }
+const remoteDoc = { meta: { voice: 'x' }, lines: [{ id: 'L0001', at: 1, text: 'A' }, { id: 'L0002', at: 6, text: 'B (remote)' }, { id: 'L0003', at: 9, text: 'C' }, { id: 'L0004', at: 12, text: 'D (new)' }] }
+const merged = T.mergeExternalDoc(baseDoc, localDoc, remoteDoc)
+assert.equal(merged.conflicts.length, 0, 'no overlapping change')
+assert.equal(merged.doc.lines.find((l) => l.id === 'L0001').text, 'A (local)', 'local edit kept')
+assert.equal(merged.doc.lines.find((l) => l.id === 'L0002').text, 'B (remote)', 'remote edit taken where local did not touch')
+assert.equal(merged.doc.lines.find((l) => l.id === 'L0004').text, 'D (new)', 'remote new line kept')
+// 両方変更 → local を残し conflicts に id
+const local2 = { meta: { voice: 'x' }, lines: [{ id: 'L0001', at: 1, text: 'A' }, { id: 'L0002', at: 5, text: 'B (local)' }, { id: 'L0003', at: 9, text: 'C' }] }
+const merged2 = T.mergeExternalDoc(baseDoc, local2, remoteDoc)
+assert.deepEqual(merged2.conflicts, ['L0002'])
+assert.equal(merged2.doc.lines.find((l) => l.id === 'L0002').text, 'B (local)', 'human edit wins the conflict')
+// ローカル追加行は末尾に残る
+const local3 = { meta: { voice: 'x' }, lines: [...baseDoc.lines, { id: 'L0009', at: 20, text: 'mine' }] }
+const merged3 = T.mergeExternalDoc(baseDoc, local3, remoteDoc)
+assert.equal(merged3.doc.lines.find((l) => l.id === 'L0009').text, 'mine')
+assert.equal(merged3.doc.lines.find((l) => l.id === 'L0002').text, 'B (remote)')
+
+// ---- メディアベース
+assert.equal(T.mediaBaseFromInfo({ media_base: 'http://100.77.14.110:8770/' }), 'http://100.77.14.110:8770')
+assert.equal(T.mediaBaseFromInfo({ editor_base: 'http://127.0.0.1:8770' }), 'http://127.0.0.1:8770')
+assert.equal(T.mediaBaseFromInfo(null), '')
+
+// ---- 狭い幅のレイアウト判定（ペイン表示）
+assert.equal(T.NARROW_W, 900)
+assert.equal(T.ULTRA_W, 520)
+assert.deepEqual(T.layoutMode(560), { width: 560, narrow: true, ultra: false })
+assert.deepEqual(T.layoutMode(320), { width: 320, narrow: true, ultra: true })
+assert.deepEqual(T.layoutMode(519), { width: 519, narrow: true, ultra: true })
+assert.deepEqual(T.layoutMode(520), { width: 520, narrow: true, ultra: false })
+assert.equal(T.layoutMode(899).narrow, true)
+assert.equal(T.layoutMode(900).narrow, false)
+assert.equal(T.layoutMode(1440).narrow, false)
+assert.equal(T.layoutMode(0).narrow, false) // 計測前は通常レイアウト（幅0で縦積みにしない）
+assert.equal(T.layoutMode(0).ultra, false)
+assert.equal(T.narrowInspectorHeight(700), 210)
+assert.equal(T.narrowInspectorHeight(400), 170)
+assert.equal(T.narrowInspectorHeight(1200), 260)
+assert.equal(T.narrowInspectorHeight(0), 210)
+// ultra（<520px）はインスペクタをさらに低く抑える
+assert.equal(T.narrowInspectorHeight(700, true), 154)
+assert.equal(T.narrowInspectorHeight(400, true), 130)
+assert.equal(T.narrowInspectorHeight(1200, true), 200)
+// ultra の初期ズームは 4 倍（クリップ幅を確保）、狭幅以外は 1
+assert.equal(T.ULTRA_ZOOM, 4)
+assert.equal(T.defaultZoom(T.layoutMode(320)), 4)
+assert.equal(T.defaultZoom(T.layoutMode(560)), 1)
+assert.equal(T.defaultZoom(T.layoutMode(1440)), 1)
+assert.equal(T.PANE_FULL_ID, 'plugin-workspace:cutline') // host.openWorkspace が振る pane id（プラグイン無効化を避ける）
+assert.equal(T.WORKSPACE_KEY, 'cutline')
+assert.equal(T.PANE_MIN_WIDTH, '16rem')
+
+// ---- 共有ドキュメントストア（route と pane の二重保存を防ぐ）
+const mkDoc = (scriptPath, lines) => ({
+  script_path: scriptPath,
+  project_dir: '/p',
+  video: { path: '/m/v.mp4', width: 1720, height: 720, duration: 225.6 },
+  meta: { audio: T.normalizeAudio(null) },
+  lines,
+  renderStale: false,
+})
+assert.equal(T.docKeyOf(mkDoc('/a.json', [])), '/a.json|/p|/m/v.mp4')
+assert.equal(T.docKeyOf(null), '')
+
+const store = T.createDocStore()
+let notified = 0
+const unsub = store.subscribe(() => {
+  notified += 1
+})
+const docA = mkDoc('/a.json', [{ at: 2, text: 'one', dur: 4 }, { at: 9, text: 'two', dur: 3 }])
+assert.equal(store.load(docA, { force: false }).loaded, true)
+assert.equal(store.get().docKey, '/a.json|/p|/m/v.mp4')
+assert.equal(store.get().dirty, false)
+assert.equal(store.get().saveState, 'saved')
+assert.equal(store.get().renderStale, false)
+
+// 編集 → dirty
+assert.equal(store.mutate((d) => ({ ...d, lines: [{ ...d.lines[0], at: 3 }, d.lines[1]] })), true)
+assert.equal(store.get().dirty, true)
+assert.equal(store.get().saveState, 'dirty')
+const edited = store.get().doc
+assert.equal(edited.lines[0].at, 3)
+assert.deepEqual(store.historyLength(), { past: 1, future: 0 })
+
+// 別インスタンスの読み込み（同じ key・force なし）は編集中の内容を上書きしない
+const res = store.load(docA, { force: false })
+assert.equal(res.loaded, false)
+assert.equal(store.get().doc.lines[0].at, 3, 'unsaved edit survives a second instance load')
+assert.equal(store.get().dirty, true)
+
+// 明示的な「開く」相当（force）は置き換えて履歴を消す
+assert.equal(store.load(docA, { force: true }).loaded, true)
+assert.equal(store.get().doc.lines[0].at, 2)
+assert.deepEqual(store.historyLength(), { past: 0, future: 0 })
+assert.equal(store.get().dirty, false)
+
+// mutate は同値なら no-op
+assert.equal(store.mutate((d) => d), false)
+assert.equal(store.mutate((d) => ({ ...d, lines: d.lines })), true) // 別オブジェクトは通る（呼び出し側で同値判定）
+store.load(docA, { force: true })
+
+// undo / redo
+store.mutate((d) => ({ ...d, lines: [{ ...d.lines[0], at: 5 }, d.lines[1]] }))
+store.mutate((d) => ({ ...d, lines: [{ ...d.lines[0], at: 6 }, d.lines[1]] }))
+assert.equal(store.get().doc.lines[0].at, 6)
+assert.equal(store.undo(), true)
+assert.equal(store.get().doc.lines[0].at, 5)
+assert.equal(store.undo(), true)
+assert.equal(store.get().doc.lines[0].at, 2)
+assert.equal(store.undo(), false)
+assert.equal(store.redo(), true)
+assert.equal(store.get().doc.lines[0].at, 5)
+assert.deepEqual(store.historyLength(), { past: 1, future: 1 })
+// 新しい編集で redo は消える
+store.mutate((d) => ({ ...d, lines: [{ ...d.lines[0], at: 7 }, d.lines[1]] }))
+assert.deepEqual(store.historyLength(), { past: 2, future: 0 })
+
+// ドラッグ中の一時反映は dirty も履歴も触らない。確定時に pushHistory + setDirty
+store.load(docA, { force: true })
+const dragStart = store.get().doc
+store.replaceDoc({ ...dragStart, lines: [{ ...dragStart.lines[0], at: 4 }, dragStart.lines[1]] })
+assert.equal(store.get().doc.lines[0].at, 4)
+assert.equal(store.get().dirty, false)
+assert.deepEqual(store.historyLength(), { past: 0, future: 0 })
+store.pushHistory(dragStart)
+store.setDirty()
+assert.deepEqual(store.historyLength(), { past: 1, future: 0 })
+assert.equal(store.get().dirty, true)
+assert.equal(store.undo(), true)
+assert.equal(store.get().doc.lines[0].at, 2, 'undo restores pre-drag doc')
+
+// 保存の状態遷移と二重保存の抑止（token ベース）
+store.load(docA, { force: true })
+store.mutate((d) => ({ ...d, lines: [{ ...d.lines[0], at: 3 }, d.lines[1]] }))
+const tok1 = store.beginSave()
+assert.ok(tok1 && tok1.doc === store.get().doc, 'beginSave returns a token holding the doc snapshot')
+assert.equal(store.get().saveState, 'saving')
+assert.equal(store.beginSave(), null, 'beginSave returns null while already saving')
+assert.equal(store.load(docA, { force: false }).loaded, false, 'load during save keeps doc')
+store.markSaveError('boom', tok1)
+assert.equal(store.get().saveState, 'error')
+assert.equal(store.get().saveErr, 'boom')
+assert.equal(store.get().dirty, true)
+assert.equal(store.isSaving(), false)
+const tok2 = store.beginSave()
+assert.ok(tok2)
+assert.equal(store.markSaved(tok2), true, 'unchanged doc => up to date')
+assert.equal(store.get().saveState, 'saved')
+assert.equal(store.get().dirty, false)
+assert.equal(store.get().saveErr, '')
+assert.equal(store.get().renderStale, true, 'saving marks the render stale')
+store.setRenderStale(false)
+assert.equal(store.get().renderStale, false)
+
+// 保存中に編集が入った場合: 古いスナップショットの保存完了で dirty を消さない（取りこぼし防止）
+store.load(docA, { force: true })
+store.mutate((d) => ({ ...d, lines: [{ ...d.lines[0], at: 3.5 }, d.lines[1]] }))
+const slowTok = store.beginSave()
+assert.ok(slowTok)
+assert.equal(slowTok.doc.lines[0].at, 3.5)
+// 保存の await 中に別の編集（保存対象は 3.5 のまま、store は 4 に進む）
+store.mutate((d) => ({ ...d, lines: [{ ...d.lines[0], at: 4 }, d.lines[1]] }))
+assert.equal(store.get().doc.lines[0].at, 4)
+assert.equal(store.get().dirty, true)
+assert.equal(store.get().saveState, 'saving', 'still saving; new edit keeps the saving state')
+// 遅延していた保存が「成功」で返る
+assert.equal(store.markSaved(slowTok), false, 'doc changed while saving => not up to date')
+assert.equal(store.get().dirty, true, 'dirty must survive a completion of a stale snapshot')
+assert.equal(store.get().saveState, 'dirty', 'back to dirty so the next save runs')
+assert.equal(store.get().doc.lines[0].at, 4, 'newer edit is kept')
+// 次の保存は最新 doc を送る
+const tokNext = store.beginSave()
+assert.equal(tokNext.doc.lines[0].at, 4, 'next save sends the latest doc, not the stale 3.5')
+assert.equal(store.markSaved(tokNext), true)
+assert.equal(store.get().dirty, false)
+assert.equal(store.get().saveState, 'saved')
+
+// 保存中に別の台本へ切り替わった場合: 古い保存の完了が新しい台本の状態を壊さない
+store.load(docA, { force: true })
+store.mutate((d) => ({ ...d, lines: [{ ...d.lines[0], at: 8 }, d.lines[1]] }))
+const oldGenTok = store.beginSave()
+assert.ok(oldGenTok)
+store.load(mkDoc('/other.json', [{ at: 0, text: 'o', dur: 1 }]), { force: false })
+assert.equal(store.get().docKey, '/other.json|/p|/m/v.mp4')
+assert.equal(store.get().dirty, false)
+assert.equal(store.markSaved(oldGenTok), true, 'stale completion from a previous document is ignored')
+assert.equal(store.get().dirty, false, 'newly loaded document is not marked dirty')
+assert.equal(store.get().saveState, 'saved')
+assert.equal(store.get().doc.lines[0].text, 'o')
+
+// 別の台本を開くと置き換わり、履歴もクリア
+store.load(mkDoc('/b.json', [{ at: 0, text: 'b', dur: 2 }]), { force: false })
+assert.equal(store.get().docKey, '/b.json|/p|/m/v.mp4')
+assert.equal(store.get().doc.lines.length, 1)
+assert.deepEqual(store.historyLength(), { past: 0, future: 0 })
+assert.ok(notified > 10)
+unsub()
+
+// ---- 自動保存タイマーの調停（1 本のタイマー・1 回の保存）
+const auto = T.createAutosave()
+const timers = []
+const fakeCtx = {
+  setTimeout(fn, ms) {
+    const t = { fn, ms, cleared: false }
+    timers.push(t)
+    return () => {
+      t.cleared = true
+    }
+  },
+}
+const calls = []
+const offA = auto.register((a) => {
+  calls.push(['A', a])
+  return Promise.resolve(true)
+})
+const offB = auto.register((a) => {
+  calls.push(['B', a])
+  return Promise.resolve(true)
+})
+assert.equal(auto.saverCount(), 2)
+auto.schedule(fakeCtx, 1000)
+assert.equal(timers.length, 1)
+assert.equal(timers[0].ms, 1000)
+auto.schedule(fakeCtx, 1000) // 2 回目は 1 回目をキャンセルして差し替え（デバウンス）
+assert.equal(timers.length, 2)
+assert.equal(timers[0].cleared, true)
+assert.equal(timers[1].cleared, false)
+assert.equal(calls.length, 0)
+timers[1].fn()
+assert.deepEqual(calls, [['B', true]], 'last registered instance performs the save, exactly once')
+// pane が閉じたら route 側が保存を引き継ぐ
+offB()
+auto.schedule(fakeCtx, 1000)
+timers[timers.length - 1].fn()
+assert.deepEqual(calls[calls.length - 1], ['A', true])
+offA()
+assert.equal(auto.saverCount(), 0)
+auto.schedule(fakeCtx, 1000)
+timers[timers.length - 1].fn()
+assert.equal(calls.length, 2, 'no saver => nothing runs')
+auto.schedule(fakeCtx, 1000)
+auto.clear()
+assert.equal(timers[timers.length - 1].cleared, true)
+
+console.log(JSON.stringify({ ok: true, lines: src.split('\n').length }))
+
+// ---- revision / external の状態管理（楽観ロックとバナー）
+const st2 = T.createDocStore()
+const docR = { ...mkDoc('/r.json', [{ id: 'L0001', at: 1, text: 'a' }]), revision: 4 }
+st2.load(docR, { force: true, revision: 4 })
+assert.equal(st2.get().revision, 4)
+assert.equal(st2.get().baseDoc, docR)
+const tokR = st2.beginSave()
+assert.equal(tokR.revision, 4, 'beginSave captures base revision')
+assert.equal(st2.markSaved(tokR, 5), true)
+assert.equal(st2.get().revision, 5, 'markSaved adopts the served revision')
+assert.equal(st2.get().baseDoc.lines[0].text, 'a')
+assert.equal(st2.get().external, null)
+st2.setExternal({ revision: 6, baseRevision: 5, reason: 'external_update' })
+assert.equal(st2.get().external.revision, 6)
+st2.clearExternal()
+assert.equal(st2.get().external, null)
+const remote = { ...mkDoc('/r.json', [{ id: 'L0001', at: 1, text: 'server' }]), revision: 6 }
+st2.absorbRemote(remote, remote, 6, false)
+assert.equal(st2.get().revision, 6)
+assert.equal(st2.get().dirty, false)
+assert.equal(st2.get().external, null)
+assert.equal(st2.get().baseDoc.lines[0].text, 'server')
+assert.equal(st2.get().doc.lines[0].text, 'server')

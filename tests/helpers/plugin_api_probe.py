@@ -1,0 +1,224 @@
+"""FastAPI TestClient probe for hermes-plugin/cutline/dashboard/plugin_api.py.
+
+Runs under an interpreter with fastapi + httpx (the project .venv has a broken pydantic,
+so tests/test_plugin_api.py launches this file with editor-venv's python instead).
+A stub upstream HTTP server stands in for the editor server.
+Exit code 0 only when every check passes; prints a JSON summary.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_DIR = ROOT / "hermes-plugin" / "cutline"
+sys.path.insert(0, str(PLUGIN_DIR / "dashboard"))
+
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import plugin_api  # noqa: E402
+
+CALLS: list[tuple] = []
+MEDIA_BYTES = b"0123456789" * 4
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        pass
+
+    def _json(self, code: int, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _bytes(self, code: int, data: bytes, ctype: str, extra: dict | None = None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):  # noqa: N802
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        CALLS.append(("GET", u.path, {k: v[0] for k, v in q.items()}))
+        if u.path == "/api/health":
+            return self._json(200, {"ok": True})
+        if u.path == "/api/projects":
+            return self._json(200, {"scripts": [{"path": "/x/a-script.json", "name": "a-script.json"}],
+                                    "media": [{"path": "/m/v.mp4", "name": "v.mp4"}]})
+        if u.path == "/api/project":
+            return self._json(200, {"script": {"meta": {}, "lines": []}, "video": {"path": "/m/v.mp4"},
+                                    "echo": {k: v[0] for k, v in q.items()},
+                                    "script_path": q["script_path"][0], "project_dir": q["project_dir"][0]})
+        if u.path == "/api/job/abc123":
+            return self._json(200, {"job_id": "abc123", "status": "ok", "out": "/o.mp4", "elapsed": 1.2, "tail": "done"})
+        if u.path == "/api/job/deadbeef":
+            return self._json(404, {"detail": "unknown job"})
+        if u.path == "/api/audio_files":
+            return self._json(200, {"files": [{"path": "/m/a.mp3", "name": "a.mp3"}]})
+        if u.path == "/media":
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                a, b = rng[6:].split("-")
+                start = int(a or 0)
+                end = int(b) if b else len(MEDIA_BYTES) - 1
+                chunk = MEDIA_BYTES[start:end + 1]
+                return self._bytes(206, chunk, "video/mp4",
+                                   {"Accept-Ranges": "bytes",
+                                    "Content-Range": f"bytes {start}-{end}/{len(MEDIA_BYTES)}"})
+            return self._bytes(200, MEDIA_BYTES, "video/mp4", {"Accept-Ranges": "bytes"})
+        if u.path == "/api/line_audio":
+            return self._bytes(200, b"RIFFwav", "audio/wav")
+        if u.path == "/api/bgm_audio":
+            return self._bytes(200, b"ID3mp3", "audio/mpeg")
+        if u.path == "/rendered":
+            return self._json(404, {"detail": "no output yet"})
+        return self._json(404, {"detail": "not found"})
+
+    def do_POST(self):  # noqa: N802
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        try:
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:
+            body = {}
+        CALLS.append(("POST", u.path, body))
+        if u.path == "/api/save":
+            return self._json(200, {"ok": True, "saved": body.get("script_path"), "lines": len(body.get("lines", []))})
+        if u.path == "/api/render":
+            return self._json(200, {"job_id": "abc123", "out": "/o.mp4", "log": "/l"})
+        return self._json(404, {"detail": "not found"})
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def main() -> int:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix="/api/plugins/cutline")
+    client = TestClient(app)
+    base = "/api/plugins/cutline"
+    plugin_api.EDITOR_BASE = f"http://127.0.0.1:{port}"
+
+    results: list[tuple[str, bool, str]] = []
+
+    def check(name: str, cond: bool, extra: str = "") -> None:
+        results.append((name, bool(cond), extra))
+
+    # --- info
+    r = client.get(f"{base}/info")
+    j = r.json()
+    check("info 200", r.status_code == 200, r.text[:200])
+    check("info reachable", j.get("reachable") is True and str(port) in j.get("editor_base", ""), str(j))
+    check("info media/shape", isinstance(j.get("media_base"), str) and isinstance(j.get("scratch_dir"), str), str(j))
+
+    # --- JSON proxy
+    r = client.get(f"{base}/projects")
+    check("projects proxy", r.status_code == 200 and r.json()["scripts"][0]["name"] == "a-script.json", r.text[:200])
+
+    script_path = "/x/my script.json"
+    r = client.get(f"{base}/project", params={"script_path": script_path, "project_dir": "/p/q", "source_video": "/m/v.mp4"})
+    j = r.json()
+    check("project query forwarded", r.status_code == 200 and j["echo"]["script_path"] == script_path and j["echo"]["project_dir"] == "/p/q", r.text[:300])
+
+    # --- render_stale（台本が render.mp4 より新しいか）: 実ファイルの mtime で判定
+    import tempfile
+    import time
+
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "s.json"
+        sp.write_text("{}", encoding="utf-8")
+        r = client.get(f"{base}/project", params={"script_path": str(sp), "project_dir": td, "source_video": "/m/v.mp4"})
+        check("stale: render.mp4 無し -> True", r.json().get("render_stale") is True, r.text[:200])
+        out = Path(td) / "render.mp4"
+        out.write_bytes(b"x")
+        os_utime = time.time() - 100
+        import os
+
+        os.utime(sp, (os_utime, os_utime))  # 台本を古くする
+        r = client.get(f"{base}/project", params={"script_path": str(sp), "project_dir": td, "source_video": "/m/v.mp4"})
+        check("stale: 台本が古い -> False", r.json().get("render_stale") is False, r.text[:200])
+        os.utime(out, (os_utime - 50, os_utime - 50))  # render をさらに古く
+        r = client.get(f"{base}/project", params={"script_path": str(sp), "project_dir": td, "source_video": "/m/v.mp4"})
+        check("stale: render が古い -> True", r.json().get("render_stale") is True, r.text[:200])
+    r = client.get(f"{base}/project", params={"script_path": "/nonexistent/s.json", "project_dir": "/nonexistent", "source_video": "/m/v.mp4"})
+    check("stale: 判定不能 -> False", r.status_code == 200 and r.json().get("render_stale") is False, r.text[:200])
+
+    r = client.post(f"{base}/save", json={"script_path": "/s.json", "project_dir": "/p", "source_video": "/v",
+                                          "meta": {"audio": {"voice_db": 3}}, "lines": [{"at": 1, "text": "a"}]})
+    check("save proxied", r.status_code == 200 and r.json()["saved"] == "/s.json" and r.json()["lines"] == 1, r.text[:200])
+    check("save body reached upstream", any(c[0] == "POST" and c[1] == "/api/save" and c[2]["meta"]["audio"]["voice_db"] == 3 for c in CALLS))
+
+    r = client.post(f"{base}/render", json={"script_path": "/s.json", "mix_only": True})
+    check("render proxied", r.status_code == 200 and r.json()["job_id"] == "abc123", r.text[:200])
+
+    r = client.get(f"{base}/job/abc123")
+    check("job ok", r.status_code == 200 and r.json()["status"] == "ok", r.text[:200])
+    n_before = len(CALLS)
+    r = client.get(f"{base}/job/..%2Fetc")
+    check("job bad id 400", r.status_code in (400, 404) and len(CALLS) == n_before, r.text[:200])
+    r = client.get(f"{base}/job/deadbeef")
+    check("job upstream 404 -> 404 editor_error", r.status_code == 404 and r.json()["error"] == "editor_error", r.text[:200])
+
+    r = client.get(f"{base}/audio_files")
+    check("audio_files proxied", r.status_code == 200 and r.json()["files"][0]["name"] == "a.mp3", r.text[:200])
+
+    r = client.post(f"{base}/save", content=b"{not json", headers={"Content-Type": "application/json"})
+    check("save bad json 400", r.status_code == 400 and r.json()["error"] == "bad_request", r.text[:200])
+
+    # --- binary streaming
+    r = client.get(f"{base}/media", params={"path": "/m/v.mp4"})
+    check("media 200 stream", r.status_code == 200 and r.content == MEDIA_BYTES and r.headers.get("content-type", "").startswith("video/mp4"),
+          f"{r.status_code} {r.headers.get('content-type')}")
+    r = client.get(f"{base}/media", params={"path": "/m/v.mp4"}, headers={"Range": "bytes=4-9"})
+    check("media range 206", r.status_code == 206 and r.content == MEDIA_BYTES[4:10]
+          and r.headers.get("content-range") == f"bytes 4-9/{len(MEDIA_BYTES)}" and r.headers.get("accept-ranges") == "bytes",
+          f"{r.status_code} {dict(r.headers)}")
+    r = client.get(f"{base}/line_audio", params={"project_dir": "/p", "index": 3})
+    check("line_audio stream", r.status_code == 200 and r.content == b"RIFFwav" and r.headers.get("content-type", "").startswith("audio/wav"), r.text[:100])
+    r = client.get(f"{base}/bgm_audio", params={"path": "/m/a.mp3"})
+    check("bgm_audio stream", r.status_code == 200 and r.content == b"ID3mp3" and r.headers.get("content-type", "").startswith("audio/mpeg"), r.text[:100])
+    r = client.get(f"{base}/rendered", params={"path": "/o.mp4"})
+    check("rendered 404 passthrough", r.status_code == 404 and r.json()["error"] == "editor_error", r.text[:200])
+
+    # --- editor down
+    plugin_api.EDITOR_BASE = f"http://127.0.0.1:{free_port()}"
+    r = client.get(f"{base}/projects")
+    j = r.json()
+    check("down -> 503 JSON", r.status_code == 503 and j.get("error") == "editor_unreachable" and "editor_base" in j and "message" in j, r.text[:300])
+    r = client.get(f"{base}/info")
+    check("info down reachable=false", r.status_code == 200 and r.json().get("reachable") is False, r.text[:200])
+    r = client.get(f"{base}/media", params={"path": "/m/v.mp4"})
+    check("media down -> 503 JSON", r.status_code == 503 and r.json().get("error") == "editor_unreachable", r.text[:200])
+
+    srv.shutdown()
+    failed = [n for n, ok, _ in results if not ok]
+    print(json.dumps({"ok": not failed, "passed": len(results) - len(failed), "total": len(results),
+                      "failed": failed, "detail": [{"name": n, "extra": e} for n, ok, e in results if not ok]},
+                     ensure_ascii=False))
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+.venv/
+editor-venv/
+.env
+credentials*.json
+token*.json
+*.uploaded.json
+*.history.jsonl
+*.bak-*.json
+*.save.lock
+*.tmp-*
