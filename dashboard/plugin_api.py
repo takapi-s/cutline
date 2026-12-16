@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -480,6 +480,73 @@ async def job(job_id: str) -> JSONResponse:
 @router.get("/audio_files")
 async def audio_files() -> JSONResponse:
     return await _proxy_json("GET", "/api/audio_files")
+
+
+# ---------------------------------------------------------------- TTS（音声プロバイダ・声設定）
+
+
+@router.get("/tts/providers")
+async def tts_providers() -> JSONResponse:
+    return await _proxy_json("GET", "/api/tts/providers")
+
+
+@router.post("/tts/providers")
+async def tts_providers_save(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=400, content={"error": "bad_request", "detail": str(exc)[:200]})
+    return await _proxy_json("POST", "/api/tts/providers", body=body)
+
+
+@router.post("/tts/test")
+async def tts_test(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=400, content={"error": "bad_request", "detail": str(exc)[:200]})
+    return await _proxy_json("POST", "/api/tts/test", body=body)
+
+
+@router.get("/tts/voices")
+async def tts_voices(
+    providerId: str = Query(...),
+    kind: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key_env: str | None = None,
+) -> JSONResponse:
+    params = {"providerId": providerId}
+    for k, v in (("kind", kind), ("base_url", base_url), ("model", model), ("api_key_env", api_key_env)):
+        if v is not None:
+            params[k] = v
+    return await _proxy_json("GET", "/api/tts/voices", params=params)
+
+
+@router.post("/tts/preview")
+async def tts_preview(request: Request, format: str = Query("json")) -> Any:
+    """試聴合成。既定（format=json）は {ok, mime, audio_base64} を JSON で返す（UI 用）。
+    format=audio は WAV バイナリをそのまま中継する。"""
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=400, content={"error": "bad_request", "detail": str(exc)[:200]})
+    if format == "audio":
+        if (err := await _ready()) is not None:
+            return err
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                resp = await client.post(f"{EDITOR_BASE}/api/tts/preview", json=body)
+        except httpx.HTTPError as exc:
+            return _down(exc)
+        if resp.status_code >= 400:
+            try:
+                payload = resp.json()
+            except Exception:  # noqa: BLE001
+                payload = resp.text[:300]
+            return _upstream_error(resp.status_code, payload)
+        return Response(content=resp.content, media_type=resp.headers.get("content-type", "audio/wav"))
+    return await _proxy_json("POST", "/api/tts/preview", params={"format": "json"}, body=body)
 
 
 # ---------------------------------------------------------------- binary proxy

@@ -116,6 +116,16 @@ const historyEntries = []
 const projectCalls = []
 const extraScripts = []
 const newScriptCalls = []
+const ttsTestCalls = []
+const ttsSaveCalls = []
+const ttsPreviewCalls = []
+let ttsRevision = 3
+let ttsProviders = [
+  { id: 'irodori-openai', kind: 'irodori-openai', name: 'Irodori-TTS', base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', api_key_env: '', api_key_env_set: false, enabled: true, configured: true, coming_soon: false, updated_at: '2026-12-16T00:00:00Z' },
+  { id: 'qwen3tts', kind: 'qwen3tts', name: 'Qwen3-TTS（ローカル）', base_url: 'http://127.0.0.1:8140/v1/tts', model: '', api_key_env: '', api_key_env_set: false, enabled: true, configured: true, coming_soon: false, updated_at: '2026-12-16T00:00:00Z' },
+  { id: 'openai', kind: 'openai', name: 'OpenAI互換カスタム', base_url: 'http://127.0.0.1:8000/v1', model: 'tts-1', api_key_env: '', api_key_env_set: false, enabled: false, configured: false, coming_soon: false, updated_at: '' },
+  { id: 'voicevox', kind: 'voicevox', name: 'VOICEVOX', base_url: '', model: '', api_key_env: '', api_key_env_set: false, enabled: false, configured: false, coming_soon: true, updated_at: '' },
+]
 const EXISTING_SCRIPTS = new Set(['taken'])
 const QUERIES = {
   '/info': () => ({
@@ -174,7 +184,7 @@ function fakeRest(pathname, opts = {}) {
       script_path: spq.get('script_path') || '/data/scripts/first-script.json',
       script: {
         meta: {
-          voice: 'Ono_Anna',
+          ...(String(spq.get('script_path') || '').includes('new-demo') ? {} : { voice: 'Ono_Anna' }),
           subtitle: { size: 46, color: '#FFFFFF' },
           audio: {
             voice_db: 0,
@@ -253,6 +263,67 @@ function fakeRest(pathname, opts = {}) {
   }
   if (pathname.startsWith('/job/')) {
     return Promise.resolve({ job_id: 'abc123', status: 'ok', out: '/data/projects/first-render/render.mp4', elapsed: 1.2, tail: 'done' })
+  }
+  if (pathname.startsWith('/tts/providers')) {
+    if ((opts && opts.method) === 'POST') {
+      const b = (opts && opts.body) || {}
+      ttsSaveCalls.push(JSON.parse(JSON.stringify(b)))
+      const p = b.provider || b
+      const idx = ttsProviders.findIndex((x) => x.id === p.id)
+      if (idx < 0) return Promise.resolve({ ok: false, message: '不明なプロバイダIDです' })
+      if (p.id === 'voicevox') return Promise.resolve({ ok: false, message: 'VOICEVOX は今後対応予定です' })
+      if (/bad|invalid/.test(String(p.base_url || '')) && !/^https?:\/\//.test(String(p.base_url || ''))) {
+        return Promise.resolve({ ok: false, message: 'ベースURLは http:// または https:// で始まる URL を指定してください' })
+      }
+      ttsRevision += 1
+      ttsProviders = ttsProviders.map((x) => x.id === p.id ? {
+        ...x, ...p, configured: true, coming_soon: false, api_key_env_set: Boolean(p.api_key_env),
+        updated_at: '2026-12-16T01:00:00Z',
+      } : x)
+      return Promise.resolve({ ok: true, schema: 1, revision: ttsRevision, providers: ttsProviders.map((x) => ({ ...x })) })
+    }
+    return Promise.resolve({ ok: true, schema: 1, revision: ttsRevision, providers: ttsProviders.map((x) => ({ ...x })) })
+  }
+  if (pathname.startsWith('/tts/voices')) {
+    const p = new URL('http://x' + pathname).searchParams.get('providerId')
+    if (p === 'irodori-openai') {
+      return Promise.resolve({ ok: true, supported: true, providerId: p, voices: [
+        { id: 'calm-low-f', name: '落ち着いた低めの女性' }, { id: 'bright-m', name: '明るい男性' },
+      ] })
+    }
+    return Promise.resolve({ ok: true, supported: false, providerId: p, voices: [] })
+  }
+  if (pathname.startsWith('/tts/test')) {
+    const b = (opts && opts.body) || {}
+    ttsTestCalls.push(JSON.parse(JSON.stringify(b)))
+    const p = b.provider || b
+    const url = String(p.base_url || '')
+    if (url.includes('unauth')) {
+      return Promise.resolve({ ok: false, state: 'unauthorized', http_status: 401, message: '認証に失敗しました。環境変数名とサーバー側のキーを確認してください' })
+    }
+    if (url.includes('err500')) {
+      return Promise.resolve({ ok: false, state: 'server_error', http_status: 503, message: 'サーバーエラー (HTTP 503)' })
+    }
+    if (url.includes('timeout')) {
+      return Promise.resolve({ ok: false, state: 'timeout', message: '接続がタイムアウトしました' })
+    }
+    if (url.includes('bad') || url.includes('unreachable')) {
+      return Promise.resolve({ ok: false, state: 'unreachable', message: '接続できません。URLとサーバーの起動状態を確認してください' })
+    }
+    if (!/^https?:\/\//.test(url)) {
+      return Promise.resolve({ ok: false, state: 'invalid_config', message: 'ベースURLは http:// または https:// で始まる URL を指定してください' })
+    }
+    return Promise.resolve({ ok: true, state: 'ok', http_status: 200, message: '接続OK・合成未確認' })
+  }
+  if (pathname.startsWith('/tts/preview')) {
+    const b = (opts && opts.body) || {}
+    ttsPreviewCalls.push(JSON.parse(JSON.stringify(b)))
+    const t = b.tts || {}
+    if (String(t.voice || '') === 'bad' || (t.voice_mode === 'caption' && !String(t.voice_caption || '').trim())) {
+      return Promise.resolve({ ok: false, state: 'invalid_config', message: t.voice_mode === 'caption' ? '声の特徴を文章で入力してください' : '声IDを入力してください' })
+    }
+    // 合成中表示（試聴を合成中…）を観察できるようわずかに遅らせる
+    return new Promise((resolve) => setTimeout(() => resolve({ ok: true, mime: 'audio/wav', audio_base64: 'UklGRg==', bytes: 6 }), 25))
   }
   return Promise.reject(new Error('unexpected rest: ' + pathname))
 }
@@ -348,7 +419,7 @@ const sdkStub = {
   SIDEBAR_NAV_AREA: 'sidebar.nav',
   STATUSBAR_AREAS: { left: 'statusBar.left', right: 'statusBar.right' },
   Button: (p) =>
-    React.createElement('button', { type: 'button', disabled: p.disabled, title: p.title, onClick: p.onClick, className: p.className }, p.children),
+    React.createElement('button', { type: 'button', disabled: p.disabled, title: p.title, onClick: p.onClick, className: p.className, 'data-provider': p['data-provider'], 'data-template': p['data-template'], 'aria-label': p['aria-label'], 'aria-expanded': p['aria-expanded'] }, p.children),
   Input: (p) =>
     React.createElement('input', {
       type: p.type || 'text',
@@ -360,6 +431,8 @@ const sdkStub = {
       min: p.min,
       max: p.max,
       className: p.className,
+      'aria-label': p['aria-label'],
+      'data-ce-field': p['data-ce-field'],
     }),
   Textarea: (p) =>
     React.createElement('textarea', { value: p.value === undefined ? '' : p.value, onChange: p.onChange, placeholder: p.placeholder, className: p.className }),
@@ -1341,6 +1414,316 @@ async function waitLoaded() {
   const pcSaved = projectCalls.find((c) => c.script_path === '/data/scripts/new-demo-script.json')
   assert.ok(pcSaved && pcSaved.source_video === '/mnt/third.mp4', 'then opens the new draft: ' + JSON.stringify(projectCalls))
   await waitLoaded()
+}
+
+/* ---- 音声（TTS）ビュー: 声チップ・この台本で使う声・プロバイダ管理・接続テスト/試聴 ---- */
+{
+  const ttsWide = !(FAKE.length === 2 && FAKE[0] > 0 && FAKE[0] < 760)
+  const ttsViewEl = () => rootEl.querySelector('.ce-tts')
+  const ttsBtn = (label, scope) => {
+    const rootScope = scope || ttsViewEl() || rootEl
+    return Array.from(rootScope.querySelectorAll('button')).find((b) => b.textContent.includes(label))
+  }
+  const ttsField = (label) => Array.from((ttsViewEl() || rootEl).querySelectorAll('.ce-tts-field')).find((el) => {
+    const l = el.querySelector('.ce-lbl')
+    return l && l.textContent.includes(label)
+  })
+  const ttsInput = (label) => {
+    const f = ttsField(label)
+    return f ? f.querySelector('input') : null
+  }
+  const ttsOption = (label, value) => {
+    const f = ttsField(label)
+    return f ? Array.from(f.querySelectorAll('.stub-option')).find((o) => o.getAttribute('data-value') === value) : null
+  }
+  const ensureList = async () => {
+    if (ttsWide) return
+    if (rootEl.querySelector('.ce-tts-stepbar') && !rootEl.querySelector('.ce-tts-detailpane')) return
+    if (rootEl.querySelector('.ce-tts-listpane')) {
+      await click(ttsBtn('プロバイダを管理 →'))
+      await flush(30)
+      return
+    }
+    const back = rootEl.querySelector('.ce-tts-stepbar button')
+    await click(back)
+    await flush(30)
+    const discard = Array.from(rootEl.querySelectorAll('.ce-tts-confirm button')).find((b) => b.textContent.includes('破棄して戻る'))
+    if (discard) {
+      await click(discard)
+      await flush(30)
+    }
+  }
+  const ensureDetail = async (pid) => {
+    if (ttsWide) {
+      const item = rootEl.querySelector(`.ce-tts-item[data-provider="${pid}"]`)
+      assert.ok(item, 'provider item ' + pid)
+      await click(item)
+      await flush(30)
+      return
+    }
+    if (!rootEl.querySelector('.ce-tts-listpane')) {
+      if (rootEl.querySelector('.ce-tts-detailpane')) {
+        await click(rootEl.querySelector('.ce-tts-stepbar button'))
+        await flush(30)
+      } else {
+        await click(ttsBtn('プロバイダを管理 →'))
+        await flush(30)
+      }
+    }
+    const item = rootEl.querySelector(`.ce-tts-item[data-provider="${pid}"]`)
+    assert.ok(item, 'provider item narrow ' + pid)
+    await click(item)
+    await flush(30)
+  }
+  const topBackBtn = () => {
+    const scope = ttsViewEl()
+    return scope ? Array.from(scope.querySelectorAll('.ce-tts-head button')).find((b) => b.textContent.includes('戻る')) : null
+  }
+
+  // 1) ヘッダーの声チップ（未設定）
+  const chip = rootEl.querySelector('.ce-voicechip')
+  assert.ok(chip && chip.textContent.includes('声:'), 'voice chip in header: ' + (chip && chip.textContent))
+  assert.ok(chip.textContent.includes('声: 未設定'), 'initially unset: ' + chip.textContent)
+  await click(chip)
+  await flush(60)
+  assert.ok(ttsViewEl(), 'TTS view opens')
+  assert.ok(ttsViewEl().textContent.includes('音声（TTS）'), 'TTS view heading')
+  assert.ok(ttsViewEl().textContent.includes('音声が未設定です'), 'initial note 音声が未設定です')
+  assert.ok(ttsViewEl().textContent.includes('この台本で使う声'), 'section: この台本で使う声')
+  if (ttsWide) {
+    assert.ok(rootEl.querySelector('.ce-tts-grid.is-wide'), 'wide: 2-column provider grid')
+    assert.ok(ttsViewEl().textContent.includes('プロバイダを管理'), 'wide: provider management section')
+  } else {
+    assert.equal(rootEl.querySelector('.ce-tts-grid.is-wide'), null, 'narrow: single column step screen')
+    assert.ok(ttsBtn('プロバイダを管理 →'), 'narrow: step button to provider list')
+  }
+
+  // 2) 声の指定: 文章で指定（キャプション）
+  for (let i = 0; i < 15; i++) {
+    await flush(20)
+    if (ttsOption('声の指定', 'caption')) break
+  }
+  const optCap = ttsOption('声の指定', 'caption')
+  assert.ok(optCap, 'voice mode option: caption')
+  await click(optCap)
+  await flush(30)
+  assert.ok(ttsInput('声の特徴'), 'caption input appears')
+  assert.ok(ttsInput('話し方'), 'style_caption input appears')
+  assert.ok(ttsInput('速度'), 'speed input appears')
+  await setInput(ttsInput('声の特徴'), '落ち着いた低めの女性')
+  await setInput(ttsInput('話し方'), '少しゆっくり')
+  await setInput(ttsInput('速度'), '1.1')
+  await flush(30)
+
+  // 試聴: クリックするまで合成・再生しない
+  assert.equal(ttsPreviewCalls.length, 0, 'no preview before clicking 試聴')
+  await click(ttsBtn('試聴'))
+  await flush(10)
+  assert.ok(ttsViewEl().textContent.includes('試聴を合成中…'), 'loading text 試聴を合成中…')
+  for (let i = 0; i < 15; i++) {
+    await flush(20)
+    if (ttsBtn('試聴を再生')) break
+  }
+  assert.equal(ttsPreviewCalls.length, 1, 'preview called once')
+  const pvBody = ttsPreviewCalls[0]
+  assert.equal(pvBody.provider.id, 'irodori-openai', 'preview uses selected provider config')
+  assert.equal(pvBody.provider.base_url, 'http://127.0.0.1:8088')
+  assert.equal(pvBody.tts.providerId, 'irodori-openai')
+  assert.equal(pvBody.tts.voice_mode, 'caption')
+  assert.equal(pvBody.tts.voice, 'none', 'caption mode sends voice none')
+  assert.equal(pvBody.tts.voice_caption, '落ち着いた低めの女性')
+  assert.equal(pvBody.tts.style_caption, '少しゆっくり')
+  assert.equal(pvBody.tts.speed, 1.1)
+  assert.ok(!('text' in pvBody) && !('input' in pvBody), 'script text is never sent for preview')
+  const audioEl = () => rootEl.querySelector('audio[data-ce-tts-audio="voice"]')
+  assert.ok(audioEl() && String(audioEl().src).startsWith('data:audio/wav;base64,'), 'preview audio data URL')
+  await click(ttsBtn('試聴を再生'))
+  await flush(20)
+  assert.equal(audioEl().dataset.played, '1', 'play only after explicit 試聴を再生')
+  assert.ok(ttsBtn('停止'), 'playing shows 停止')
+  assert.ok(ttsViewEl().textContent.includes('再生中'), 'playing label 再生中')
+  await click(ttsBtn('停止'))
+  await flush(20)
+  assert.equal(audioEl().dataset.paused, '1', '停止 pauses playback')
+
+  // 入力変更で古いテスト結果を「未確認」に戻す（プレビューは初期状態へ）
+  await setInput(ttsInput('話し方'), '少しゆっくり2')
+  await flush(20)
+  assert.ok(ttsBtn('試聴'), 'input change resets preview to idle')
+  assert.equal(audioEl(), null, 'stale preview audio dropped')
+  // ローカル検証: 文章が空ならリクエストせずメッセージ
+  await setInput(ttsInput('声の特徴'), '')
+  await flush(20)
+  const callsBefore = ttsPreviewCalls.length
+  await click(ttsBtn('試聴'))
+  await flush(30)
+  assert.equal(ttsPreviewCalls.length, callsBefore, 'local validation prevents /tts/preview request')
+  assert.ok(ttsViewEl().textContent.includes('声の特徴を文章で入力してください'), 'validation message shown')
+
+  // 声を入力し直して「この台本で使う」
+  await setInput(ttsInput('声の特徴'), '落ち着いた低めの女性')
+  await flush(20)
+  await setInput(ttsInput('話し方'), '少しゆっくり')
+  await flush(20)
+  await click(ttsBtn('この台本で使う'))
+  await flush(30)
+  assert.ok(ttsViewEl().textContent.includes('適用しました'), 'apply message')
+  await click(topBackBtn())
+  await flush(30)
+  assert.equal(rootEl.querySelector('.ce-tts'), null, 'TTS view closes')
+  assert.ok(rootEl.querySelector('.ce-voicechip').textContent.includes('声: Irodori-TTS / 落ち着いた低めの女性'),
+    'chip updates after apply: ' + rootEl.querySelector('.ce-voicechip').textContent)
+
+  // 台本への保存は通常の保存操作（設定を保存とは別）
+  await click(buttonIn(rootEl, '保存'))
+  for (let i = 0; i < 25; i++) {
+    await flush(20)
+    if (savedPayloads.length && savedPayloads[savedPayloads.length - 1].meta && savedPayloads[savedPayloads.length - 1].meta.tts) break
+  }
+  const savedLast = savedPayloads[savedPayloads.length - 1]
+  assert.ok(savedLast.meta && savedLast.meta.tts, 'save payload includes meta.tts')
+  assert.deepEqual(savedLast.meta.tts, {
+    providerId: 'irodori-openai',
+    model: 'irodori-tts',
+    voice_mode: 'caption',
+    voice: 'none',
+    voice_caption: '落ち着いた低めの女性',
+    style_caption: '少しゆっくり',
+    speed: 1.1,
+  }, 'meta.tts schema: ' + JSON.stringify(savedLast.meta.tts))
+
+  // 3) 再オープン: 保存した声が復元される / プロバイダ一覧の状態表示
+  await click(rootEl.querySelector('.ce-voicechip'))
+  await flush(60)
+  assert.ok(ttsInput('声の特徴') && ttsInput('声の特徴').value === '落ち着いた低めの女性', 'reopened voice caption restored')
+  for (let i = 0; i < 20; i++) {
+    await flush(20)
+    if (rootEl.querySelector('.ce-tts-item')) break
+  }
+  await ensureList()
+  const itemIro = rootEl.querySelector('.ce-tts-item[data-provider="irodori-openai"]')
+  assert.ok(itemIro.textContent.includes('Irodori-TTS'), 'provider name listed')
+  assert.ok(itemIro.textContent.includes('使用中'), 'list shows 使用中: ' + itemIro.textContent)
+  assert.ok(itemIro.querySelector('.codicon-check'), 'check icon for 使用中 (not color alone)')
+  assert.ok(itemIro.querySelector('.ce-tts-dot'), 'status dot present')
+  const itemVV = rootEl.querySelector('.ce-tts-item[data-provider="voicevox"]')
+  assert.ok(itemVV && itemVV.disabled && itemVV.textContent.includes('今後対応予定'), 'voicevox disabled / 今後対応予定')
+  const addBtn = ttsBtn('＋ 音声プロバイダを追加')
+  assert.ok(addBtn, 'add provider button')
+  await click(addBtn)
+  await flush(20)
+  const tplVV = rootEl.querySelector('.ce-tts-template[data-template="voicevox"]')
+  const tplOpen = rootEl.querySelector('.ce-tts-template[data-template="openai"]')
+  assert.ok(tplVV && tplVV.disabled, 'VOICEVOX template disabled')
+  assert.ok(tplOpen, 'OpenAI-compatible template available')
+
+  // 4) 詳細: 保存前の入力でも接続テスト・試聴できる／入力変更で未確認へ
+  await ensureDetail('irodori-openai')
+  await flush(40)
+  const detailBaseInput = ttsInput('ベースURL')
+  assert.ok(detailBaseInput, 'detail base URL field')
+  assert.equal(detailBaseInput.value, 'http://127.0.0.1:8088', 'detail shows saved base_url')
+  assert.ok(ttsViewEl().textContent.includes('127.0.0.1 は Cutline のバックエンドが動くマシン'), 'loopback note')
+  const nameInput = ttsInput('表示名')
+  await setInput(nameInput, 'My Irodori')
+  await flush(20)
+  const detailPane = () => rootEl.querySelector('.ce-tts-detailpane')
+  const testBtn = () => ttsBtn('接続テスト', detailPane())
+  const testCallsBefore = ttsTestCalls.length
+  await click(testBtn())
+  await flush(40)
+  assert.equal(ttsTestCalls.length, testCallsBefore + 1, 'test called with unsaved input')
+  assert.equal(ttsTestCalls[ttsTestCalls.length - 1].provider.name, 'My Irodori', 'unsaved name included in /tts/test')
+  assert.ok(ttsViewEl().textContent.includes('接続OK・合成未確認'), 'test ok message 接続OK・合成未確認')
+  await setInput(nameInput, 'My Irodori 2')
+  await flush(20)
+  const testStatus = rootEl.querySelector('[data-ce-tts-test]')
+  assert.ok(testStatus && testStatus.textContent.includes('未確認'), 'input change resets test status to 未確認')
+  for (const [baseUrl, expectText] of [
+    ['http://127.0.0.1:1/unauth', '認証に失敗しました。環境変数名とサーバー側のキーを確認してください'],
+    ['http://127.0.0.1:1/timeout', '接続がタイムアウトしました'],
+    ['http://127.0.0.1:1/err500', 'サーバーエラー (HTTP 503)'],
+    ['http://bad', '接続できません。URLとサーバーの起動状態を確認してください'],
+  ]) {
+    await setInput(detailBaseInput, baseUrl)
+    await flush(20)
+    await click(testBtn())
+    await flush(40)
+    assert.ok(ttsViewEl().textContent.includes(expectText), 'test message for ' + baseUrl + ': ' + expectText)
+  }
+  await setInput(detailBaseInput, 'http://127.0.0.1:8088')
+  await flush(20)
+  // 詳細の試聴（保存前の入力）
+  const detailPrevBefore = ttsPreviewCalls.length
+  await click(ttsBtn('試聴', detailPane()))
+  await flush(40)
+  assert.equal(ttsPreviewCalls.length, detailPrevBefore + 1, 'detail preview calls /tts/preview')
+  const dpBody = ttsPreviewCalls[ttsPreviewCalls.length - 1]
+  assert.equal(dpBody.provider.id, 'irodori-openai')
+  assert.ok(dpBody.tts && dpBody.tts.voice_mode, 'detail preview sends probe voice meta')
+  for (let i = 0; i < 15; i++) {
+    await flush(20)
+    if (ttsBtn('試聴を再生', detailPane())) break
+  }
+  assert.ok(rootEl.querySelector('audio[data-ce-tts-audio="detail"]'), 'detail preview audio rendered')
+
+  // 設定を保存（この台本で使うとは別操作）
+  const saveCallsBefore = ttsSaveCalls.length
+  const revBefore = ttsRevision
+  await click(ttsBtn('設定を保存', detailPane()))
+  await flush(50)
+  assert.equal(ttsSaveCalls.length, saveCallsBefore + 1, '設定を保存 saves provider')
+  assert.equal(ttsSaveCalls[ttsSaveCalls.length - 1].provider.name, 'My Irodori 2', 'unsaved detail input saved')
+  assert.equal(ttsRevision, revBefore + 1, 'settings revision incremented')
+  assert.ok(ttsViewEl().textContent.includes('設定を保存しました'), 'save confirmation shown')
+
+  // 狭幅: 詳細から未保存のまま戻るときだけ確認（破棄で未保存入力が消える）
+  if (!ttsWide) {
+    await setInput(ttsInput('表示名'), 'Unsaved Edit')
+    await flush(20)
+    const backBtn = rootEl.querySelector('.ce-tts-stepbar button')
+    assert.ok(backBtn && backBtn.textContent.includes('プロバイダ一覧'), 'narrow detail back button')
+    await click(backBtn)
+    await flush(20)
+    assert.ok(rootEl.querySelector('.ce-tts-confirm'), 'narrow back confirm shown for unsaved input')
+    await click(ttsBtn('編集を続ける'))
+    await flush(20)
+    assert.equal(rootEl.querySelector('.ce-tts-confirm'), null, 'keep editing dismisses confirm')
+    await click(rootEl.querySelector('.ce-tts-stepbar button'))
+    await flush(20)
+    assert.ok(rootEl.querySelector('.ce-tts-confirm'), 'confirm appears again')
+    await click(ttsBtn('破棄して戻る'))
+    await flush(30)
+    assert.equal(rootEl.querySelector('.ce-tts-detailpane'), null, 'narrow returns to provider list')
+    assert.ok(rootEl.querySelector('.ce-tts-listpane'), 'narrow provider list screen')
+  }
+
+  // テンプレートから新しいプロバイダを追加（未保存の詳細フォーム）
+  await ensureList()
+  await click(ttsBtn('＋ 音声プロバイダを追加'))
+  await flush(20)
+  await click(rootEl.querySelector('.ce-tts-template[data-template="openai"]'))
+  await flush(40)
+  assert.equal(rootEl.querySelectorAll('.ce-tts-detailpane').length, 1, 'template opens detail')
+  assert.ok(rootEl.querySelector('.ce-tts-detailpane').textContent.includes('OpenAI互換カスタム'), 'openai template detail shown')
+  assert.ok(ttsViewEl().textContent.includes('未設定'), 'new template marked 未設定')
+
+  // ビューを閉じる（狭幅は detail → list → use → close と戻る）
+  for (let i = 0; i < 5 && rootEl.querySelector('.ce-tts'); i++) {
+    await click(topBackBtn())
+    await flush(30)
+    const discard = Array.from(rootEl.querySelectorAll('.ce-tts-confirm button')).find((b) => b.textContent.includes('破棄して戻る'))
+    if (discard) {
+      await click(discard)
+      await flush(30)
+    }
+  }
+  assert.equal(rootEl.querySelector('.ce-tts'), null, 'TTS view closed at end')
+
+  // 狭幅でも横スクロールしないための CSS（幅 100%・min-width 0・760px 以上で 240px+詳細の 2 カラム）
+  const cssText = document.head.querySelector('style').textContent
+  assert.ok(cssText.includes('.ce-tts-grid.is-wide{display:grid;grid-template-columns:240px minmax(0,1fr)'), 'wide 240px + detail grid CSS')
+  assert.ok(cssText.includes('.ce-tts-input,.ce-tts .stub-input,.ce-tts-sel{width:100%;min-width:0;max-width:100%'), 'inputs max-width 100% CSS')
 }
 
 const finalClips = clipEls().length

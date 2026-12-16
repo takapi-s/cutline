@@ -28,8 +28,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -46,6 +46,7 @@ except ImportError:  # `python server/app.py` / spec ロード時は server/ が
     import project_files
 
 import audio_settings
+import tts as tts_registry
 
 
 def _env_paths(name: str) -> list[Path]:
@@ -487,6 +488,15 @@ def _prepare_meta(raw_meta, source_video, project_dir) -> dict:
     if "audio" in meta:
         meta["audio"] = audio_settings.normalize_audio(meta.get("audio"))
         _check_bgm(meta["audio"]["bgm"]["path"])
+    if "tts" in meta:
+        try:
+            clean = tts_registry.sanitize_tts_meta(meta.get("tts"))
+        except ValueError as exc:
+            raise HTTPException(400, f"meta.tts: {exc}") from None
+        if clean is None:
+            meta.pop("tts", None)
+        else:
+            meta["tts"] = clean
     return meta
 
 
@@ -711,6 +721,100 @@ def replace_block(payload: ReplaceBlockPayload):
         return meta, merged, info
 
     return _commit_script(sp, {}, [], payload.base_revision, payload.by or "human", transform=transform)
+
+
+# ---------------------------------------------------------------- TTS（音声プロバイダ・声設定）
+
+
+def _tts_provider_for_request(payload: dict) -> dict:
+    """preview/test 用に、リクエストの未保存プロバイダ（または保存済み/テンプレート）を解決する。"""
+    raw_p = payload.get("provider")
+    if isinstance(raw_p, dict):
+        return raw_p
+    pid = str(payload.get("providerId") or "").strip()
+    if not pid:
+        raise HTTPException(400, "provider または providerId が必要です")
+    if pid not in tts_registry.TEMPLATES:
+        raise HTTPException(400, f"不明なプロバイダIDです: {pid}")
+    store = tts_registry.load_store()
+    saved = store["providers"].get(pid)
+    tpl = tts_registry.TEMPLATES[pid]
+    if tpl.get("coming_soon"):
+        return {**tpl}
+    return {**tpl, **(saved or {})}
+
+
+@app.get("/api/tts/providers")
+def tts_providers_get() -> dict:
+    """音声プロバイダ登録簿（秘密値なし。認証は環境変数名のみ）。"""
+    return tts_registry.list_providers()
+
+
+@app.post("/api/tts/providers")
+def tts_providers_post(payload: dict = Body(...)) -> dict:
+    try:
+        return tts_registry.save_providers(payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post("/api/tts/test")
+def tts_test(payload: dict = Body(...)) -> dict:
+    """未保存の入力でも実行できる接続テスト（合成はしない）。"""
+    provider = payload.get("provider") if isinstance(payload.get("provider"), dict) else payload
+    if not isinstance(provider, dict):
+        raise HTTPException(400, "provider が必要です")
+    return tts_registry.test_provider(provider)
+
+
+@app.get("/api/tts/voices")
+def tts_voices(
+    providerId: str | None = None,
+    kind: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key_env: str | None = None,
+) -> dict:
+    """声一覧（対応プロバイダのみ。未保存の入力でも取得可）。"""
+    pid = str(providerId or "").strip()
+    if not pid and kind:
+        pid = kind
+    if not pid or pid not in tts_registry.TEMPLATES:
+        raise HTTPException(400, "providerId が不正です")
+    tpl = tts_registry.TEMPLATES[pid]
+    if tpl.get("coming_soon"):
+        return {"ok": False, "supported": False, "voices": [], "providerId": pid, "state": "unsupported", "message": "VOICEVOX は今後対応予定です"}
+    store = tts_registry.load_store()
+    cfg = {**tpl, **(store["providers"].get(pid) or {})}
+    for key, val in (("base_url", base_url), ("model", model), ("api_key_env", api_key_env)):
+        if val is not None and str(val).strip() != "":
+            cfg[key] = val
+    return tts_registry.list_voices(cfg)
+
+
+@app.post("/api/tts/preview")
+def tts_preview(payload: dict = Body(...), format: str = Query("audio")):
+    """短い固定例文で試聴音声を合成する。既存の台本・lines/・字幕は変更しない。
+
+    既定は WAV バイナリ（audio/wav）。``?format=json`` は ``{ok, mime, audio_base64}`` を返す
+    （ゲートウェイの JSON 中継・ui の data URL 再生用）。
+    """
+    provider = _tts_provider_for_request(payload)
+    tts_meta = payload.get("tts") if isinstance(payload.get("tts"), dict) else {}
+    try:
+        audio = tts_registry.preview(provider, tts_meta)
+    except tts_registry.TtsError as exc:
+        if format == "json":
+            return JSONResponse(status_code=200, content=exc.as_dict())
+        return JSONResponse(status_code=502, content=exc.as_dict())
+    except ValueError as exc:
+        if format == "json":
+            return JSONResponse(status_code=200, content={"ok": False, "state": "invalid_config", "message": str(exc)})
+        return JSONResponse(status_code=400, content={"ok": False, "state": "invalid_config", "message": str(exc)})
+    if format == "json":
+        import base64 as _b64
+        return {"ok": True, "mime": "audio/wav", "audio_base64": _b64.b64encode(audio).decode("ascii"), "bytes": len(audio)}
+    return Response(content=audio, media_type="audio/wav")
 
 
 @app.post("/api/render")

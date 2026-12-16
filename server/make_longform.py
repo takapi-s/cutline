@@ -12,6 +12,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -22,8 +23,9 @@ from pathlib import Path
 
 import audio_settings
 import subtitle_style
+import tts as tts_registry
 
-TTS_URL = "http://127.0.0.1:8140/v1/tts"
+TTS_URL = os.environ.get("CUTLINE_QWEN_TTS_URL") or "http://127.0.0.1:8140/v1/tts"
 SR = 24000  # Qwen3-TTS の出力は 24kHz/mono/pcm_s16le
 
 
@@ -65,31 +67,81 @@ def wav_seconds(raw: bytes, path: Path) -> float:
         return w.getnframes() / w.getframerate()
 
 
+def configured_tts(text: str, cfg: dict, *, timeout: int = 150, retries: int = 3) -> bytes:
+    """プロバイダ設定（meta.tts / 旧 Qwen 互換）で 1 行を音声化する。"""
+    last: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            return tts_registry.synthesize(cfg["provider"], cfg["tts"], text, timeout=timeout)
+        except tts_registry.TtsError as exc:
+            last = exc
+            if exc.state in ("unauthorized", "invalid_config", "unsupported", "bad_response"):
+                break
+            print(f"    tts retry {attempt}/{retries}: {exc.state}", flush=True)
+            time.sleep(3 * attempt)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            print(f"    tts retry {attempt}/{retries}: {type(exc).__name__}", flush=True)
+            time.sleep(3 * attempt)
+    raise RuntimeError(f"TTS failed after {retries} attempts: {last}")
+
+
+def line_cache_key(cfg: dict, text: str, speaker: str | None = None,
+                   instruct: str | None = None) -> str:
+    """行音声キャッシュのキー。
+
+    - 旧台本（meta.tts なし）は従来式 speaker|instruct|text（既存キャッシュ互換）。
+    - meta.tts ありは provider/設定リビジョン/モデル/声（ID・キャプション・参照音声）/速度/形式を含む digest + text。
+    """
+    if cfg.get("cache_legacy"):
+        sp = speaker if speaker is not None else (cfg.get("tts") or {}).get("voice", "Ono_Anna")
+        ins = instruct if instruct is not None else ((cfg.get("tts") or {}).get("instruct") or None)
+        return hashlib.sha1(f"{sp}|{ins}|{text}".encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(f"{cfg['digest']}|{text}".encode("utf-8")).hexdigest()[:16]
+
+
 def build_voice_track(lines: list[dict], out: Path, *, speaker: str,
-                      instruct: str | None, tmpdir: Path) -> list[dict]:
-    """各行を音声化して、無音トラックの上に at 秒で置いていく。"""
+                      instruct: str | None, tmpdir: Path,
+                      tts_cfg: dict | None = None) -> list[dict]:
+    """各行を音声化して、無音トラックの上に at 秒で置いていく。
+
+    tts_cfg（tts.resolve_for_script の戻り値）があればプロバイダアダプタで合成する。
+    """
+    cfg = tts_cfg or tts_registry.resolve_for_script({"voice": speaker, "instruct": instruct})
+    legacy = bool(cfg.get("cache_legacy"))
     total = max(l["at"] for l in lines) + 30
     cache = out.parent / "lines"
     cache.mkdir(parents=True, exist_ok=True)
     rendered: list[dict] = []
     failures = 0
     for i, line in enumerate(lines, 1):
-        key = hashlib.sha1(f"{speaker}|{instruct}|{line['text']}".encode("utf-8")).hexdigest()[:16]
+        key = line_cache_key(cfg, line["text"], speaker=speaker, instruct=instruct)
         p = cache / f"{i:03d}-{key}.wav"
         if p.is_file():
             dur = wav_seconds(p.read_bytes(), p)
             print(f"  [{i:02d}/{len(lines)}] {dur:5.2f}s  (cache) {line['text'][:30]}", flush=True)
         else:
             try:
-                raw = tts(line["text"], speaker=speaker, instruct=instruct)
+                if legacy:
+                    raw = tts(line["text"], speaker=speaker, instruct=instruct)
+                else:
+                    raw = configured_tts(line["text"], cfg)
             except RuntimeError as exc:
                 failures += 1
                 print(f"  [{i:02d}/{len(lines)}] SKIP {exc}", flush=True)
                 if failures >= 2:
-                    raise SystemExit(
-                        "TTSが連続で応答しません。qwen3-tts サービスを再起動してから再実行してください"
-                        "（この実行ぶんの生成済み音声は lines/ に残るので、再実行時は自動で再利用されます）。"
-                    )
+                    if legacy:
+                        msg = (
+                            "TTSが連続で応答しません。qwen3-tts サービスを再起動してから再実行してください"
+                            "（この実行ぶんの生成済み音声は lines/ に残るので、再実行時は自動で再利用されます）。"
+                        )
+                    else:
+                        msg = (
+                            f"音声プロバイダ（{cfg.get('label') or cfg['provider'].get('id')}）が連続で応答しません。"
+                            "接続先とサーバーの起動状態を確認してから再実行してください"
+                            "（この実行ぶんの生成済み音声は lines/ に残るので、再実行時は自動で再利用されます）。"
+                        )
+                    raise SystemExit(msg)
                 continue
             failures = 0
             dur = wav_seconds(raw, p)
@@ -149,12 +201,15 @@ def probe_size(path: Path) -> tuple[int, int]:
         return 1920, 1080
 
 
-def probe_wav_seconds(lines_dir: Path, line: dict, index: int) -> float:
+def probe_wav_seconds(lines_dir: Path, line: dict, index: int, preferred_key: str | None = None) -> float:
     """lines/ キャッシュから、その行の実際の音声長を返す（無ければ文字数から推定）"""
-    key = hashlib.sha1(
-        f"{line.get('_speaker', '')}|{line.get('_instruct', '')}|{line['text']}".encode("utf-8")
-    ).hexdigest()[:16]
-    for cand in lines_dir.glob(f"{index:03d}-*.wav"):
+    cands: list[Path] = []
+    if preferred_key:
+        direct = lines_dir / f"{index:03d}-{preferred_key}.wav"
+        if direct.is_file():
+            cands.append(direct)
+    cands.extend(lines_dir.glob(f"{index:03d}-*.wav"))
+    for cand in cands:
         try:
             with wave.open(str(cand), "rb") as w:
                 return w.getnframes() / w.getframerate()
@@ -235,19 +290,54 @@ def main() -> int:
     lines = spec["lines"]
     speaker = args.speaker or meta.get("voice") or "Ono_Anna"
     instruct = args.instruct if args.instruct is not None else meta.get("instruct")
+    # 声設定をレンダー開始時に確定する（meta.tts が無ければ旧 Qwen 互換。無効・消失なら明示エラーで停止）
+    try:
+        tts_cfg = tts_registry.resolve_for_script(
+            meta if meta.get("tts") is not None else {"voice": speaker, "instruct": instruct}
+        )
+    except tts_registry.TtsConfigError as exc:
+        raise SystemExit(f"音声設定エラー: {exc}")
 
     outdir = args.outdir or args.out.parent
     outdir.mkdir(parents=True, exist_ok=True)
     voice = outdir / "voice.wav"
     srt = outdir / "commentary.srt"
+    voice_meta_path = outdir / "voice.meta.json"
 
-    if args.mix_only and voice.is_file():
+    def _lines_digest(cfg_digest: str) -> str:
+        h = hashlib.sha256(cfg_digest.encode("utf-8"))
+        for l in lines:
+            h.update(json.dumps({"at": l.get("at"), "text": l.get("text")}, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        return h.hexdigest()
+
+    want_signature = _lines_digest(tts_cfg["digest"])
+    cached_meta: dict = {}
+    if voice_meta_path.is_file():
+        try:
+            cached_meta = json.loads(voice_meta_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            cached_meta = {}
+    meta_matches = isinstance(cached_meta, dict) and cached_meta.get("signature") == want_signature
+    # 旧台本で voice.meta.json が無い既存プロジェクトは従来どおり再利用（互換）。
+    can_reuse = voice.is_file() and (meta_matches or (not voice_meta_path.is_file() and bool(tts_cfg.get("cache_legacy"))))
+    if args.mix_only and can_reuse:
         print(f"mix-only: {voice} を再利用", flush=True)
     else:
+        if args.mix_only and not can_reuse:
+            print("mix-only: 声設定または台本が変わったため音声を再生成します", flush=True)
         with tempfile.TemporaryDirectory() as td:
             rendered = build_voice_track(lines, voice, speaker=speaker,
-                                        instruct=instruct, tmpdir=Path(td))
+                                        instruct=instruct, tmpdir=Path(td), tts_cfg=tts_cfg)
         write_srt(rendered, srt)
+        try:
+            voice_meta_path.write_text(json.dumps({
+                "signature": want_signature,
+                "config_digest": tts_cfg["digest"],
+                "providerId": tts_cfg["provider"].get("id"),
+                "settingsRevision": int(tts_registry.load_store().get("revision") or 0),
+            }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
         print(f"voice: {voice}  srt: {srt}", flush=True)
 
     gain = peak_normalize(voice)
@@ -259,7 +349,10 @@ def main() -> int:
     ass = outdir / "commentary.ass"
     ass_lines = [
         {**line,
-         "dur": probe_wav_seconds(outdir / "lines", line, i + 1)}
+         "dur": probe_wav_seconds(
+             outdir / "lines", line, i + 1,
+             line_cache_key(tts_cfg, line["text"], speaker=speaker, instruct=instruct),
+         )}
         for i, line in enumerate(lines)
     ]
     subtitle_style.write_ass(ass_lines, ass, style=style, width=width, height=height)

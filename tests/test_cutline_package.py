@@ -221,6 +221,19 @@ def test_plugin_api_autostart_probe():
     assert data["total"] >= 15 and data["passed"] == data["total"], data
 
 
+def test_tts_probe():
+    """TTSプロバイダ登録簿・接続テスト/試聴・meta.tts・レンダーのキャッシュ/mix-only を実サーバー＋ダミーHTTPで検証。"""
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi + uvicorn が import できる Python が見つかりません")
+    probe = ROOT / "tests" / "helpers" / "tts_probe.py"
+    r = subprocess.run([py, str(probe)], capture_output=True, text=True, timeout=240, cwd=str(ROOT))
+    assert r.returncode == 0, f"tts probe failed\nstdout={r.stdout[-3000:]}\nstderr={r.stderr[-2000:]}"
+    data = json.loads(r.stdout.strip().splitlines()[-1])
+    assert data["ok"] is True, data
+    assert data["total"] >= 45 and data["passed"] == data["total"], data
+
+
 def test_thumb_probe():
     """/api/thumb（サムネイル・キャッシュ・黒フレーム時 25% リトライ・範囲検証・中継）を実エディタで検証。"""
     py = _fastapi_python()

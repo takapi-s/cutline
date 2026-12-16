@@ -77,6 +77,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"detail": "unknown job"})
         if u.path == "/api/audio_files":
             return self._json(200, {"files": [{"path": "/m/a.mp3", "name": "a.mp3"}]})
+        if u.path == "/api/tts/providers":
+            return self._json(200, {"ok": True, "schema": 1, "revision": 2, "providers": [
+                {"id": "irodori-openai", "name": "Irodori-TTS", "configured": True, "api_key_env": "X_KEY"},
+                {"id": "qwen3tts", "name": "Qwen3-TTS（ローカル）", "configured": False},
+            ]})
+        if u.path == "/api/tts/voices":
+            return self._json(200, {"ok": True, "supported": True, "voices": [{"id": "v1", "name": "Voice 1"}],
+                                     "echo": {k: v[0] for k, v in q.items()}})
         if u.path == "/media":
             rng = self.headers.get("Range")
             if rng and rng.startswith("bytes="):
@@ -98,6 +106,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         u = urlparse(self.path)
+        q = parse_qs(u.query)
         n = int(self.headers.get("Content-Length", "0") or 0)
         try:
             body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
@@ -108,6 +117,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "saved": body.get("script_path"), "lines": len(body.get("lines", []))})
         if u.path == "/api/render":
             return self._json(200, {"job_id": "abc123", "out": "/o.mp4", "log": "/l"})
+        if u.path == "/api/tts/providers":
+            return self._json(200, {"ok": True, "revision": 3, "saved": body})
+        if u.path == "/api/tts/test":
+            return self._json(200, {"ok": True, "state": "ok", "message": "接続OK・合成未確認", "echo": body})
+        if u.path == "/api/tts/preview":
+            if (q.get("format") or [""])[0] == "json":
+                return self._json(200, {"ok": True, "mime": "audio/wav", "audio_base64": "UklGRg==", "echo": body})
+            return self._bytes(200, b"RIFFwav", "audio/wav")
         if u.path == "/api/new_script":
             if body.get("name") == "dup":
                 return self._json(409, {"ok": False, "error": "exists", "script_path": "/data/scripts/dup-script.json"})
@@ -268,6 +285,27 @@ def main() -> int:
     check("bgm_audio stream", r.status_code == 200 and r.content == b"ID3mp3" and r.headers.get("content-type", "").startswith("audio/mpeg"), r.text[:100])
     r = client.get(f"{base}/rendered", params={"path": "/o.mp4"})
     check("rendered 404 passthrough", r.status_code == 404 and r.json()["error"] == "editor_error", r.text[:200])
+
+    # --- TTS proxy routes
+    r = client.get(f"{base}/tts/providers")
+    check("tts providers GET proxy", r.status_code == 200 and r.json()["providers"][0]["id"] == "irodori-openai"
+          and "api_key_env" in r.json()["providers"][0], r.text[:200])
+    r = client.post(f"{base}/tts/providers", json={"provider": {"id": "irodori-openai", "base_url": "http://127.0.0.1:8088"}})
+    check("tts providers POST proxy", r.status_code == 200 and r.json().get("revision") == 3
+          and r.json().get("saved", {}).get("provider", {}).get("id") == "irodori-openai", r.text[:200])
+    r = client.post(f"{base}/tts/test", json={"provider": {"id": "irodori-openai", "base_url": "http://127.0.0.1:8088"}})
+    check("tts test POST proxy", r.status_code == 200 and r.json().get("message") == "接続OK・合成未確認"
+          and r.json().get("echo", {}).get("provider", {}).get("base_url") == "http://127.0.0.1:8088", r.text[:200])
+    r = client.get(f"{base}/tts/voices", params={"providerId": "irodori-openai", "base_url": "http://x"})
+    check("tts voices GET proxy forwards params", r.status_code == 200 and r.json()["voices"][0]["id"] == "v1"
+          and r.json()["echo"].get("base_url") == "http://x", r.text[:200])
+    r = client.post(f"{base}/tts/preview", json={"provider": {"id": "irodori-openai", "base_url": "http://x"},
+                                                  "tts": {"voice_mode": "id", "voice": "v1"}})
+    check("tts preview JSON proxy", r.status_code == 200 and r.json().get("ok") is True
+          and r.json().get("mime") == "audio/wav" and r.json().get("echo", {}).get("tts", {}).get("voice") == "v1", r.text[:200])
+    r = client.post(f"{base}/tts/preview?format=audio", json={"provider": {"id": "irodori-openai", "base_url": "http://x"}, "tts": {}})
+    check("tts preview binary proxy", r.status_code == 200 and r.content == b"RIFFwav"
+          and r.headers.get("content-type", "").startswith("audio/wav"), r.text[:100])
 
     # --- editor down
     plugin_api.EDITOR_BASE = f"http://127.0.0.1:{free_port()}"

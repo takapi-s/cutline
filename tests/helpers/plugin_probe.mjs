@@ -711,3 +711,37 @@ assert.equal(T.canOpenDraft({ script_path: '/s', project_dir: '/p', source_video
 assert.ok(T.thumbUrl('http://h/api/plugins/cutline', '/v/a b.mp4', 5).includes('/api/plugins/cutline/thumb?path=%2Fv%2Fa%20b.mp4&at=5.000'))
 assert.ok(T.videoStreamUrl('http://h/api/plugins/cutline', '/v/a b.mp4').includes('/api/plugins/cutline/media?path=%2Fv%2Fa%20b.mp4'))
 console.log(JSON.stringify({ ok: true, picker: true, lines: src.split('\n').length }))
+
+
+// ---- 音声（TTS）UI 補助（純粋関数）
+assert.equal(T.voiceChipLabel({ voice: 'Ono_Anna', instruct: 'やわらかく' }), '声: Qwen3-TTS（ローカル） / Ono_Anna')
+assert.equal(T.voiceChipLabel({ tts: { providerId: 'qwen3tts', voice_mode: 'id', voice: 'Ono_Anna' } }), '声: Qwen3-TTS（ローカル） / Ono_Anna')
+assert.equal(T.voiceChipLabel({ tts: { providerId: 'irodori-openai', voice_mode: 'caption', voice_caption: '落ち着いた低めの女性' } }), '声: Irodori-TTS / 落ち着いた低めの女性')
+assert.equal(T.voiceChipLabel({ tts: { providerId: 'irodori-openai', voice_mode: 'ref', ref_wav: '/voices/ref.wav', voice: 'calm-low-f' } }), '声: Irodori-TTS / ref.wav')
+assert.equal(T.voiceChipLabel({}), '声: 未設定')
+assert.equal(T.ttsFormFromMeta({ voice: 'Ono_Anna', instruct: 'x' }).providerId, 'qwen3tts')
+assert.equal(T.ttsFormFromMeta({ voice: 'Ono_Anna' }).instruct, '')
+assert.equal(T.ttsFormFromMeta({ tts: { providerId: 'openai', voice_mode: 'id', voice: 'alloy', speed: 1.2 } }).speed, '1.2')
+const provIro = { id: 'irodori-openai', kind: 'irodori-openai', name: 'Irodori-TTS', base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', configured: true, enabled: true, coming_soon: false }
+const provQwen = { id: 'qwen3tts', kind: 'qwen3tts', name: 'Qwen3-TTS（ローカル）', base_url: 'http://127.0.0.1:8140/v1/tts', model: '', configured: true, enabled: true, coming_soon: false }
+const provOff = { ...provIro, enabled: false }
+const bmCap = T.buildTtsMeta({ providerId: 'irodori-openai', voice_mode: 'caption', voice_caption: '落ち着いた低めの女性', style_caption: 'ゆっくり', speed: '1.1' }, provIro)
+assert.ok(!bmCap.error)
+assert.deepEqual(bmCap.value, { providerId: 'irodori-openai', model: 'irodori-tts', voice_mode: 'caption', voice: 'none', voice_caption: '落ち着いた低めの女性', style_caption: 'ゆっくり', speed: 1.1 })
+assert.ok(T.buildTtsMeta({ providerId: 'irodori-openai', voice_mode: 'caption', voice_caption: '' }, provIro).error.includes('声の特徴'))
+assert.ok(T.buildTtsMeta({ providerId: 'irodori-openai', voice_mode: 'ref', ref_wav: '' }, provIro).error.includes('参照音声'))
+assert.ok(T.buildTtsMeta({ providerId: 'irodori-openai', voice_mode: 'id', voice: '' }, provIro).error.includes('声ID'))
+const bmRef = T.buildTtsMeta({ providerId: 'irodori-openai', voice_mode: 'ref', voice: 'calm-low-f', ref_wav: '/voices/ref.wav', speed: '1' }, provIro)
+assert.equal(bmRef.value.voice, 'calm-low-f', 'ref mode keeps voice id first')
+assert.ok(T.buildTtsMeta({ providerId: 'irodori-openai', voice_mode: 'id', voice: 'x' }, provOff).error.includes('無効'))
+assert.ok(T.buildTtsMeta({ providerId: 'irodori-openai', voice_mode: 'id', voice: 'x' }, { ...provIro, configured: false }).error.includes('未設定'))
+const bmQ = T.buildTtsMeta({ providerId: 'qwen3tts', voice: 'Ono_Anna', instruct: 'やわらかく', speed: '2' }, provQwen)
+assert.deepEqual(bmQ.value, { providerId: 'qwen3tts', model: '', voice_mode: 'id', voice: 'Ono_Anna', instruct: 'やわらかく' })
+const bmO = T.buildTtsMeta({ providerId: 'openai', voice: 'alloy', speed: '0.9' }, { id: 'openai', kind: 'openai', model: 'tts-1', configured: true, enabled: true })
+assert.deepEqual(bmO.value, { providerId: 'openai', model: 'tts-1', voice_mode: 'id', voice: 'alloy', speed: 0.9 })
+assert.ok(T.buildTtsMeta({ providerId: 'openai', voice: 'alloy', speed: '0' }, { id: 'openai', kind: 'openai', model: 'tts-1', configured: true, enabled: true }).error.includes('速度'))
+const df = T.ttsDetailForm(provIro)
+assert.equal(T.ttsDetailDirty(df, T.ttsDetailForm(provIro)), false)
+assert.equal(T.ttsDetailDirty({ ...df, name: 'changed' }, T.ttsDetailForm(provIro)), true)
+assert.equal(T.ttsDetailPayload({ ...df, api_key_env: 'MY_KEY' }).api_key_env, 'MY_KEY')
+console.log(JSON.stringify({ ok: true, tts: true, lines: src.split('\n').length }))

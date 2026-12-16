@@ -321,6 +321,90 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
 - ゲートウェイ `dashboard/plugin_api.py` の `GET /thumb` がバイナリ透過中継する。plugin.js は `mediaUrl(base,'/thumb')` で
   直結／中継を自動で切り替える。
 
+## 音声（TTS）プロバイダ切替（Irodori-TTS 対応）
+
+TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイダ設定）** と **台本ごとの「使う声」（`meta.tts`）** に分けて扱う。
+接続は常に Cutline バックエンド経由（ブラウザからプロバイダへ直接行かない／秘密を UI・台本・ログに出さない）。
+
+### 対応プロバイダ（テンプレート）
+
+| 種類（固定 ID） | 既定 base_url / model | 声の指定 | 備考 |
+|---|---|---|---|
+| **Irodori-TTS（OpenAI互換）** `irodori-openai` | `http://127.0.0.1:8088` / `irodori-tts` | ①登録済み声ID ②**声の特徴を文章で指定**（`voice:"none"` + `irodori.voice_caption`）③参照音声（`irodori.ref_wav`。声IDがあれば声ID優先）＋「話し方（任意）」（`irodori.style_caption`）・`speed`（既定 1.0） | `POST {base}/v1/audio/speech` body `{model, input, voice, response_format:"wav", speed?, irodori:{voice_caption?, style_caption?, ref_wav?}}`。レスポンス wav は 24kHz mono PCM16 に変換して既存 `voice.wav` 組立へ |
+| **Qwen3-TTS（ローカル）** `qwen3tts` | `http://127.0.0.1:8140/v1/tts` | 話者名（speaker）・読み上げ指示（instruct） | 既存リクエストボディ互換 `{text, language:"Japanese", speaker, non_streaming_mode:true, instruct?}` → `{audio: base64}`。速度・Irodori 固有欄は出さない |
+| **OpenAI互換カスタム** `openai` | `http://127.0.0.1:8000/v1` / `tts-1` | 声ID（voice）・対応する場合のみ speed | `{model, input, voice, response_format:"wav", speed?}`。`irodori` 欄なし |
+| **VOICEVOX** `voicevox` | ― | ― | **今後対応予定**（一覧に表示・選択/保存不可） |
+
+- 共通項目: 表示名 / ベースURL / 認証用の**環境変数名**（任意。API キー本体は入力・保存・応答・ログに出さない。送信時に `os.environ[name]` から `Authorization: Bearer` を付ける）。`127.0.0.1` は「Cutline のバックエンドが動くマシン」。
+- Irodori の初回案内: **サーバーを起動 → URL を入力 → 接続テスト → 試聴 → 設定を保存**。Cutline はサーバー起動やモデル導入を行わない。
+- Irodori-TTS-Server の起動例（別プロセス。ここはモデル環境ごとに読み替え）:
+  ```bash
+  # 例: Irodori-TTS-Server を 8088 で起動（OpenAI 互換 /v1/audio/speech を提供）
+  python server.py --host 127.0.0.1 --port 8088
+  # 認証を付ける場合は環境変数にトークンを置き、UI の「認証用の環境変数名」にその名前だけを書く
+  export IRODORI_TTS_TOKEN='...'
+  ```
+- 保存先: `<DATA_DIR>/tts.json`（`CUTLINE_DATA_DIR` 配下、既定 `~/.hermes/cutline`）。`{schema, revision, providers:{id:{id,kind,name,base_url,model,api_key_env,enabled,updated_at}}}`。保存のたび `revision` が上がる。URL は http/https のみ・ユーザー名/パスワード埋め込み拒否、環境変数名は `[A-Za-z_][A-Za-z0-9_]*`、参照音声は制御文字・`..` を拒否し絶対パス必須（`CUTLINE_TTS_REF_ROOTS` を設定すると許可ルート検証も行う）。タイムアウト必須。
+
+### `meta.tts`（台本 JSON に保存）
+
+```json
+{
+  "providerId": "irodori-openai",
+  "model": "irodori-tts",
+  "voice_mode": "caption",            // "id" | "caption" | "ref"
+  "voice": "none",                    // id: 登録済み声ID / caption: "none" / ref: 声IDまたは "none"
+  "voice_caption": "落ち着いた低めの女性",  // caption のとき必須
+  "style_caption": "少しゆっくり",          // 話し方（任意）
+  "speed": 1.0,
+  "ref_wav": "/voices/ref.wav",       // ref のとき必須（サーバーから見える絶対パス）
+  "instruct": "..."                   // qwen3tts の読み上げ指示
+}
+```
+
+- `meta.tts` が無い旧台本は **従来どおり `meta.voice` / `meta.instruct` の Qwen3 経路**（`/v1/tts`・キャッシュキー `speaker|instruct|text` も互換）。
+- `meta.tts` のプロバイダ設定が未設定・無効・消失している場合、**別の声へ無断で切り替えず**、レンダー開始時にエラーで停止する。
+- `/api/save` は `meta.tts` を検証・正規化して保存（不正は 400）。`/api/project` はそのまま返す。
+
+### API（エディタ `/api/tts/*`・ゲートウェイ `/api/plugins/cutline/tts/*`）
+
+- `GET /api/tts/providers` → `{ok, schema, revision, providers:[{id,kind,name,base_url,model,api_key_env,api_key_env_set,enabled,configured,coming_soon,updated_at}]}`（秘密値なし）
+- `POST /api/tts/providers` body `{provider:{id,kind,name,base_url,model,api_key_env,enabled}}` または `{providers:[...]}` → 保存・`revision` +1（VOICEVOX は 400）
+- `POST /api/tts/test` body `{provider:{...}}`（**未保存の入力でも可**・合成はしない GET のみ）→ `{ok, state, http_status?, message}`。文言: 成功「接続OK・合成未確認」／401・403「認証に失敗しました。環境変数名とサーバー側のキーを確認してください」／到達不可「接続できません。URLとサーバーの起動状態を確認してください」／タイムアウト「接続がタイムアウトしました」／5xx「サーバーエラー (HTTP 503)」など
+- `GET /api/tts/voices?providerId=...`（対応プロバイダのみ。Irodori は `GET /v1/voices`。`base_url`/`model`/`api_key_env` のクエリ上書きで未保存設定も可）→ `{ok, supported, voices:[{id,name}], ...}`
+- `POST /api/tts/preview` body `{provider:{...}, tts:{...}}`（**未保存の入力でも可**）→ 短い固定例文（台本文は送らない）を合成。既定は WAV バイナリ（`audio/wav`）、`?format=json` は `{ok, mime, audio_base64, bytes}`、失敗時は `{ok:false,state,message}`（JSON 中継は 200 で返す）。既存の行音声・字幕・台本は**上書きしない**。
+- ゲートウェイ `dashboard/plugin_api.py` が `/tts/providers`（GET/POST）`/tts/test` `/tts/voices` `/tts/preview`（既定 JSON、`?format=audio` で WAV バイナリ）を中継する。
+
+### レンダー（`server/make_longform.py`）
+
+- プロバイダ dispatch: `qwen3tts` / `irodori-openai` / `openai`（将来 `voicevox`）。Irodori/OpenAI の wav は 24kHz mono PCM16 に変換して `voice.wav` 組立に載せる。
+- 行音声キャッシュ（`lines/NNN-<key>.wav`）のキーに **本文＋providerId＋設定リビジョン＋API モデル＋声ID/キャプション/参照素材/話し方＋速度＋音声形式** を含む（旧台本は従来式）。声設定や `tts.json` の保存で digest が変わり、`--mix-only` でも古い `voice.wav` を再利用せず再生成する（`voice.meta.json` の署名と不一致なら再生成）。台本 `meta.tts` 保存で `render.mp4` より新しくなり「再レンダーが必要」バッジも出る。既存 `meta.audio`（音量・BGM）の挙動は不変。
+
+### UI（デスクトップ）
+
+- 台本ヘッダーに **声チップ** `[🔊 声: Irodori-TTS / 落ち着いた低めの女性 ▾]`（未設定は `声: 未設定`、旧台本は `声: Qwen3-TTS（ローカル） / <meta.voice>`）→ クリックで **音声（TTS）ビュー**。
+- ビュー上部「**この台本で使う声**」: プロバイダ select → 種類別フォーム（Irodori: 声の指定＝登録済み声ID／文章で指定／参照音声＋話し方＋速度。Qwen: 話者名・読み上げ指示。OpenAI: 声ID・速度）→ `試聴` `この台本で使う`。
+  - `試聴`: 試聴を合成中… → 試聴を再生 → 再生中 [停止]。入力変更で古いテスト結果は「未確認」に戻る。`この台本で使う` は `meta.tts` を台本下書きに反映（台本への保存は通常の保存操作）。
+- 下部「**プロバイダを管理**」: 一覧（✓ 使用中・有効/無効・ローカル・未設定・接続OK/接続エラー/今後対応予定のドット＋文言）→ `＋ 音声プロバイダを追加`（テンプレート選択）→ 詳細フォーム（表示名 / ベースURL / モデル / 認証用環境変数名 / 有効スイッチ / `接続テスト` `試聴` `設定を保存`）。
+  - **保存と適用は別操作**: `設定を保存` は `tts.json` のプロバイダ設定、`この台本で使う` は台本の `meta.tts`。`接続テスト` と `試聴` は**保存前の入力のまま**実行できる。
+  - フルページは幅 **760px 以上で一覧 240px ＋ 詳細の 2 カラム**、未満は 1 カラム。狭幅（ペイン ~300px）はモーダルを重ねず「この台本で使う声 → プロバイダ一覧 → 詳細」を 1 カラムで切替（未保存入力がある時だけ戻るで確認）。
+- キーボードのみで一覧→詳細→接続テスト/試聴→適用が可能（ネイティブの button/input と `title`/`aria-label`）。
+
+### 環境変数（TTS 関連・任意）
+
+| 変数 | 既定 | 用途 |
+|---|---|---|
+| `CUTLINE_QWEN_TTS_URL` | `http://127.0.0.1:8140/v1/tts` | 旧台本（meta.tts なし）の Qwen3-TTS URL。プロバイダ設定 qwen3tts の base_url とは別 |
+| `CUTLINE_TTS_REF_ROOTS` | （無し） | 設定時、Irodori の `ref_wav` をこのルート配下に限定（`os.pathsep` 区切り） |
+| `CUTLINE_TTS_TEST_TIMEOUT` | `5` | 接続テスト・声一覧取得のタイムアウト秒 |
+| `CUTLINE_TTS_SYNTH_TIMEOUT` | `150` | 合成のタイムアウト秒 |
+| `CUTLINE_TTS_PREVIEW_TIMEOUT` | `60` | 試聴合成のタイムアウト秒 |
+
+### 未確認事項
+
+- **実 Irodori-TTS-Server / PDD 蒸留チェックポイントでの実合成は未検証**（モデルカード上、PDD チェックポイントは標準ランタイムに PDD 用処理が要る）。テストはローカルのダミー HTTP サーバー（qwen3tts 互換 `/v1/tts`・irodori/openai 互換 `/v1/audio/speech`）で検証しており、実サーバー固有のレスポンス差異・声一覧 API 形状は実機で確認が必要。
+- 実機 OMEN での音声試聴（`<audio>` の data URL 再生）・Irodori サーバーの実応答速度は未確認。
+
 ## 人と AI の同時編集（revision・楽観ロック・行ロック・履歴・外部変更の反映）
 
 台本 JSON にプロジェクト `revision`（整数）と行ごとの `id` / `locked` / `origin` を持たせ、
