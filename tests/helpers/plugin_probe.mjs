@@ -324,6 +324,64 @@ assert.deepEqual(
   { script_path: '/s/old-script.json', project_dir: '/p/last', source_video: '/m/new.mp4' },
   'valid stored lastProject still takes priority'
 )
+// ---- 新優先順位: 台本が決まれば meta が最優先。stored は同一台本のフォールバック ----
+// 1) 古い stored（同じ台本だが別動画・既定 project_dir）でも台本 meta の動画/project_dir が勝つ
+assert.deepEqual(
+  T.pickInitialSelection(metaProjects, { projects_dir: '/data/projects' }, {
+    script_path: '/s/new-script.json',
+    project_dir: '/home/user/.hermes/cutline/projects/new-render',
+    source_video: '/m/new.mp4',
+  }),
+  { script_path: '/s/new-script.json', project_dir: '/p/pinned', source_video: '/m/pinned.mp4' },
+  'stale stored never overrides script meta video/project_dir'
+)
+// 2) 台本に meta が無ければ同一台本の stored がフォールバックとして残る
+const noMetaProjects = {
+  scripts: [{ path: '/s/a-script.json', name: 'a-script.json' }, { path: '/s/b-script.json', name: 'b-script.json' }],
+  media: [{ path: '/m/new.mp4' }, { path: '/m/old.mp4' }],
+}
+assert.deepEqual(
+  T.pickInitialSelection(noMetaProjects, { projects_dir: '/data/projects' }, {
+    script_path: '/s/a-script.json', project_dir: '/p/saved', source_video: '/m/old.mp4',
+  }),
+  { script_path: '/s/a-script.json', project_dir: '/p/saved', source_video: '/m/old.mp4' },
+  'same-script stored used when script has no meta'
+)
+// 3) stored の台本が無効なら scripts[0]。別台本向けの stored 動画は使わず media[0] + defaultProjectDir
+assert.deepEqual(
+  T.pickInitialSelection(noMetaProjects, { projects_dir: '/data/projects' }, {
+    script_path: '/s/gone-script.json', project_dir: '/p/gone', source_video: '/m/old.mp4',
+  }),
+  { script_path: '/s/a-script.json', project_dir: '/data/projects/a-render', source_video: '/m/new.mp4' },
+  'invalid stored script falls back to scripts[0] and ignores stored video/project_dir'
+)
+// 4) stored の台本が有効（scripts[0] と同一）でも media に無い stored 動画は無視して media[0]
+assert.deepEqual(
+  T.pickInitialSelection(
+    { scripts: [{ path: '/s/a-script.json' }], media: [{ path: '/m/new.mp4' }] },
+    { projects_dir: '/data/projects' },
+    { script_path: '/s/a-script.json', project_dir: '/p/saved', source_video: '/m/missing.mp4' }
+  ),
+  { script_path: '/s/a-script.json', project_dir: '/p/saved', source_video: '/m/new.mp4' },
+  'stored video missing from media falls back to media[0] (same-script project_dir kept)'
+)
+// 5) stored が 2番目の台本を指していればその台本が選ばれ、meta/動画もその台本基準
+assert.deepEqual(
+  T.pickInitialSelection(
+    {
+      scripts: [
+        { path: '/s/a-script.json', source_video: null },
+        { path: '/s/b-script.json', source_video: '/m/old.mp4', project_dir: '/p/b' },
+      ],
+      media: [{ path: '/m/new.mp4' }, { path: '/m/old.mp4' }],
+    },
+    { projects_dir: '/data/projects' },
+    { script_path: '/s/b-script.json', project_dir: '/p/x', source_video: '/m/new.mp4' }
+  ),
+  { script_path: '/s/b-script.json', project_dir: '/p/b', source_video: '/m/old.mp4' },
+  'valid stored script selected and its meta wins over stored video'
+)
+
 // 台本切替時の追随（selectionForScript）
 assert.deepEqual(
   T.selectionForScript(

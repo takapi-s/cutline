@@ -83,9 +83,14 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
 - `/api/projects`: `scripts[]` の各要素に `source_video` / `project_dir`（台本 `meta` 由来。無ければ `null`）を含める
   （JSON が壊れている台本は値 `null` で一覧には残す）。
 - デスクトップ UI（`pickInitialSelection` / `selectionForScript`）:
-  - 初期選択は「前回開いた選択（`ctx.storage` の `lastProject`）が一覧に有効なら再利用」→「最新台本の
-    `meta.source_video`（media 一覧にある場合）と `meta.project_dir`」→ 無ければ最新動画 `media[0]` と
-    `projects_dir/<slug>-render` の順。
+  - 初期選択の優先順位は「**台本が決まれば動画と `project_dir` はその台本の `meta` が最優先**」:
+    1) 台本 = `lastProject.script_path`（scripts に存在すれば）→ 無ければ最新台本 `scripts[0]`。
+    2) 動画 = 台本の `meta.source_video`（media に存在）→ 同一台本の `lastProject.source_video`（media に存在）
+       → `media[0]`。
+    3) `project_dir` = 台本の `meta.project_dir` → 同一台本の `lastProject.project_dir` →
+       `projects_dir/<slug>-render`。
+    `lastProject` は「同じ台本を指しているとき」だけフォールバックとして使い、古い既定選択の自動保存値が
+    台本 `meta` を上書きすることはない。
   - 台本の select を変えると、その台本の `meta.source_video`（media にある場合）と `meta.project_dir`
     （無ければ `defaultProjectDir`）に動画・作業ディレクトリが追随する。動画 select の手動変更は従来どおり可
     （選択は `lastProject` に記憶）。

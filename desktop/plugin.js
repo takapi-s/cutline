@@ -750,33 +750,39 @@ function selectionForScript(script, media, projectsDir, current) {
 }
 
 /** 初期選択を決める（汎用: 環境固有の名前は持たない）。
- *  1. 前回開いた選択（台本・動画が一覧に残っているなら）を再利用
- *  2. 無ければ最新の台本（サーバは mtime 降順で返す）。その台本の meta.source_video（media にあれば）と
- *     meta.project_dir を使い、無ければ最新動画 media[0] と projects_dir 由来の作業ディレクトリに落とす */
+ *  優先順位: 「台本が決まれば動画と project_dir はその台本の meta が最優先」。
+ *  1. 台本: stored.lastProject.script_path が scripts に存在すればそれ、無ければ最新台本 scripts[0]
+ *  2. 動画: 台本の meta.source_video（media に存在）→ 同一台本の stored.source_video（media に存在）
+ *     → media[0]
+ *  3. project_dir: 台本の meta.project_dir → 同一台本の stored.project_dir → defaultProjectDir
+ *  stored は同じ台本を指しているときだけフォールバックとして使い、別台本の古い選択
+ *  （以前の既定選択の自動保存値など）は台本 meta を上書きしない。 */
 function pickInitialSelection(projects, info, stored) {
   const scripts = (projects && projects.scripts) || []
   const media = (projects && projects.media) || []
   const projectsDir = (info && info.projects_dir) || (projects && projects.projects_dir) || ''
-  if (stored && typeof stored === 'object' && stored.script_path && stored.project_dir && stored.source_video) {
-    const hasScript = scripts.some((x) => x && x.path === stored.script_path)
-    const hasVideo = media.some((x) => x && x.path === stored.source_video)
-    if (hasScript && hasVideo) {
-      return {
-        script_path: stored.script_path,
-        project_dir: stored.project_dir,
-        source_video: stored.source_video,
-      }
-    }
-  }
-  const script = scripts[0] || null
-  if (script) {
-    const picked = selectionForScript(script, media, projectsDir, null)
-    if (picked.source_video) return picked
+  const storedObj = stored && typeof stored === 'object' ? stored : null
+  const storedScript = storedObj && typeof storedObj.script_path === 'string' ? storedObj.script_path : ''
+  const script = (storedScript && scripts.find((x) => x && x.path === storedScript)) || scripts[0] || null
+  if (!script) {
     const video = media[0] || null
-    return { ...picked, source_video: video ? video.path : '' }
+    return { script_path: '', project_dir: '', source_video: video ? video.path : '' }
   }
-  const video = media[0] || null
-  return { script_path: '', project_dir: '', source_video: video ? video.path : '' }
+  const meta = scriptMeta(script)
+  const hasMedia = (path) => typeof path === 'string' && path !== '' && media.some((m) => m && m.path === path)
+  const sameScript = Boolean(storedObj && storedScript === script.path)
+  const storedVideo = sameScript ? storedObj.source_video : ''
+  const storedDir = sameScript && typeof storedObj.project_dir === 'string' ? storedObj.project_dir : ''
+  const metaDir = typeof meta.project_dir === 'string' && meta.project_dir ? meta.project_dir : ''
+  const video =
+    metaVideoOf(script, media) ||
+    (hasMedia(storedVideo) ? storedVideo : '') ||
+    ((media[0] && media[0].path) || '')
+  return {
+    script_path: script.path,
+    project_dir: metaDir || storedDir || defaultProjectDir(projectsDir, script.path),
+    source_video: video,
+  }
 }
 
 /** メディアURLを組み立てる。
