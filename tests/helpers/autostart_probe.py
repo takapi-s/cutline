@@ -124,7 +124,12 @@ def main() -> int:
         info = r.json()
         check("info reachable after autostart", r.status_code == 200 and info.get("reachable") is True, str(info)[:300])
         check("info data_dir = temp", info.get("data_dir") == str(data_dir), str(info.get("data_dir")))
-        check("info media_base defaults to editor_base", info.get("media_base") == f"http://127.0.0.1:{port}", str(info.get("media_base")))
+        check("info media_base defaults to gateway plugins API base",
+              info.get("media_base") == "http://testserver/api/plugins/cutline", str(info.get("media_base")))
+        plugin_api.MEDIA_BASE = f"http://127.0.0.1:{port}"
+        ov = client.get(f"{base}/info").json()
+        check("info media_base honors CUTLINE_MEDIA_BASE override", ov.get("media_base") == f"http://127.0.0.1:{port}", str(ov.get("media_base")))
+        plugin_api.MEDIA_BASE = ""
 
         # second call: no second spawn
         r = client.get(f"{base}/projects")

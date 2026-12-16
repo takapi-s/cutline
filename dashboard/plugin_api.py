@@ -12,9 +12,10 @@ Cutline（動画編集プラグイン）のバックエンド。エディタサ�
 
 環境変数（すべて任意）:
 - ``CUTLINE_EDITOR_BASE`` (既定 ``http://127.0.0.1:8770``)
-- ``CUTLINE_MEDIA_BASE`` (既定 = ``CUTLINE_EDITOR_BASE``)。UI の ``<video>/<audio>`` が直接読む URL。
-  届かない構成ではゲートウェイの ``/api/plugins/cutline/{media,line_audio,bgm_audio,rendered}``
-  プロキシを使える（``media_base`` を plugins API のベースに差し替え）。
+- ``CUTLINE_MEDIA_BASE``（未設定時は「そのリクエストのゲートウェイ自身の plugins API ベース」
+  ``<base_url>/api/plugins/cutline``）。UI の ``<video>/<audio>`` が読む URL で、同じオリジンの
+  ``/api/plugins/cutline/{media,line_audio,bgm_audio,rendered}`` 中継（Range 透過）にそのまま繋がる。
+  別値（エディタ直 URL 等）を opt-in したい場合だけ設定する。
 - ``CUTLINE_DATA_DIR`` (既定 ``~/.hermes/cutline``): scripts/ projects/ logs/ を自動作成
 - ``CUTLINE_PROJECTS_DIR`` (既定 ``<DATA_DIR>/projects``)
 - ``CUTLINE_MEDIA_ROOTS`` / ``CUTLINE_PROJECT_ROOTS`` / ``CUTLINE_AUDIO_ROOTS``: 追加ルート（os.pathsep 区切り）
@@ -339,13 +340,20 @@ async def _proxy_stream(request: Request, path: str, params: dict) -> Any:
 
 
 @router.get("/info")
-async def info() -> dict:
-    """デスクトップ UI が使う接続情報。エディタが未起動ならここで自動起動を試みる。"""
+async def info(request: Request) -> dict:
+    """デスクトップ UI が使う接続情報。エディタが未起動ならここで自動起動を試みる。
+
+    media_base の既定は「このリクエストが来たゲートウェイ自身の plugins API ベース」
+    （<base_url>/api/plugins/cutline）。これでリモートデスクトップ（別ホスト）でも
+    同じオリジンの /api/plugins/cutline/{media,line_audio,bgm_audio,rendered} 中継に届く。
+    CUTLINE_MEDIA_BASE があれば従来どおりそれを優先（エディタ直参照の opt-in）。
+    """
     ok, detail = await ensure_editor()
+    media_base = MEDIA_BASE or (str(request.base_url).rstrip("/") + "/api/plugins/cutline")
     return {
         "version": VERSION,
         "editor_base": EDITOR_BASE,
-        "media_base": MEDIA_BASE or EDITOR_BASE,
+        "media_base": media_base,
         "data_dir": str(DATA_DIR),
         "projects_dir": str(PROJECTS_DIR),
         "scratch_dir": SCRATCH_DIR,

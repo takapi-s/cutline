@@ -256,6 +256,17 @@ assert.equal(T.mediaBaseFromInfo({ editor_base: 'http://127.0.0.1:8770' }), 'htt
 assert.equal(T.mediaBaseFromInfo({}), '')
 assert.equal(T.mediaBaseFromInfo(null), '')
 
+// ---- mediaUrl: plugins API ベース（…/api/plugins/<id>）とエディタ直 URL の両方を吸収 ----
+assert.equal(T.mediaUrl('http://127.0.0.1:8770', '/api/line_audio'), 'http://127.0.0.1:8770/api/line_audio')
+assert.equal(T.mediaUrl('http://127.0.0.1:8770', '/api/bgm_audio'), 'http://127.0.0.1:8770/api/bgm_audio')
+assert.equal(T.mediaUrl('http://127.0.0.1:8770', '/media?path=%2Fm%2Fv.mp4'), 'http://127.0.0.1:8770/media?path=%2Fm%2Fv.mp4')
+assert.equal(T.mediaUrl('http://gw.example:8080/api/plugins/cutline', '/api/line_audio'), 'http://gw.example:8080/api/plugins/cutline/line_audio')
+assert.equal(T.mediaUrl('http://gw.example:8080/api/plugins/cutline', '/api/bgm_audio'), 'http://gw.example:8080/api/plugins/cutline/bgm_audio')
+assert.equal(T.mediaUrl('http://gw.example:8080/api/plugins/cutline', '/media?path=%2Fm%2Fv.mp4'), 'http://gw.example:8080/api/plugins/cutline/media?path=%2Fm%2Fv.mp4')
+assert.equal(T.mediaUrl('http://gw.example:8080/api/plugins/cutline/', '/rendered?path=%2Fo.mp4'), 'http://gw.example:8080/api/plugins/cutline/rendered?path=%2Fo.mp4')
+assert.equal(T.mediaUrl('', '/media'), '')
+assert.equal(T.mediaUrl('http://gw.example:8080/api/plugins/cutline', 'api/line_audio'), 'http://gw.example:8080/api/plugins/cutline/line_audio')
+
 // ---- 汎用の初期選択・作業ディレクトリ（個人名/パスのハードコードなし）
 assert.equal(T.defaultProjectDir('/data/projects/', '/data/scripts/demo-script.json'), '/data/projects/demo-render')
 assert.equal(T.defaultProjectDir('', '/x/s.json'), '')

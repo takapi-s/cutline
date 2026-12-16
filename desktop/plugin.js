@@ -8,10 +8,11 @@
  *  - データは ctx.rest('/…') → ゲートウェイの /api/plugins/cutline/…（dashboard/plugin_api.py）へ。
  *    バックエンドは同梱エディタサーバー（server/app.py）を JSON プロキシし、未起動なら自動起動する。
  *  - 動画・行音声・BGM 試聴などのバイナリは ctx.rest では扱えない（JSON専用）ため、
- *    バックエンドの /info が返す media_base（既定 = CUTLINE_EDITOR_BASE、未設定なら
- *    http://127.0.0.1:8770）を <video src> / <audio src> に直接指定する。別ホストのゲートウェイ経由で
- *    直接届かない環境では /api/plugins/cutline/{media,line_audio,bgm_audio,rendered} の中継路を使う
- *    （media_base を plugins API のベースに差し替える）。個人環境固有の URL は持たない。
+ *    バックエンドの /info が返す media_base を使う。既定は「そのリクエストが来たゲートウェイ自身の
+ *    plugins API ベース」（<base_url>/api/plugins/cutline）で、同じオリジンの
+ *    /api/plugins/cutline/{media,line_audio,bgm_audio,rendered} 中継（Range 透過）へ繋がる
+ *    → リモートデスクトップでも届く。CUTLINE_MEDIA_BASE を設定すればエディタ直 URL 等に上書き可。
+ *    mediaUrl() が両方のベース形式（…/api/plugins/<id> と エディタ直 URL）を吸収する。
  *  - 色はすべてテーマ変数（var(--ui-*)）を使い、ハードコードしない。
  *  - レイアウトは ResizeObserver で実寸を追従させて計算する（動画枠・レーン高さ・分割位置）。
  */
@@ -778,6 +779,20 @@ function pickInitialSelection(projects, info, stored) {
   return { script_path: '', project_dir: '', source_video: video ? video.path : '' }
 }
 
+/** メディアURLを組み立てる。
+ *  media_base は「ゲートウェイの plugins API ベース（…/api/plugins/cutline）」か
+ *  「エディタ直 URL（http://host:8770）」のどちらでもよい。plugins API ベースのときは
+ *  エディタ由来のパス接頭辞 `/api/` を外して同一オリジンの中継（/media, /line_audio, /bgm_audio,
+ *  /rendered）へ繋ぐ。エディタ直 URL では従来どおり `/api/line_audio` 等をそのまま付ける。 */
+function mediaUrl(base, path) {
+  const b = String(base || '').replace(/\/+$/, '')
+  if (!b) return ''
+  let p = String(path || '')
+  if (p && !p.startsWith('/')) p = '/' + p
+  if (/\/api\/plugins\/[^/]+$/.test(b) && p.startsWith('/api/')) p = p.slice(4)
+  return b + p
+}
+
 /** /info の値からメディアのベースURLを決める（末尾スラッシュ無し）。 */
 function mediaBaseFromInfo(info) {
   const base = (info && (info.media_base || info.editor_base)) || ''
@@ -1123,6 +1138,7 @@ export const __internals = {
   selectionForScript,
   pickInitialSelection,
   mediaBaseFromInfo,
+  mediaUrl,
   NARROW_W,
   layoutMode,
   narrowInspectorHeight,
@@ -1700,7 +1716,7 @@ function EditorPage({ ctx }) {
     const d = docRef.current
     if (!a || !d || index < 0) return
     const base = mediaBaseRef.current
-    a.src = `${base}/api/line_audio?project_dir=${encodeURIComponent(d.project_dir)}&index=${index}`
+    a.src = `${mediaUrl(base, '/api/line_audio')}?project_dir=${encodeURIComponent(d.project_dir)}&index=${index}`
     try {
       a.currentTime = 0
     } catch (e) {
@@ -1716,7 +1732,7 @@ function EditorPage({ ctx }) {
     if (!a || !d || !d.meta.audio.bgm.path) return
     const bgm = d.meta.audio.bgm
     if (a.paused) {
-      const url = `${mediaBaseRef.current}/api/bgm_audio?path=${encodeURIComponent(bgm.path)}`
+      const url = `${mediaUrl(mediaBaseRef.current, '/api/bgm_audio')}?path=${encodeURIComponent(bgm.path)}`
       if (a.dataset.path !== url) {
         a.src = url
         a.dataset.path = url
@@ -2960,7 +2976,7 @@ function EditorPage({ ctx }) {
           'video',
           {
             ref: videoRef,
-            src: mediaBase ? mediaBase + doc.video.url : undefined,
+            src: mediaBase ? mediaUrl(mediaBase, doc.video.url) : undefined,
             playsInline: true,
             onTimeUpdate: onVideoTimeUpdate,
             onPlay: () => setPlaying(true),

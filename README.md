@@ -61,10 +61,11 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
 - エディタが未起動なら `plugin_api.py` が自動起動（下記「エディタの自動起動」）。起動もできない場合は
   `503` + `{"error":"editor_unreachable", "detail": …}` を返す。
 - バイナリ（動画・行音声・BGM 試聴・レンダー結果）は `ctx.rest` では扱えないため、`/info` が返す **`media_base`**
-  を `<video src>` / `<audio src>` に直接使う。既定は `CUTLINE_EDITOR_BASE`（＝通常 `http://127.0.0.1:8770`）。
-  デスクトップからエディタへ直接届かない構成では、同じ `/api/plugins/cutline` 配下の
-  `/media`・`/line_audio`・`/bgm_audio`・`/rendered` がストリーミング中継（Range 対応）するので、
-  `CUTLINE_MEDIA_BASE` を plugins API のベース URL に差し替える。
+  を `<video src>` / `<audio src>` に使う。**既定は「そのリクエストが来たゲートウェイ自身の plugins API ベース」**
+  （`<request.base_url>/api/plugins/cutline`）で、同じオリジンの `/api/plugins/cutline/media`・
+  `/line_audio`・`/bgm_audio`・`/rendered` 中継（Range 透過）へそのまま繋がる → **リモートデスクトップでも届く**。
+  `CUTLINE_MEDIA_BASE` を設定すればエディタ直参照などに上書きできる（opt-in）。
+  プラグイン側は `mediaUrl()` が plugins API ベース（…/api/plugins/<id>）とエディタ直 URL の両方を吸収する。
 - 個人環境固有の既定値（個人パス・固定 IP・固有台本名）は既定値に持たない。上書きは環境変数で行う。
 
 ## 台本とプロジェクトの紐付け（選ぶと動画・作業ディレクトリが決まる）
@@ -109,7 +110,7 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
 | 変数 | 既定 | 用途 |
 |---|---|---|
 | `CUTLINE_EDITOR_BASE` | `http://127.0.0.1:8770` | バックエンド／ツールが叩くエディタサーバー。ループバックなら未起動時に自動起動 |
-| `CUTLINE_MEDIA_BASE` | = `CUTLINE_EDITOR_BASE` | デスクトップが動画・音声を直接取りに行く先（plugins API のベースに差し替え可） |
+| `CUTLINE_MEDIA_BASE` | ゲートウェイ自身の `…/api/plugins/cutline`（リクエストの base_url から算出） | デスクトップが動画・音声を取りに行く先。設定すると上書き（エディタ直 URL の opt-in） |
 | `CUTLINE_DATA_DIR` | `~/.hermes/cutline` | データ根。`scripts/` `projects/` `logs/` を自動作成 |
 | `CUTLINE_PROJECTS_DIR` | `<DATA_DIR>/projects` | 出力プロジェクトの置き場（UI の初期作業ディレクトリの親） |
 | `CUTLINE_MEDIA_ROOTS` | （`DATA_DIR` のみ） | 動画を探す追加ルート（`os.pathsep` 区切り） |

@@ -145,7 +145,18 @@ def main() -> int:
     check("info media/shape", isinstance(j.get("media_base"), str) and isinstance(j.get("scratch_dir"), str), str(j))
     check("info defaults/fields", isinstance(j.get("projects_dir"), str) and isinstance(j.get("data_dir"), str)
           and isinstance(j.get("autostart"), bool), str(j))
-    check("info media_base defaults to editor_base", j.get("media_base") == f"http://127.0.0.1:{port}", str(j))
+    # 既定の media_base は「このリクエストが来たゲートウェイ自身の plugins API ベース」（TestClient は http://testserver）
+    check("info media_base defaults to gateway plugins API base",
+          j.get("media_base") == "http://testserver/api/plugins/cutline", str(j.get("media_base")))
+    # CUTLINE_MEDIA_BASE 相当（MEDIA_BASE）が設定されていれば従来どおりそちらを優先
+    plugin_api.MEDIA_BASE = "http://192.0.2.55:9000"
+    r_ov = client.get(f"{base}/info")
+    check("info media_base override honored", r_ov.status_code == 200
+          and r_ov.json().get("media_base") == "http://192.0.2.55:9000", r_ov.text[:200])
+    plugin_api.MEDIA_BASE = ""
+    r_def = client.get(f"{base}/info")
+    check("info media_base returns to default base", r_def.json().get("media_base") == "http://testserver/api/plugins/cutline",
+          r_def.text[:200])
 
     # --- JSON proxy
     r = client.get(f"{base}/projects")
