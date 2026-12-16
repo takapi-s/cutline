@@ -7,7 +7,7 @@ YouTube ハイライトの字幕タイムライン編集と 音量/BGM ミック
 
 ```
 <repo root>/
-├── plugin.yaml            # エージェント側: 名前・版・7 ツールの宣言
+├── plugin.yaml            # エージェント側: 名前・版・9 ツールの宣言
 ├── __init__.py            # register(ctx): cutline_* ツール + 同梱スキルを登録
 ├── schemas.py             # ツール定義（LLM が読むスキーマ）
 ├── tools.py               # 同梱 MCP サーバー（server/mcp_server.py）の call_tool を共有
@@ -178,7 +178,7 @@ host.openWorkspace('cutline', {
   `registerPaneCloser` を持つため、タブの ✕・右クリック Close / Close others・⌘W は `tree/store.ts` の
   `closeTreePane` の「プラグイン唯一のペインを閉じる → `setPluginEnabled(false)`」分岐に入らず、**そのペインだけ**を
   登録解除 + ツリーから除去する（`openPluginWorkspace` の close → `onClose`）。ルート `/cutline`・サイドバー nav・
-  ステータスバー・⌘K・7 ツールは生きたまま。
+  ステータスバー・⌘K・9 ツールは生きたまま。
   （プラグインの `panes` contribution として登録すると `source: 'plugin:cutline'` になり、✕ がプラグイン全体を
   無効化する。以前の `uncloseable: true` はその回避策だったが ✕ が消えるため、openWorkspace 方式に変更した）
 - **再表示**: 閉じると登録ごと消える（dismiss ではない）ので、開き直しは `openWorkspace` の再呼び出し。
@@ -334,9 +334,26 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
   Ctrl/Cmd+S 保存。入力欄では編集キーを奪わない
 - 保存: 保存ボタン＋自動保存（ドラッグ確定後・入力停止 1 秒後）。成功時はトーストなし、失敗時は理由と「再試行」
 
-## エージェントツール（7 個・ツールセット `cutline`）
+## エージェントツール（9 個・ツールセット `cutline`）
 
 `cutline_open_project` / `cutline_list_lines` / `cutline_update_line` /
-`cutline_move_line` / `cutline_save_project` / `cutline_render` / `cutline_job_status`
+`cutline_move_line` / `cutline_add_lines` / `cutline_replace_block` /
+`cutline_save_project` / `cutline_render` / `cutline_job_status`
+
+### 行の追加・一括置換（Python スクリプト不要）
+
+- `cutline_add_lines(lines=[{at, text, size?, color?, pos?}], save=True)`
+  - 複数行を一度に追加。`id` は自動採番（payload と既存台本の全 id から未使用の最大値+1 を割当＝重複しない）、
+    `origin` を記録、既存の `locked` 行には影響しない。`at` 昇順の位置へ挿入（既存行の相対順は維持）。
+  - `save=True`（既定）は **1 リクエスト＝1 保存**: `/api/add_lines` が既存保存と同じ排他・
+    履歴・バックアップ・409 楽観ロック（`error=revision_conflict`）で確定する。
+  - 返り値: `added`（`id`/`at`/`text`）/`added_ids`/`added_count`/`revision`/`lines`（総行数）/`saved`。
+  - `save=False` はメモリ上の編集のみ（`cutline_save_project` で保存）。
+- `cutline_replace_block(start, end, lines=[...], save=True)`
+  - `start <= at < end` の範囲の**未ロック行**を削除し、渡した `lines` に置き換える（1 リクエスト＝1 保存、
+    `/api/replace_block`）。範囲内の `locked: true` の行は残し、`skipped_locked_ids`/`skipped_locked_count` で明示。
+  - 返り値: `removed_ids`/`removed_count`/`added`/`added_count`/`skipped_locked_ids`/`skipped_locked_count`/
+    `revision`/`lines`/`saved`。`lines=[]` なら範囲内の削除のみ。
+- どちらも履歴の `by` は `tool:cutline_add_lines` / `tool:cutline_replace_block`。行の `origin.by` も同じ。
 
 実装は同梱 `server/mcp_server.py` の `call_tool` をそのまま使う（MCP と同じ振る舞い。`mcp_servers` には登録しない）。

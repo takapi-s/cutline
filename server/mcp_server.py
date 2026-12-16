@@ -5,13 +5,15 @@
 Hermesの manage_connections からは stdio の MCP として登録できる。
 
 tools:
-  open_project  - 台本と動画を開く（以後の操作対象になる）
-  list_lines    - 行の一覧（at/text/pos/dur）
-  update_line   - 文言・開始秒・サイズ・色の変更
-  move_line     - x/y 座標の変更（動画ピクセル）
-  save_project  - JSONへ保存
-  render        - 再レンダリング開始（job_id を返す）
-  job_status    - ジョブの状態
+  open_project   - 台本と動画を開く（以後の操作対象になる）
+  list_lines     - 行の一覧（at/text/pos/dur）
+  update_line    - 文言・開始秒・サイズ・色の変更
+  move_line      - x/y 座標の変更（動画ピクセル）
+  add_lines      - 行を追加（id 自動採番・任意で即保存）
+  replace_block  - start<=at<end の未ロック行を置換（任意で即保存）
+  save_project   - JSONへ保存
+  render         - 再レンダリング開始（job_id を返す）
+  job_status     - ジョブの状態
 """
 from __future__ import annotations
 
@@ -22,6 +24,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import cutline_collab as collab  # noqa: E402  （同梱・stdlib のみ）
 
 BASE = os.getenv("EDITOR_BASE_URL", "http://127.0.0.1:8770")
 PROTOCOL = "2025-06-18"
@@ -89,6 +96,60 @@ TOOLS = [
                 "y": {"type": "integer"},
             },
             "required": ["index", "x", "y"],
+        },
+    },
+    {
+        "name": "add_lines",
+        "description": "台本に行を追加する（lines=[{at, text, size?, color?, pos?}]）。id は自動採番して一意、at 昇順の位置に挿入、origin を記録、既存の locked 行には影響しない。save=true（既定）は同じ呼び出しで保存まで行い base_revision の楽観ロックに従う（409 は error=revision_conflict で読み直しを促す）。save=false はメモリ上の編集のみ（後で cutline_save_project）。返り値: added（id/at/text）, added_ids, added_count, revision, lines（総行数）, saved。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lines": {
+                    "type": "array",
+                    "description": "追加する行（at は開始秒・必須、text は文言・必須、size/color/pos は任意）",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "at": {"type": "number", "description": "開始秒"},
+                            "text": {"type": "string", "description": "字幕文言"},
+                            "size": {"type": "integer"},
+                            "color": {"type": "string", "description": "#RRGGBB"},
+                            "pos": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}},
+                        },
+                        "required": ["at", "text"],
+                    },
+                },
+                "save": {"type": "boolean", "description": "true（既定）で即保存、false は編集のみ"},
+            },
+            "required": ["lines"],
+        },
+    },
+    {
+        "name": "replace_block",
+        "description": "start <= at < end の範囲の行を、渡した lines に置き換える（範囲内の未ロック行を削除して新規追加。locked の行は残す）。1 リクエスト＝1 保存で原子的（base_revision 楽観ロック、409 は revision_conflict）。返り値: removed_ids, removed_count, added（id/at/text）, added_count, skipped_locked_ids, skipped_locked_count, revision, lines, saved。save=false は編集のみ。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "start": {"type": "number", "description": "置換範囲の開始秒（含む）"},
+                "end": {"type": "number", "description": "置換範囲の終了秒（含まない）"},
+                "lines": {
+                    "type": "array",
+                    "description": "範囲内に置く新しい行（空配列なら範囲内の未ロック行を削除）",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "at": {"type": "number"},
+                            "text": {"type": "string"},
+                            "size": {"type": "integer"},
+                            "color": {"type": "string"},
+                            "pos": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}},
+                        },
+                        "required": ["at", "text"],
+                    },
+                },
+                "save": {"type": "boolean", "description": "true（既定）で即保存、false は編集のみ"},
+            },
+            "required": ["start", "end", "lines"],
         },
     },
     {
@@ -195,6 +256,26 @@ def refresh() -> dict:
     return fresh
 
 
+def _post_edit(path: str, body: dict) -> str:
+    """編集系エンドポイント（/api/add_lines, /api/replace_block）へ 1 保存として送る。"""
+    try:
+        out = http_json(path, body, method="POST")
+    except HttpError as exc:
+        payload = exc.payload if isinstance(exc.payload, dict) else {"detail": exc.payload}
+        payload = {"ok": False, **payload}
+        if exc.status == 409:
+            payload.setdefault("current_revision", None)
+            payload.setdefault("hint", "台本が外部（人／別セッション）で更新されました。cutline_list_lines か cutline_open_project で最新を読み直してから再実行してください")
+            STATE["server_revision"] = payload.get("current_revision", STATE.get("server_revision"))
+        elif exc.status in (400, 422):
+            payload.setdefault("error", "bad_request")
+        return json.dumps(payload, ensure_ascii=False)
+    STATE["dirty"] = False
+    STATE["revision"] = out.get("revision", STATE.get("revision", 0))
+    _clear_stale()
+    return json.dumps(out, ensure_ascii=False)
+
+
 def _line_row(d: dict, i: int, line: dict) -> dict:
     row = {"index": i, "id": line.get("id"), "at": line.get("at"), "dur": d["durations"][i],
            "text": line.get("text"), "pos": line.get("pos"), "locked": bool(line.get("locked"))}
@@ -265,6 +346,90 @@ def call_tool(name: str, args: dict) -> str:
         STATE["by"] = "tool:cutline_move_line"
         return json.dumps({"ok": True, "index": i, "id": line.get("id"), "pos": line["pos"],
                            "revision": STATE.get("revision")}, ensure_ascii=False)
+
+    if name == "add_lines":
+        d = refresh()
+        if STATE.get("stale"):
+            return _conflict()
+        raw = args.get("lines")
+        if not isinstance(raw, list) or not raw:
+            return json.dumps({"ok": False, "error": "bad_request", "detail": "lines は 1 件以上の配列で指定してください"},
+                              ensure_ascii=False)
+        save_now = args.get("save", True) is not False
+        if save_now:
+            body = {
+                "script_path": d["script_path"],
+                "project_dir": d["project_dir"],
+                "source_video": d["video"]["path"],
+                "lines": raw,
+                "base_revision": STATE.get("revision"),
+                "by": "tool:cutline_add_lines",
+            }
+            return _post_edit("/api/add_lines", body)
+        norm = collab.normalize_script(d["script"])["lines"]
+        try:
+            merged, added = collab.add_new_lines(norm, raw)
+        except ValueError as exc:
+            return json.dumps({"ok": False, "error": "bad_request", "detail": str(exc)}, ensure_ascii=False)
+        d["script"]["lines"] = merged
+        STATE["project"] = d
+        STATE["dirty"] = True
+        STATE["by"] = "tool:cutline_add_lines"
+        return json.dumps({
+            "ok": True, "saved": False,
+            "added": [{"id": l["id"], "at": l["at"], "text": l["text"]} for l in added],
+            "added_ids": [l["id"] for l in added], "added_count": len(added),
+            "revision": STATE.get("revision"), "lines": len(merged),
+        }, ensure_ascii=False)
+
+    if name == "replace_block":
+        d = refresh()
+        if STATE.get("stale"):
+            return _conflict()
+        try:
+            start, end = float(args["start"]), float(args["end"])
+        except (KeyError, TypeError, ValueError):
+            return json.dumps({"ok": False, "error": "bad_request", "detail": "start/end は数値で指定してください"},
+                              ensure_ascii=False)
+        if end < start:
+            return json.dumps({"ok": False, "error": "bad_request", "detail": "end は start 以上にしてください"},
+                              ensure_ascii=False)
+        raw = args.get("lines")
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list):
+            return json.dumps({"ok": False, "error": "bad_request", "detail": "lines は配列で指定してください"},
+                              ensure_ascii=False)
+        save_now = args.get("save", True) is not False
+        if save_now:
+            body = {
+                "script_path": d["script_path"],
+                "project_dir": d["project_dir"],
+                "source_video": d["video"]["path"],
+                "start": start,
+                "end": end,
+                "lines": raw,
+                "base_revision": STATE.get("revision"),
+                "by": "tool:cutline_replace_block",
+            }
+            return _post_edit("/api/replace_block", body)
+        norm = collab.normalize_script(d["script"])["lines"]
+        try:
+            merged, added, removed, skipped = collab.replace_block_lines(norm, start, end, raw)
+        except ValueError as exc:
+            return json.dumps({"ok": False, "error": "bad_request", "detail": str(exc)}, ensure_ascii=False)
+        d["script"]["lines"] = merged
+        STATE["project"] = d
+        STATE["dirty"] = True
+        STATE["by"] = "tool:cutline_replace_block"
+        return json.dumps({
+            "ok": True, "saved": False,
+            "removed_ids": removed, "removed_count": len(removed),
+            "added": [{"id": l["id"], "at": l["at"], "text": l["text"]} for l in added],
+            "added_ids": [l["id"] for l in added], "added_count": len(added),
+            "skipped_locked_ids": skipped, "skipped_locked_count": len(skipped),
+            "revision": STATE.get("revision"), "lines": len(merged),
+        }, ensure_ascii=False)
 
     if name == "save_project":
         d = require_project()

@@ -60,12 +60,14 @@ def test_plugin_yaml_declares_the_registered_tools():
         sys.path.remove(str(PKG))
         for mod in ("schemas",):
             sys.modules.pop(mod, None)
-    assert len(names) == 7
+    assert len(names) == 9
     assert names == [
         "cutline_open_project",
         "cutline_list_lines",
         "cutline_update_line",
         "cutline_move_line",
+        "cutline_add_lines",
+        "cutline_replace_block",
         "cutline_save_project",
         "cutline_render",
         "cutline_job_status",

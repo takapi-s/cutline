@@ -25,6 +25,7 @@ SERVER_DIR = PKG / "server"
 COLLAB = SERVER_DIR / "cutline_collab.py"
 PLUGIN = PKG / "desktop" / "plugin.js"
 COLLAB_PROBE = ROOT / "tests" / "helpers" / "collab_probe.py"
+EDIT_TOOLS_PROBE = ROOT / "tests" / "helpers" / "edit_tools_probe.py"
 
 
 def _load_collab():
@@ -177,6 +178,18 @@ def test_collab_probe_app_and_mcp_tools():
         assert ":200/" in row and ":409" in row and "rev=1" in row, row
 
 
+def test_edit_tools_probe_add_lines_replace_block_and_ids():
+    """cutline_add_lines / cutline_replace_block（保存・履歴・ロック・409・混合 payload の ID 一意性）を実測。"""
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi + httpx が使える Python が見つかりません")
+    r = subprocess.run([py, str(EDIT_TOOLS_PROBE)], capture_output=True, text=True, timeout=240, cwd=str(ROOT))
+    assert r.returncode == 0, f"stdout={r.stdout}\nstderr={r.stderr}"
+    data = json.loads(r.stdout.strip().splitlines()[-1])
+    assert data["ok"] is True, data
+    assert data["total"] >= 40 and data["passed"] == data["total"], data
+
+
 # ---- desktop UI の静的契約 ----
 
 
@@ -206,10 +219,133 @@ def test_save_endpoint_serialises_read_modify_write_and_writes_atomically():
     assert "threading.Lock()" in src and "fcntl.flock" in src and "LOCK_EX" in src
     assert "with _save_critical_section(sp):" in src
     assert "os.replace(" in src
-    i = src.index('@app.post("/api/save")')
-    j = src.index('@app.post("/api/render")')
+    i = src.index("def _commit_script(")
+    j = src.index('@app.post("/api/save")')
     block = src[i:j]
+    # add_lines / replace_block も同じ _commit_script（排他・履歴・バックアップ）を通る
+    assert '@app.post("/api/add_lines")' in src and '@app.post("/api/replace_block")' in src
+    assert src.count("return _commit_script(") >= 3
     # load → apply_save → 書き込み → 履歴追記 がすべて同じ with ブロック内（インデントが深い）
     for needle in ("current = _load(sp)", "collab.apply_save(", "_atomic_write(sp,", "collab.append_history(hp, entry)"):
         assert needle in block, needle
     assert block.index("with _save_critical_section(sp):") < block.index("current = _load(sp)")
+
+
+# ---- 行 ID の自動採番（混合 payload での重複バグ修正） ----
+
+
+def test_mixed_payload_assigns_unique_ids_and_keeps_existing_ids():
+    """既存 id 付き行 + id 無しの新規行を混ぜた payload でも id が重複せず、既存 id は変わらない。"""
+    old = [
+        {"id": f"L{i:04d}", "at": float(i), "text": f"old{i}", "locked": False}
+        for i in range(1, 6)
+    ]
+    cur = _script(old, rev=2)
+    # 再現パターン: 既存行（L0001〜L0005）に、id 無しの新規行を挟む（12 行）
+    payload_lines = [
+        {"id": "L0001", "at": 0.5, "text": "old1"},
+        {"at": 1.5, "text": "new-a"},
+        {"id": "L0002", "at": 2.0, "text": "old2"},
+        {"at": 2.5, "text": "new-b"},
+        {"id": "L0003", "at": 3.0, "text": "old3"},
+        {"at": 3.5, "text": "new-c"},
+        {"id": "L0004", "at": 4.0, "text": "old4"},
+        {"at": 4.5, "text": "new-d"},
+        {"id": "L0005", "at": 5.0, "text": "old5"},
+        {"at": 5.5, "text": "new-e"},
+        {"at": 6.0, "text": "new-f"},
+        {"at": 6.5, "text": "new-g"},
+    ]
+    new, entry = C.apply_save(cur, {"meta": cur["meta"], "lines": payload_lines}, by="human", base_revision=2, ts=1000.0)
+    ids = [l["id"] for l in new["lines"]]
+    assert len(ids) == 12
+    assert len(set(ids)) == 12, f"duplicate ids: {ids}"
+    # 既存行の id は変わらない（text で引く）
+    by_text = {l["text"]: l["id"] for l in new["lines"]}
+    for i in range(1, 6):
+        assert by_text[f"old{i}"] == f"L{i:04d}"
+    # 新規行は既存 id・payload 内の全 id と重複しない新番号（最大+1 以降）
+    new_ids = [by_text[t] for t in ("new-a", "new-b", "new-c", "new-d", "new-e", "new-f", "new-g")]
+    assert all(n > "L0005" for n in new_ids), new_ids
+    assert entry is not None and len(entry["changes"]) > 0
+
+
+def test_legacy_full_payload_without_any_ids_keeps_index_inherited_ids_and_appends_fresh():
+    old = [{"id": f"L{i:04d}", "at": float(i), "text": f"row{i}"} for i in range(1, 4)]
+    cur = _script(old, rev=1)
+    # 旧クライアント: 全行 id 無し（既存 3 行の文言変更 + 4 行目を追加）
+    payload_lines = [
+        {"at": 1.0, "text": "row1-edited"},
+        {"at": 2.0, "text": "row2"},
+        {"at": 3.0, "text": "row3"},
+        {"at": 4.0, "text": "row4-new"},
+    ]
+    new, _ = C.apply_save(cur, {"meta": cur["meta"], "lines": payload_lines}, by="human", base_revision=1, ts=2000.0)
+    assert [l["id"] for l in new["lines"]] == ["L0001", "L0002", "L0003", "L0004"]
+    assert new["lines"][0]["text"] == "row1-edited" and new["lines"][3]["text"] == "row4-new"
+
+
+def test_duplicate_explicit_ids_in_payload_are_reassigned_unique():
+    old = [{"id": "L0001", "at": 1.0, "text": "a"}, {"id": "L0002", "at": 2.0, "text": "b"}]
+    cur = _script(old, rev=1)
+    payload_lines = [
+        {"id": "L0001", "at": 1.0, "text": "a"},
+        {"id": "L0001", "at": 2.0, "text": "dup"},
+        {"id": "L0002", "at": 3.0, "text": "b"},
+    ]
+    new, _ = C.apply_save(cur, {"meta": cur["meta"], "lines": payload_lines}, by="human", base_revision=1, ts=3000.0)
+    ids = [l["id"] for l in new["lines"]]
+    assert len(set(ids)) == 3, ids
+    assert ids[0] == "L0001" and ids[2] == "L0002"
+    assert ids[1] not in ("L0001", "L0002") and ids[1] > "L0002"
+
+
+def test_add_new_lines_allocates_unique_ids_and_inserts_by_at():
+    existing = [
+        {"id": "L0001", "at": 1.0, "text": "a", "locked": True},
+        {"id": "L0002", "at": 5.0, "text": "b", "locked": False},
+    ]
+    merged, added = C.add_new_lines(existing, [
+        {"at": 3.0, "text": "mid", "color": "#FFFFFF"},
+        {"at": 0.5, "text": "head", "size": 50, "pos": {"x": 10, "y": 20}},
+    ])
+    assert [l["text"] for l in merged] == ["head", "a", "mid", "b"]  # at 昇順の位置に挿入
+    assert [l["id"] for l in added] == ["L0003", "L0004"]  # 渡した順に採番（mid → head）
+    assert [l["id"] for l in merged] == ["L0004", "L0001", "L0003", "L0002"]
+    assert all(l["locked"] is False for l in added)
+    assert merged[1]["locked"] is True  # 既存 locked はそのまま
+    assert added[0]["color"] == "#FFFFFF" and added[1]["size"] == 50 and added[1]["pos"] == {"x": 10, "y": 20}
+
+
+def test_replace_block_removes_only_unlocked_in_range_and_reports_skipped():
+    existing = [
+        {"id": "L0001", "at": 1.0, "text": "keep-head", "locked": False},
+        {"id": "L0002", "at": 2.0, "text": "rm1", "locked": False},
+        {"id": "L0003", "at": 2.5, "text": "locked-inside", "locked": True},
+        {"id": "L0004", "at": 3.5, "text": "rm2", "locked": False},
+        {"id": "L0005", "at": 5.0, "text": "keep-tail", "locked": False},
+    ]
+    merged, added, removed, skipped = C.replace_block_lines(existing, 2.0, 4.0, [
+        {"at": 2.2, "text": "new1"},
+        {"at": 3.0, "text": "new2"},
+        {"at": 3.9, "text": "new3"},
+    ])
+    assert removed == ["L0002", "L0004"]
+    assert skipped == ["L0003"]
+    assert [l["text"] for l in merged] == ["keep-head", "new1", "locked-inside", "new2", "new3", "keep-tail"]
+    ids = [l["id"] for l in merged]
+    assert len(set(ids)) == len(ids) == 6
+    assert "L0003" in ids and all(i > "L0005" for i in [a["id"] for a in added])
+
+
+def test_invalid_new_lines_raise_value_error():
+    import pytest
+
+    with pytest.raises(ValueError):
+        C.add_new_lines([], [{"text": "no at"}])
+    with pytest.raises(ValueError):
+        C.add_new_lines([], [{"at": "x", "text": "bad at"}])
+    with pytest.raises(ValueError):
+        C.add_new_lines([], [{"at": 1, "text": 3}])
+    with pytest.raises(ValueError):
+        C.add_new_lines([], ["not a dict"])

@@ -53,6 +53,8 @@ open_project = _handler("open_project")
 list_lines = _handler("list_lines")
 update_line = _handler("update_line")
 move_line = _handler("move_line")
+add_lines = _handler("add_lines")
+replace_block = _handler("replace_block")
 save_project = _handler("save_project")
 render = _handler("render")
 job_status = _handler("job_status")
@@ -62,6 +64,8 @@ HANDLERS = {
     "cutline_list_lines": list_lines,
     "cutline_update_line": update_line,
     "cutline_move_line": move_line,
+    "cutline_add_lines": add_lines,
+    "cutline_replace_block": replace_block,
     "cutline_save_project": save_project,
     "cutline_render": render,
     "cutline_job_status": job_status,

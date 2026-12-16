@@ -76,7 +76,7 @@ const TICK_MIN_PX_ULTRA = 96
 // sdk/open-workspace.ts が振る pane id は `plugin-workspace:<key>`（key = プラグイン id）。
 // プラグインの panes contribution として登録すると source が 'plugin:<id>' になり、tree/store.ts の
 // closeTreePane が「プラグイン唯一のペインを閉じる = setPluginEnabled(pluginId,false)」を走らせて、
-// ✕ を押した瞬間にプラグイン全体（route / nav / ステータスバー / ⌘K / 7 ツール）が消えてしまう。
+// ✕ を押した瞬間にプラグイン全体（route / nav / ステータスバー / ⌘K / 9 ツール）が消えてしまう。
 // openWorkspace はホスト所有のペイン（source なし + registerPaneCloser）なので、✕ で閉じても
 // そのペインだけが片付き、プラグインは無効化されない（詳細は下の「右パネルのペイン」節）。
 const WORKSPACE_KEY = ID
@@ -3498,7 +3498,7 @@ function EditorPage({ ctx }) {
  *    メインのワークスペースタブになる（SDK の仕様。従来のペインと同じく右カラム希望なら portal シェルで使う）。
  *  - ホスト所有（source なし + registerPaneCloser）なので、タブの ✕・右クリック Close・⌘W は tree/store.ts の
  *    closeTreePane の「プラグイン唯一のペインを閉じる → setPluginEnabled(false)」分岐に入らず、そのペインだけを
- *    unregister + removeTreePane する。route / nav / ステータスバー / ⌘K / 7 ツールは無効化されない。
+ *    unregister + removeTreePane する。route / nav / ステータスバー / ⌘K / 9 ツールは無効化されない。
  *  - 閉じたペインは登録ごと消える（dismiss ではない）ので、再表示は openWorkspace をもう一度呼ぶ。
  *    同じ pane id で再登録されるため、開いていたときと同じ位置・状態で戻る。
  *  - `+`（Open in this panel）メニューは hermes-agent の PortalPanelAddToolMenu が panes contribution と

@@ -1,6 +1,6 @@
 """Cutline — Hermes プラグイン（エージェント側）。
 
-- Hermes ツールとして cutline_* を 7 つ登録する（実体は同梱 server/mcp_server.py）。
+- Hermes ツールとして cutline_* を 9 つ登録する（実体は同梱 server/mcp_server.py）。
 - 同梱スキル skills/<name>/SKILL.md を ctx.register_skill で登録する（cutline:<name>）。
 - デスクトップ UI は desktop/plugin.js、バックエンドは dashboard/plugin_api.py
   （同梱エディタサーバー server/app.py を自動起動・中継する）。

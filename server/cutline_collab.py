@@ -176,19 +176,48 @@ def _payload_lines(lines: list[dict], old_lines: list[dict], *, keep_locked_from
     """保存 payload の行を正規化する。
 
     - id が無い行（旧クライアント）は、同じ index の既存行の id を引き継ぐ（並び替えが無い通常編集を救う）。
+      ただしその id が payload の別行で明示使用済み・割当済みなら引き継がず新規採番する。
+    - 新規採番は「payload 内の明示 id ∪ 既存台本の全 id ∪ 割当済み」の最大値+1（空き番）で、必ず一意。
+    - payload 内で明示 id が重複した場合は、2 回目以降を新規採番に回して一意性を保つ。
     - ツール由来の保存では locked を payload から変更させない（既存の値を維持）。
     """
     out = [dict(line) for line in (lines or []) if isinstance(line, dict)]
-    used = {str(line["id"]) for line in out if line.get("id")}
+    old_by_index = {i: str(line["id"]) for i, line in enumerate(old_lines or []) if isinstance(line, dict) and line.get("id")}
+    old_ids = {str(line["id"]) for line in (old_lines or []) if isinstance(line, dict) and line.get("id")}
+
+    # 1) payload の明示 id を集計。重複は 2 回目以降を新規採番へ回す
+    used_all = set(old_ids)
+    explicit: set[str] = set()
+    dup_indices: list[int] = []
     for i, line in enumerate(out):
-        if not line.get("id"):
-            if i < len(old_lines) and old_lines[i].get("id"):
-                line["id"] = str(old_lines[i]["id"])
-            else:
-                line["id"] = _next_id(used)
+        lid = line.get("id")
+        if lid is None or lid == "":
+            continue
+        lid = str(lid)
+        line["id"] = lid
+        if lid in explicit:
+            dup_indices.append(i)
         else:
-            line["id"] = str(line["id"])
-    old_by_id = {str(l.get("id")): l for l in old_lines if l.get("id")}
+            explicit.add(lid)
+    used_all |= explicit
+    for i in dup_indices:
+        out[i]["id"] = _next_id(used_all)
+
+    # 2) id の無い行: 安全なら同じ index の既存 id を引き継ぎ、そうでなければ新規採番
+    assigned = {str(line["id"]) for line in out if line.get("id")}
+    for i, line in enumerate(out):
+        if line.get("id"):
+            continue
+        cand = old_by_index.get(i)
+        if cand and cand not in assigned:
+            line["id"] = cand
+            assigned.add(cand)
+            used_all.add(cand)
+        else:
+            line["id"] = _next_id(used_all)
+            assigned.add(line["id"])
+
+    old_by_id = {str(l.get("id")): l for l in (old_lines or []) if isinstance(l, dict) and l.get("id")}
     for line in out:
         prev = old_by_id.get(str(line["id"]), {})
         if keep_locked_from_old:
@@ -198,6 +227,104 @@ def _payload_lines(lines: list[dict], old_lines: list[dict], *, keep_locked_from
         if "origin" not in line and isinstance(prev.get("origin"), dict):
             line["origin"] = prev["origin"]
     return out
+
+
+def used_ids(lines: list[dict] | None) -> set[str]:
+    """行リストが使用している id の集合。"""
+    return {str(l["id"]) for l in (lines or []) if isinstance(l, dict) and l.get("id")}
+
+
+def prepare_new_lines(raw_lines: list[dict] | None, used: set[str]) -> list[dict]:
+    """新規行（at / text 必須、size/color/pos 任意）を正規化して id を採番する。
+
+    id は ``used`` に無いものを最大値+1 から割り当て、``used`` に追加する。locked は持たせない。
+    不正な入力は ValueError。
+    """
+    out: list[dict] = []
+    for raw in raw_lines or []:
+        if not isinstance(raw, dict):
+            raise ValueError("each line must be an object")
+        at = raw.get("at")
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            raise ValueError("line.at must be a number")
+        text = raw.get("text")
+        if not isinstance(text, str):
+            raise ValueError("line.text must be a string")
+        line: dict[str, Any] = {"id": _next_id(used), "at": float(at), "text": text, "locked": False}
+        size = raw.get("size")
+        if isinstance(size, (int, float)) and not isinstance(size, bool):
+            line["size"] = int(size)
+        color = raw.get("color")
+        if isinstance(color, str) and color:
+            line["color"] = color
+        pos = raw.get("pos")
+        if isinstance(pos, dict) and "x" in pos and "y" in pos:
+            try:
+                line["pos"] = {"x": int(pos["x"]), "y": int(pos["y"])}
+            except (TypeError, ValueError):
+                raise ValueError("line.pos.x/y must be integers") from None
+        out.append(line)
+    return out
+
+
+def insert_lines_by_at(existing: list[dict], new_lines: list[dict]) -> list[dict]:
+    """at 昇順の位置へ新しい行を挿入した新しいリストを返す（既存行の相対順は変えない）。"""
+    out = [dict(l) for l in (existing or []) if isinstance(l, dict)]
+    for nl in sorted(new_lines, key=lambda l: float(l.get("at", 0) or 0)):
+        at = float(nl.get("at", 0) or 0)
+        idx = len(out)
+        for i, line in enumerate(out):
+            try:
+                cur = float(line.get("at", 0) or 0)
+            except (TypeError, ValueError):
+                cur = 0.0
+            if cur > at:
+                idx = i
+                break
+        out.insert(idx, dict(nl))
+    return out
+
+
+def add_new_lines(existing: list[dict], raw_new: list[dict] | None) -> tuple[list[dict], list[dict]]:
+    """既存行に新規行を追加する。戻り値 ``(merged_lines, added_lines)``（added は id 採番済み）。"""
+    used = used_ids(existing)
+    added = prepare_new_lines(raw_new, used)
+    merged = insert_lines_by_at(existing, added)
+    return merged, added
+
+
+def replace_block_lines(
+    existing: list[dict], start: float, end: float, raw_new: list[dict] | None
+) -> tuple[list[dict], list[dict], list[str], list[str]]:
+    """``start <= at < end`` の未ロック行を削除して新規行を挿入する。
+
+    戻り値 ``(merged_lines, added_lines, removed_ids, skipped_locked_ids)``。
+    locked の行は範囲内でも残し、skipped_locked_ids で返す。
+    """
+    lo, hi = float(start), float(end)
+    kept: list[dict] = []
+    removed: list[str] = []
+    skipped: list[str] = []
+    for line in existing or []:
+        if not isinstance(line, dict):
+            continue
+        try:
+            at = float(line.get("at", 0) or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        if lo <= at < hi:
+            if line.get("locked"):
+                skipped.append(str(line.get("id")))
+                kept.append(dict(line))
+            else:
+                removed.append(str(line.get("id")))
+        else:
+            kept.append(dict(line))
+    # 削除した id も含めて全既存 id を使用済み扱い（新規行が削除行の id を再利用して差分を壊さない）
+    used = used_ids(existing)
+    added = prepare_new_lines(raw_new, used)
+    merged = insert_lines_by_at(kept, added)
+    return merged, added, removed, skipped
 
 
 def apply_save(

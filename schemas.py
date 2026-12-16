@@ -1,6 +1,6 @@
 """cutline エージェントツールのスキーマ（LLM が読む定義）。
 
-同梱の MCP サーバー（server/mcp_server.py）と同じ 7 操作を Hermes ツールとして出す。
+同梱の MCP サーバー（server/mcp_server.py）と同じ 9 操作を Hermes ツールとして出す。
 名前はコアのツールと衝突しないよう cutline_ を前置する。
 """
 from __future__ import annotations
@@ -58,6 +58,74 @@ MOVE_LINE = {
     },
 }
 
+ADD_LINES = {
+    "name": "cutline_add_lines",
+    "description": (
+        "台本に行を追加する（lines=[{at, text, size?, color?, pos?}] を複数まとめて可）。"
+        "id は自動採番（一意）・at 昇順の位置に挿入・origin を記録し、既存の locked 行には影響しない。"
+        "save=true（既定）なら保存まで行い base_revision の楽観ロックに従う（409 は error=revision_conflict なので"
+        " cutline_list_lines で読み直してから再実行）。save=false は編集のみで後で cutline_save_project。"
+        "返り値: added（id/at/text）, added_ids, added_count, revision, lines（総行数）, saved。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "lines": {
+                "type": "array",
+                "description": "追加する行（at=開始秒・text=文言は必須、size/color/pos は任意）",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "at": {"type": "number", "description": "開始秒"},
+                        "text": {"type": "string", "description": "字幕文言"},
+                        "size": {"type": "integer", "description": "文字サイズ"},
+                        "color": {"type": "string", "description": "#RRGGBB"},
+                        "pos": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}},
+                    },
+                    "required": ["at", "text"],
+                },
+            },
+            "save": {"type": "boolean", "description": "true（既定）で即保存、false は編集のみ"},
+        },
+        "required": ["lines"],
+    },
+}
+
+REPLACE_BLOCK = {
+    "name": "cutline_replace_block",
+    "description": (
+        "start <= at < end の範囲の行を渡した lines に置き換える（範囲内の未ロック行を削除して新規追加。"
+        "locked の行は範囲内でも残し skipped_locked_ids で返す）。1 リクエスト＝1 保存で原子的"
+        "（base_revision 楽観ロック、409 は error=revision_conflict）。save=false は編集のみ。"
+        "返り値: removed_ids, removed_count, added（id/at/text）, added_count, skipped_locked_ids,"
+        " skipped_locked_count, revision, lines, saved。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "start": {"type": "number", "description": "置換範囲の開始秒（含む）"},
+            "end": {"type": "number", "description": "置換範囲の終了秒（含まない）"},
+            "lines": {
+                "type": "array",
+                "description": "範囲内に置く新しい行（空配列なら範囲内の未ロック行を削除）",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "at": {"type": "number"},
+                        "text": {"type": "string"},
+                        "size": {"type": "integer"},
+                        "color": {"type": "string"},
+                        "pos": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}},
+                    },
+                    "required": ["at", "text"],
+                },
+            },
+            "save": {"type": "boolean", "description": "true（既定）で即保存、false は編集のみ"},
+        },
+        "required": ["start", "end", "lines"],
+    },
+}
+
 SAVE_PROJECT = {
     "name": "cutline_save_project",
     "description": "編集内容を台本JSONへ保存する（base_revision による楽観ロック。409 revision_conflict なら読み直して再実行。バックアップ自動作成）。",
@@ -89,4 +157,4 @@ JOB_STATUS = {
     },
 }
 
-ALL = [OPEN_PROJECT, LIST_LINES, UPDATE_LINE, MOVE_LINE, SAVE_PROJECT, RENDER, JOB_STATUS]
+ALL = [OPEN_PROJECT, LIST_LINES, UPDATE_LINE, MOVE_LINE, ADD_LINES, REPLACE_BLOCK, SAVE_PROJECT, RENDER, JOB_STATUS]

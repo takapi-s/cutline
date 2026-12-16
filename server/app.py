@@ -167,6 +167,21 @@ class SavePayload(BaseModel):
     by: str | None = None
 
 
+class EditLinesPayload(BaseModel):
+    """行の追加／範囲置換ツール用（/api/add_lines, /api/replace_block）。"""
+    script_path: str
+    project_dir: str | None = None
+    source_video: str | None = None
+    lines: list[dict]
+    base_revision: int | None = None
+    by: str | None = None
+
+
+class ReplaceBlockPayload(EditLinesPayload):
+    start: float
+    end: float
+
+
 class RenderPayload(BaseModel):
     script_path: str
     project_dir: str
@@ -326,27 +341,46 @@ def bgm_audio(path: str = Query(...)) -> FileResponse:
     return FileResponse(p, media_type=AUDIO_MIME.get(p.suffix.lower(), "application/octet-stream"))
 
 
-@app.post("/api/save")
-def save(payload: SavePayload):
-    sp = _safe(payload.script_path, PROJECT_ROOTS)
-    meta = dict(payload.meta or {})
-    # プロジェクト = 台本 + 元動画 + 作業ディレクトリ（FR-P1）。クライアントが meta に持ってこなくても
-    # 保存リクエストの値を台本 JSON の meta に必ず書き込む（既存 meta の他キーは保持）
-    meta["source_video"] = payload.source_video
-    meta["project_dir"] = payload.project_dir
+def _prepare_meta(raw_meta, source_video, project_dir) -> dict:
+    """保存する meta を作る。source_video / project_dir は None でなければ必ず上書きする。"""
+    meta = dict(raw_meta or {}) if isinstance(raw_meta, dict) else {}
+    if source_video is not None:
+        meta["source_video"] = source_video
+    if project_dir is not None:
+        meta["project_dir"] = project_dir
     if "audio" in meta:
         meta["audio"] = audio_settings.normalize_audio(meta.get("audio"))
         _check_bgm(meta["audio"]["bgm"]["path"])
+    return meta
+
+
+def _commit_script(
+    sp: Path,
+    meta: dict,
+    lines: list[dict],
+    base_revision: int | None,
+    by: str | None,
+    *,
+    transform=None,
+):
+    """保存の唯一の実体。load→（transform）→apply_save→書き込み→履歴追記を同じ排他内で行う。
+
+    transform(current) -> (meta, lines, extra) を渡すと、現在台本を読んだ直後に
+    行の追加・置換を行ってから apply_save する（add_lines / replace_block 用）。
+    """
     hp = collab.history_path(sp)
     # 同一台本の同時保存はここで直列化する（load→apply_save→書き込み→履歴追記を排他）。
     with _save_critical_section(sp):
         current = _load(sp) if sp.is_file() else {"meta": {}, "lines": [], "revision": 0}
+        extra: dict = {}
+        if transform is not None:
+            meta, lines, extra = transform(current)
         try:
             script, entry = collab.apply_save(
                 current,
-                {"meta": meta, "lines": payload.lines},
-                by=payload.by or "human",
-                base_revision=payload.base_revision,
+                {"meta": meta, "lines": lines},
+                by=by or "human",
+                base_revision=base_revision,
             )
         except collab.RevisionConflict as exc:
             body = collab.conflict_body(sp, current, exc.current_revision, exc.base_revision)
@@ -371,17 +405,97 @@ def save(payload: SavePayload):
                 updated = dict(current) if isinstance(current, dict) else dict(script)
                 updated["meta"] = meta
                 _atomic_write(sp, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
-                return {"ok": True, "saved": str(sp), "unchanged": True, "meta_updated": True,
-                        "lines": len(script["lines"]), "revision": script["revision"], "changed": 0}
-            return {"ok": True, "saved": str(sp), "unchanged": True, "lines": len(script["lines"]),
-                    "revision": script["revision"], "changed": 0}
+                out = {"ok": True, "saved": str(sp), "unchanged": True, "meta_updated": True,
+                       "lines": len(script["lines"]), "revision": script["revision"], "changed": 0}
+                out.update(extra)
+                return out
+            out = {"ok": True, "saved": str(sp), "unchanged": True, "lines": len(script["lines"]),
+                   "revision": script["revision"], "changed": 0}
+            out.update(extra)
+            return out
         backup = sp.parent / f"{sp.stem}.bak-{time.strftime('%Y%m%d-%H%M%S')}{sp.suffix}"
         if sp.is_file():
             shutil.copy2(sp, backup)
         _atomic_write(sp, json.dumps(script, ensure_ascii=False, indent=2) + "\n")
         collab.append_history(hp, entry)
-        return {"ok": True, "saved": str(sp), "lines": len(script["lines"]), "revision": script["revision"],
-                "changed": len(entry["changes"]), "by": entry["by"], "at": entry["at"]}
+        out = {"ok": True, "saved": str(sp), "lines": len(script["lines"]), "revision": script["revision"],
+               "changed": len(entry["changes"]), "by": entry["by"], "at": entry["at"]}
+        out.update(extra)
+        return out
+
+
+@app.post("/api/save")
+def save(payload: SavePayload):
+    sp = _safe(payload.script_path, PROJECT_ROOTS)
+    # プロジェクト = 台本 + 元動画 + 作業ディレクトリ（FR-P1）。クライアントが meta に持ってこなくても
+    # 保存リクエストの値を台本 JSON の meta に必ず書き込む（既存 meta の他キーは保持）
+    meta = _prepare_meta(payload.meta, payload.source_video, payload.project_dir)
+    return _commit_script(sp, meta, payload.lines, payload.base_revision, payload.by or "human")
+
+
+@app.post("/api/add_lines")
+def add_lines(payload: EditLinesPayload):
+    """行を追加して 1 回の保存として確定する（id 自動採番・at 昇順挿入・origin/履歴/バックアップは既存保存と同一）。"""
+    sp = _safe(payload.script_path, PROJECT_ROOTS)
+    if payload.project_dir is not None:
+        _safe(payload.project_dir, OUTPUT_ROOTS)
+    if payload.source_video is not None:
+        _safe(payload.source_video, MEDIA_ROOTS)
+    if not payload.lines:
+        raise HTTPException(400, "lines must not be empty")
+
+    def transform(current):
+        norm = collab.normalize_script(current)["lines"]
+        try:
+            merged, added = collab.add_new_lines(norm, payload.lines)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        meta = _prepare_meta(current.get("meta"), payload.source_video, payload.project_dir)
+        info = {
+            "added": [{"id": l["id"], "at": l["at"], "text": l["text"]} for l in added],
+            "added_ids": [l["id"] for l in added],
+            "added_count": len(added),
+        }
+        return meta, merged, info
+
+    return _commit_script(sp, {}, [], payload.base_revision, payload.by or "human", transform=transform)
+
+
+@app.post("/api/replace_block")
+def replace_block(payload: ReplaceBlockPayload):
+    """start <= at < end の未ロック行を削除し、lines を追加して 1 回の保存として確定する。
+
+    locked の行は範囲内でも残し skipped_locked_ids / skipped_locked_count で返す。
+    """
+    sp = _safe(payload.script_path, PROJECT_ROOTS)
+    if payload.project_dir is not None:
+        _safe(payload.project_dir, OUTPUT_ROOTS)
+    if payload.source_video is not None:
+        _safe(payload.source_video, MEDIA_ROOTS)
+    if float(payload.end) < float(payload.start):
+        raise HTTPException(400, "end must be >= start")
+
+    def transform(current):
+        norm = collab.normalize_script(current)["lines"]
+        try:
+            merged, added, removed, skipped = collab.replace_block_lines(
+                norm, float(payload.start), float(payload.end), payload.lines
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        meta = _prepare_meta(current.get("meta"), payload.source_video, payload.project_dir)
+        info = {
+            "removed_ids": removed,
+            "removed_count": len(removed),
+            "added": [{"id": l["id"], "at": l["at"], "text": l["text"]} for l in added],
+            "added_ids": [l["id"] for l in added],
+            "added_count": len(added),
+            "skipped_locked_ids": skipped,
+            "skipped_locked_count": len(skipped),
+        }
+        return meta, merged, info
+
+    return _commit_script(sp, {}, [], payload.base_revision, payload.by or "human", transform=transform)
 
 
 @app.post("/api/render")

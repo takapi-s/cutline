@@ -7,6 +7,8 @@ provides_tools:
   - cutline_list_lines
   - cutline_update_line
   - cutline_move_line
+  - cutline_add_lines
+  - cutline_replace_block
   - cutline_save_project
   - cutline_render
   - cutline_job_status

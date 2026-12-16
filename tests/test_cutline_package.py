@@ -2,7 +2,7 @@
 
 - パッケージ構成（plugin.yaml / dashboard / desktop / server / skills）
 - 個人環境依存の既定値が残っていないこと（grep）
-- エージェント側 register(ctx): 7 ツール + 同梱スキル cutline:script-generation
+- エージェント側 register(ctx): 9 ツール + 同梱スキル cutline:script-generation
 - 同梱 MCP サーバー（server/mcp_server.py）をパッケージ内から読むこと
 - エディタサーバーの汎用既定値（CUTLINE_DATA_DIR / CUTLINE_PROJECTS_DIR / *_ROOTS）
 - plugin_api.py の自動起動（別 interpreter の probe: 実 server/app.py を一時データ根・空きポートで起動）
@@ -120,7 +120,7 @@ def test_register_ctx_registers_tools_and_bundled_skill():
         ctx = Ctx()
         pkg.register(ctx)
         names = [t["name"] for t in ctx.tools]
-        assert len(names) == 7 and all(n.startswith("cutline_") for n in names)
+        assert len(names) == 9 and all(n.startswith("cutline_") for n in names)
         assert all(t["toolset"] == "cutline" and callable(t["handler"]) for t in ctx.tools)
         assert len(ctx.skills) == 1, ctx.skills
         skill_name, skill_path, skill_desc = ctx.skills[0]
@@ -150,6 +150,7 @@ def test_tools_use_bundled_mcp_server_and_base_env(monkeypatch):
         assert mod.BASE == "http://127.0.0.1:19999", mod.BASE
         assert set(tools.HANDLERS) == {
             "cutline_open_project", "cutline_list_lines", "cutline_update_line", "cutline_move_line",
+            "cutline_add_lines", "cutline_replace_block",
             "cutline_save_project", "cutline_render", "cutline_job_status",
         }
     finally:
