@@ -132,7 +132,8 @@ def test_sdk_contract_usage():
     assert "area: STATUSBAR_AREAS.right" in src
     assert "Cutline を右パネルで開く" in src
     assert "host.revealPane" in src and "host.paneVisibility" in src
-    assert "readPaneClosed(ctx)" in src, "boot auto-open is skipped once the user closed the pane"
+    assert "openEditorPane(ctx, { background: true })" in src, "boot always auto-opens the pane (+ menu lists Cutline)"
+    assert "if (!readPaneClosed(ctx)) openEditorPane" not in src, "boot auto-open is not gated by previous close"
     # 狭幅は 2 段階（narrow <900 / ultra <520）で、ultra は 4 倍ズームで開く
     assert "const ULTRA_W = 520" in src
     assert "const ULTRA_ZOOM = 4" in src

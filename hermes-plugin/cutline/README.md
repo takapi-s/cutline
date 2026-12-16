@@ -128,11 +128,11 @@ host.openWorkspace('cutline', {
     `registerToolPanelPane` 済みペイン（`isRegisteredToolPanelPane`）から項目を作るため、**ペインが開いている間は
     「Cutline」行が出る**（`feat/desktop-panel-menu-plugin-panes` のパッチ適用時。クリックで前面化）。
     閉じると登録が消えるので、**閉じた後に `+` メニューから出すことはできない** → ⌘K かステータスバーを使う。
-- **起動時**: `ctx.storage`（`hermes.plugin.cutline.paneClosed`）に「ユーザーが ✕ で閉じた」ことを覚えており、
-  閉じたことがなければプラグイン読み込み時に自動で開く（従来どおり右カラムにタブがある状態）。`openWorkspace` は
-  内部で reveal するため、起動時の自動オープンでは直後に `host.revealPane('portal-overview')` で前面を Overview に
-  戻す。なお `openWorkspace` は右カラムを展開する（折りたたみは解除される）点に注意。
-  ユーザーが ✕ で閉じた場合は次回起動でも開かない（⌘K／ステータスバーで開けばまた自動オープンに戻る）。
+- **起動時**: プラグイン読み込み時に**毎回**自動で開く（右カラムに Cutline タブが用意され、`+` メニューにも
+  Cutline が最初から出る）。`openWorkspace` は内部で reveal するため、起動時の自動オープンでは直後に
+  `host.revealPane('portal-overview')` で前面を Overview に戻す。`openWorkspace` は右カラムを展開する
+  （折りたたみは解除される）点に注意。開いた後で ✕ で閉じた場合は ⌘K／ステータスバーで開き直す
+  （次回起動時はまた自動で開く。`ctx.storage` の `paneClosed` は直前のセッションで閉じた記録として残る）。
 - **ペインを閉じても編集中の内容は失わない**: ドキュメントはモジュールレベルの共有ストア（後述）にあり、
   ペインを閉じてもメモリに残る。未保存の変更は閉じる（アンマウント）時に共有ストアの `saveDocWithCtx`
   フォールバックが保存する（保存済みなら追加保存なし）。開き直すと同じ内容がそのまま表示される。

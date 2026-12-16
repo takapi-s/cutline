@@ -3400,7 +3400,7 @@ function EditorPage({ ctx }) {
  *    tool-panel として登録されるので、**開いている間は + メニューに「Cutline」が出る**。閉じると登録が
  *    消えるので + メニューからは出ない → 閉じた後の再表示は ⌘K「Cutline を右パネルで開く」かステータスバー
  *    「Cutline」を使う（どちらも常設のプラグイン登録で、ペインの開閉に影響されない）。
- *  - 起動時: ユーザーが ✕ で閉じたことを ctx.storage（paneClosed）に覚えていなければ自動で開く
+ *  - 起動時: 毎回自動で開く（登録済みの tool-panel ペインになるので + メニューにも出る）
  *    （従来の「右カラムにタブがある」状態を保つ）。openWorkspace は reveal まで行うため、起動時の自動
  *    オープンでは直後に Overview へ revealPane して前面を Overview に戻す。
  *  - 旧デスクトップ（host.openWorkspace が無い）ではフルページ /cutline にフォールバックする。 */
@@ -3594,7 +3594,8 @@ export default {
         render: () => jsx(EditorStatusItem, {}),
       },
     ])
-    // 初回、および前回ユーザーが ✕ で閉じていない起動では、右パネルのタブとして自動で開く。
-    if (!readPaneClosed(ctx)) openEditorPane(ctx, { background: true })
+    // 起動時は毎回、右パネルのタブとして開く（+ メニューに Cutline が出るのは登録済みペインなので、
+    // ブートからペインを登録しておく）。開いた後の ✕ は通常どおり使え、次回起動ではまた開く。
+    openEditorPane(ctx, { background: true })
   },
 }
