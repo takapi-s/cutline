@@ -350,7 +350,7 @@ function fakeRest(pathname, opts) {
   }
   if (p.startsWith('/revision')) return Promise.resolve({ script_path: q.get('script_path') || scripts[0].path, revision: 1, lines: 1, mtime: 0 })
   if (p.startsWith('/history')) return Promise.resolve({ script_path: q.get('script_path') || scripts[0].path, revision: 1, entries: [] })
-  if (p.startsWith('/audio_files')) return Promise.resolve({ files: [] })
+  if (p.startsWith('/audio_files')) return Promise.resolve({ files: [{ path: '/data/music/bgm.mp3', name: 'bgm.mp3' }] })
   if (p.startsWith('/save')) {
     const b = (opts && opts.body) || {}
     return Promise.resolve({ ok: true, saved: b.script_path, lines: (b.lines || []).length, revision: 2, changed: 1, by: 'human', at: '2026-12-16T00:00:00Z' })
@@ -488,8 +488,8 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
   let videoBytes = null
   try {
     const vidPath = path.join(tmp, 'clip.mp4')
-    execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=320x180:d=1:r=15',
-      '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '1', '-c:v', 'libx264', '-preset', 'ultrafast',
+    execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=320x180:d=8:r=15',
+      '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '8', '-c:v', 'libx264', '-preset', 'ultrafast',
       '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '64k', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', vidPath], { timeout: 30000 })
     if (fs.existsSync(vidPath)) videoBytes = fs.readFileSync(vidPath)
   } catch (e) { videoBytes = null }
@@ -509,6 +509,7 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
   }
   const lineWav = makeLineWav()
   await page.route('**/line_audio?**', (route) => route.fulfill({ status: 200, contentType: 'audio/wav', body: lineWav }))
+  await page.route('**/bgm_audio?**', (route) => route.fulfill({ status: 200, contentType: 'audio/wav', body: lineWav }))
   await page.route('**/thumb?**', (route) => route.fulfill({ status: 404, contentType: 'text/plain', body: 'no thumb' }))
   const pageErrors = []
   page.on('pageerror', (e) => pageErrors.push(String(e.message)))
@@ -1215,7 +1216,75 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
           }
         }
       })
-      const volBefore = await page.evaluate(() => document.querySelector('.ce-stage video').volume)
+      // AudioContext をラップして、初回 play での生成・gain ノード・MediaElementSource 接続を観測する
+      await page.evaluate(() => {
+        window.__ceMixDebug = { ctxs: 0, gains: [], sources: [], noApi: false }
+        const Orig = window.AudioContext || window.webkitAudioContext
+        if (!Orig) { window.__ceMixDebug.noApi = true; return }
+        const Wrapped = new Proxy(Orig, {
+          construct(target, args) {
+            const ctx = new target(...args)
+            window.__ceMixDebug.ctxs += 1
+            window.__ceMixDebug.ctx = ctx
+            try {
+              const cg = ctx.createGain.bind(ctx)
+              ctx.createGain = function () {
+                const g = cg()
+                window.__ceMixDebug.gains.push(g)
+                return g
+              }
+            } catch (e) { /* noop */ }
+            try {
+              const cm = ctx.createMediaElementSource.bind(ctx)
+              ctx.createMediaElementSource = function (el) {
+                const node = cm(el)
+                window.__ceMixDebug.sources.push({ tag: el.tagName || '', sync: el.dataset ? (el.dataset.ceLineAudioSync || '') : '', bgm: el.dataset ? (el.dataset.ceLiveBgm || '') : '' })
+                return node
+              }
+            } catch (e) { /* noop */ }
+            return ctx
+          },
+        })
+        window.AudioContext = Wrapped
+        if (window.webkitAudioContext) window.webkitAudioContext = Wrapped
+      })
+      const fakeAudio = async (idx, val) => {
+        await page.evaluate(({ idx, val }) => {
+          const el = document.querySelectorAll('.ce-audiobox input.ce-range')[idx]
+          if (!el) return
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(el, String(val))
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+        }, { idx, val })
+        await page.waitForTimeout(140)
+      }
+      const mixNow = () => page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        const a = document.querySelector('audio[data-ce-line-audio-sync="1"]')
+        const lb = document.querySelector('audio[data-ce-live-bgm="1"]')
+        const dbg = window.__ceMixDebug || {}
+        return {
+          mode: v ? (v.dataset.ceMixMode || '') : '',
+          videoVol: v ? v.volume : null,
+          videoPaused: v ? v.paused : null,
+          gameTarget: v ? Number(v.dataset.ceGameGain || '') : null,
+          duck: v ? v.dataset.ceDuck || '' : '',
+          audioVol: a ? a.volume : null,
+          audioPaused: a ? a.paused : null,
+          voiceTarget: a ? Number(a.dataset.ceVoiceGain || '') : null,
+          bgmVol: lb ? lb.volume : null,
+          bgmPaused: lb ? lb.paused : null,
+          bgmSrc: lb ? (lb.getAttribute('src') || '') : '',
+          bgmLoop: lb ? lb.loop : null,
+          bgmTime: lb ? lb.currentTime : null,
+          bgmTarget: lb ? Number(lb.dataset.ceBgmGain || '') : null,
+          gains: Array.isArray(dbg.gains) ? dbg.gains.map((g) => Number(g.gain && g.gain.value)) : [],
+          ctxs: Number(dbg.ctxs || 0),
+          sources: Array.isArray(dbg.sources) ? dbg.sources.length : 0,
+          noApi: Boolean(dbg.noApi),
+        }
+      })
       await page.evaluate(() => {
         const v = document.querySelector('.ce-stage video')
         if (v) { try { v.currentTime = 0.3 } catch (e) {} }
@@ -1235,23 +1304,135 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
           videoPaused: v ? v.paused : null,
           videoVol: v ? v.volume : null,
           note: (document.querySelector('.ce-sync-note') || {}).textContent || '',
+          mix: window.__ceMixDebug ? {
+            ctxs: Number(window.__ceMixDebug.ctxs || 0),
+            gains: window.__ceMixDebug.gains.map((g) => Number(g.gain && g.gain.value)),
+            sources: window.__ceMixDebug.sources.length,
+            noApi: Boolean(window.__ceMixDebug.noApi),
+            mode: v ? (v.dataset.ceMixMode || '') : '',
+            gameTarget: v ? Number(v.dataset.ceGameGain || '') : null,
+            duck: v ? (v.dataset.ceDuck || '') : '',
+            voiceTarget: a ? Number(a.dataset.ceVoiceGain || '') : null,
+          } : null,
         }
       })
       check('browser sync: pressing play triggers line_audio playback for the active line (dummy WAV)',
         syncState.plays.length >= 1 && syncState.plays.some((p) => String(p.src).includes('/line_audio?') && String(p.src).includes('index=0'))
         && syncState.src.includes('/line_audio?') && syncState.src.includes('index=0') && syncState.syncIndex === '0',
         syncState)
-      check('browser sync: line audio element is playing during video playback and video volume untouched',
-        syncState.paused === false && syncState.videoPaused === false && syncState.videoVol === volBefore,
+      check('browser sync: line audio element is playing during video playback',
+        syncState.paused === false && syncState.videoPaused === false,
         syncState)
+      const mix = syncState.mix || {}
+      const isWebAudio = mix.mode === 'webaudio' && mix.ctxs >= 1 && mix.gains.length >= 3
+      check('browser mix: first play creates AudioContext + 3 MediaElementSource gains (or HTML fallback) and applies meta.audio',
+        isWebAudio
+          ? (mix.sources >= 3 && mix.gains[0] !== undefined && Math.abs(mix.gains[0] - 0.075) < 0.04 && Math.abs((mix.gains[1] === undefined ? 1 : mix.gains[1]) - 1) < 0.05 && syncState.videoVol === 1 && mix.duck === '1' && Math.abs(mix.gameTarget - 0.075) < 0.01)
+          : (syncState.videoVol !== null && Math.abs(syncState.videoVol - 0.075) < 0.04 && Math.abs((syncState.mix && syncState.mix.gameTarget) - 0.075) < 0.01),
+        { mix, videoVol: syncState.videoVol })
+
+      check('browser mix: Chromium uses Web Audio AudioContext for the live mix (native API available)',
+        mix.noApi || (mix.ctxs >= 1 && mix.mode === 'webaudio' && mix.gains.length >= 3 && mix.sources >= 3),
+        mix)
+
+      /* ---- スライダー/トグルの変更を再生中に即時反映（ライブミックス） ---- */
+      const tabAudioBtn = page.locator('.ce-tabs button', { hasText: '音声' })
+      if (await tabAudioBtn.count()) { await tabAudioBtn.first().click(); await page.waitForTimeout(160) }
+      const rangeCount = await page.locator('.ce-audiobox input.ce-range').count()
+      check('browser mix: audio mix panel ranges present (voice/game/bgm)', rangeCount >= 3, rangeCount)
+      if (rangeCount >= 3) {
+        await fakeAudio(0, -6) // ナレーション -6 dB -> 0.501
+        const m1 = await mixNow()
+        const m1ok = m1.mode === 'webaudio'
+          ? (m1.gains[1] !== undefined && Math.abs(m1.gains[1] - 0.5012) < 0.03 && Math.abs(m1.voiceTarget - 0.5012) < 0.01 && m1.audioVol === 1)
+          : (Math.abs(m1.audioVol - 0.5012) < 0.03 && Math.abs(m1.voiceTarget - 0.5012) < 0.01)
+        check('browser mix: narration voice_db slider change reflects immediately (gain / volume)', m1ok, m1)
+        await fakeAudio(1, 0.8) // ゲーム音 0.8（ダッキング中なので 0.2）
+        const m2 = await mixNow()
+        const m2ok = m2.mode === 'webaudio'
+          ? (m2.gains[0] !== undefined && Math.abs(m2.gains[0] - 0.2) < 0.03 && Math.abs(m2.gameTarget - 0.2) < 0.01 && m2.duck === '1')
+          : (Math.abs(m2.videoVol - 0.2) < 0.03 && Math.abs(m2.gameTarget - 0.2) < 0.01)
+        check('browser mix: game_volume slider change reflects immediately while ducked (0.8*0.25=0.2)', m2ok, m2)
+        const duckSw = page.locator('.ce-audiobox input[type="checkbox"][role="switch"]')
+        if (await duckSw.count()) {
+          await duckSw.first().click()
+          await page.waitForTimeout(160)
+          const m3 = await mixNow()
+          const m3ok = m3.mode === 'webaudio'
+            ? (Math.abs(m3.gains[0] - 0.8) < 0.03 && Math.abs(m3.gameTarget - 0.8) < 0.01)
+            : (Math.abs(m3.videoVol - 0.8) < 0.03 && Math.abs(m3.gameTarget - 0.8) < 0.01)
+          check('browser mix: ducking OFF reflects immediately (game gain = 0.8)', m3ok, m3)
+          await duckSw.first().click()
+          await page.waitForTimeout(160)
+          const m4 = await mixNow()
+          const m4ok = m4.mode === 'webaudio'
+            ? (Math.abs(m4.gains[0] - 0.2) < 0.03 && Math.abs(m4.gameTarget - 0.2) < 0.01)
+            : (Math.abs(m4.videoVol - 0.2) < 0.03 && Math.abs(m4.gameTarget - 0.2) < 0.01)
+          check('browser mix: ducking ON reflects immediately again (0.2)', m4ok, m4)
+        } else {
+          check('browser mix: ducking switch exists', false, 'missing switch')
+        }
+        // BGM を選択して動画再生と同時にループ再生・音量即時反映
+        const bgmSel = page.locator('.ce-audiobox select').first()
+        if (await bgmSel.count()) {
+          await bgmSel.selectOption('/data/music/bgm.mp3')
+          await page.waitForTimeout(450)
+          const b1 = await mixNow()
+          const bgmGainOk = b1.mode === 'webaudio'
+            ? (b1.gains[2] !== undefined && Math.abs(b1.gains[2] - 0.15) < 0.03 && b1.bgmVol === 1)
+            : (Math.abs(b1.bgmVol - 0.15) < 0.03)
+          check('browser mix: BGM selected during playback starts live loop through bgm gain (default 0.15)',
+            b1.bgmSrc.includes('/bgm_audio?') && b1.bgmSrc.includes('bgm.mp3') && b1.bgmPaused === false && b1.bgmLoop === true && bgmGainOk,
+            b1)
+          await fakeAudio(2, 0.33)
+          const b2 = await mixNow()
+          const bgmVolOk = b2.mode === 'webaudio'
+            ? (b2.gains[2] !== undefined && Math.abs(b2.gains[2] - 0.33) < 0.03 && Math.abs(b2.bgmTarget - 0.33) < 0.01)
+            : (Math.abs(b2.bgmVol - 0.33) < 0.03 && Math.abs(b2.bgmTarget - 0.33) < 0.01)
+          check('browser mix: BGM volume slider change reflects immediately (0.33)', bgmVolOk, b2)
+          // シークで BGM 位置も同期（動画時刻 % BGM尺 程度）
+          await page.evaluate(() => {
+            const v = document.querySelector('.ce-stage video')
+            if (v) { try { v.currentTime = 1.2 } catch (e) {} }
+          })
+          await page.waitForTimeout(250)
+          const b3 = await mixNow()
+          check('browser mix: seeking video updates live BGM currentTime', b3.bgmTime > 0.5, b3)
+          await bgmSel.selectOption('__none__')
+          await page.waitForTimeout(180)
+          const b4 = await mixNow()
+          check('browser mix: BGMなし stops live BGM', b4.bgmPaused === true, b4)
+        } else {
+          check('browser mix: BGM select exists', false, 'missing bgm select')
+        }
+        // 既定値に戻す（後続の一時停止/シーク検証へ影響させない）
+        await fakeAudio(0, 0)
+        await fakeAudio(1, 0.3)
+      }
+
       await page.locator('.ce-transport button').first().click()
-      await page.waitForTimeout(120)
+      await page.waitForTimeout(520)
       const pausedState = await page.evaluate(() => {
         const v = document.querySelector('.ce-stage video')
         const a = document.querySelector('audio[data-ce-line-audio-sync="1"]')
-        return { videoPaused: v ? v.paused : null, audioPaused: a ? a.paused : null }
+        const lb = document.querySelector('audio[data-ce-live-bgm="1"]')
+        const dbg = window.__ceMixDebug || {}
+        return {
+          videoPaused: v ? v.paused : null, audioPaused: a ? a.paused : null,
+          bgmPaused: lb ? lb.paused : null,
+          mode: v ? (v.dataset.ceMixMode || '') : '',
+          videoVol: v ? v.volume : null,
+          gameGain: Array.isArray(dbg.gains) && dbg.gains[0] ? Number(dbg.gains[0].gain.value) : null,
+          gameTarget: v ? Number(v.dataset.ceGameGain || '') : null,
+          duck: v ? v.dataset.ceDuck || '' : '',
+        }
       })
-      check('browser sync: pausing video pauses the synced line audio', pausedState.videoPaused === true && pausedState.audioPaused === true, pausedState)
+      const pauseMixOk = pausedState.mode === 'webaudio'
+        ? (Math.abs(pausedState.gameGain - 0.3) < 0.06 && pausedState.videoVol === 1)
+        : Math.abs(pausedState.videoVol - 0.3) < 0.03
+      check('browser sync: pausing video pauses synced line audio/BGM and releases ducking back to game volume',
+        pausedState.videoPaused === true && pausedState.audioPaused === true && pausedState.bgmPaused === true && pausedState.duck === '0' && pauseMixOk,
+        pausedState)
 
       /* ---- 行一覧のタイムスタンプクリックで at へシーク ---- */
       const tabList = page.locator('.ce-tabs button', { hasText: '行一覧' })

@@ -817,7 +817,6 @@ paneVisible = false
   assert.ok(syncV(), 'main video exists for sync test')
   assert.ok(syncA(), 'dedicated HTMLAudioElement for synced line audio exists')
   assert.equal(syncA().dataset.played, undefined, 'no line audio played before video playback')
-  const vol0 = syncV().volume
   // 未生成の行がある注記 + 行一覧の ♪ 印
   assert.ok(textIn(rootEl).includes('音声未生成の行があります（再レンダーで生成）'), 'missing line audio note shown: ' + textIn(rootEl).slice(0, 200))
   await click(buttonIn(rootEl, '行一覧'))
@@ -850,7 +849,10 @@ paneVisible = false
   await click(playBtn())
   assert.equal(syncV().dataset.paused, '0', 'video play() called')
   assert.equal(syncA().dataset.played, undefined, 'no line audio before reaching a line at')
-  assert.equal(syncV().volume, vol0, 'video volume untouched')
+  // jsdom に AudioContext が無いので HTMLAudioElement.volume フォールバック（既定 game_volume=0.3）
+  assert.equal(syncV().dataset.ceMixMode, 'html', 'AudioContext unavailable -> HTML volume fallback')
+  assert.ok(Math.abs(syncV().volume - 0.3) < 0.02, 'game volume (fallback) applies meta.audio.game_volume=0.3: ' + syncV().volume)
+  assert.equal(syncV().dataset.ceDuck, '0')
 
   // 行1の at(2s) 到達 → line_audio URL(index=0) を設定して play
   await setVT(2.05)
@@ -860,7 +862,9 @@ paneVisible = false
   assert.equal(syncA().dataset.paused, '0', 'line audio playing after at')
   assert.ok(Math.abs(syncA().currentTime - 0.05) < 0.02, 'line audio offset = t - at: ' + syncA().currentTime)
   assert.equal(syncA().dataset.playCount, '1', 'line audio play called once')
-  assert.equal(syncA().volume, 1, 'line audio default volume 1.0')
+  assert.equal(syncA().volume, 1, 'line audio default volume 1.0 (voice_db 0dB)')
+  assert.equal(syncV().dataset.ceDuck, '1', 'ducking active while line audio is playing')
+  assert.ok(Math.abs(syncV().volume - 0.3 * 0.25) < 0.01, 'ducking lowers game volume to game_volume*0.25: ' + syncV().volume)
   // 同じ行の timeupdate では二重再生しない
   await setVT(3.0)
   await fireV('timeupdate')
@@ -882,10 +886,14 @@ paneVisible = false
   await click(playBtn())
   assert.equal(syncV().dataset.paused, '1', 'video paused')
   assert.equal(syncA().dataset.paused, '1', 'line audio paused with video')
+  assert.equal(syncV().dataset.ceDuck, '0', 'ducking released when line audio stops')
+  assert.ok(Math.abs(syncV().volume - 0.3) < 0.02, 'game volume returns after pause: ' + syncV().volume)
   await setVT(9.3)
   await click(playBtn())
   assert.equal(syncV().dataset.paused, '0')
   assert.equal(syncA().dataset.paused, '0', 'line audio resumes with video')
+  assert.equal(syncV().dataset.ceDuck, '1', 'ducking re-applies on resume')
+  assert.ok(Math.abs(syncV().volume - 0.3 * 0.25) < 0.01, 'game volume ducked again on resume: ' + syncV().volume)
   assert.ok(String(syncA().src).includes('index=1'))
   assert.ok(Math.abs(syncA().currentTime - 0.3) < 0.02, 'resume offset from current video time: ' + syncA().currentTime)
   assert.equal(syncA().dataset.playCount, '3', 'resume plays line audio again')

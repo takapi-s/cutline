@@ -324,7 +324,7 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
 
 ### 実ブラウザでの UI 回帰検証
 
-`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、97 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
+`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、108 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
 `DialogContent` 相当の shell/body 構造・半透明 `--ui-bg-*` を再現した環境で、計算後の CSS 値とレイアウトを検証する
 （`pytest tests/test_plugin_desktop.py::test_ui_browser_probe` から実行）。確認項目: 新規台本モーダルのカード不透明
 （背景 alpha=1）・濃いスクリム（alpha>=0.4）・コントラスト・入力欄高さ・Esc・フォーカス、Dialog の 2 カラム
@@ -520,14 +520,18 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 - プレビュー: 動画＋字幕オーバーレイ（ドラッグで pos 変更）、下に再生/停止・現在時刻・「この行の音声」・「再生に追従」
   - **行一覧のタイムスタンプ**: 各行の `.ce-lat` は `<button type="button" title="この時刻へ移動" aria-label="行N の時刻へ移動">`。クリック/Enter/Space でその行を選択＋動画を `at` へシーク（再生状態は変えない）。行全体クリックは従来どおり選択のみ。
   - **タイムラインの再生ヘッド**: `.ce-playhead` は `pointer-events:auto`・`cursor:ew-resize`・左右 ±6px の透明ヒット領域（`::after`）を持ち、pointerdown で再生中なら一時停止してドラッグ開始（pointer capture）、pointermove で content 左端基準・`seekSeconds` 換算・0〜動画長 clamp のスクラブ、pointerup/cancel で終了（`.is-drag` で grabbing）。動かさずクリックだけでもその位置へシーク。playhead の pointerdown は `stopPropagation` し背景クリックシークやクリップドラッグへ干渉しない（既存の背景クリックシーク・クリップドラッグは維持）。Esc 中はキャンセル。
-  - **再生は「元動画の音声＋台本の行音声（合成済みの行のみ）」を重ねる**: 動画再生中、行 `i` の区間 `at <= video.currentTime < at + dur`（`dur` は `/api/project` の `durations` / 行の `dur`、無ければ文字数フォールバック `max(0.8, 文字数 × 0.347)`）で `/api/line_audio?project_dir=…&index=i` を専用 `HTMLAudioElement` 1 つで再生する。行頭を跨いだら開始し、同じ行は二重再生しない。動画の音量（`video.volume`）は触らず、行音声は既定 1.0。
+  - **ライブ・プレビュー・ミックス（`meta.audio` 即時反映）**: 初回 `play()` のユーザー操作内で `AudioContext` を生成/resume し、`<video>`（ゲーム音）・同期行音声・ライブ BGM の各 `HTMLAudioElement` を **1回だけ** `createMediaElementSource` → 専用 GainNode → destination へ接続する。ゲーム Gain = `game_volume`（0〜2）、ナレーション Gain = `10^(voice_db/20)`（-24〜12dB）、BGM Gain = `bgm.volume`（0〜2）。ダッキングは `ducking=true` かつ行音声が再生中（有効な行がある）ときゲーム Gain に係数 `0.25`（≈-12dB）を掛け、開始は `setTargetAtTime` の時定数 0.03s（attack）、行音声停止/一時停止/区間外シークで 0.35s（release）で戻す（レンダーの sidechaincompress の近似）。スライダー/トグル/BGM 選択の変更は React effect から GainNode/要素へ即時反映され、再生し直しは不要。`AudioContext` が無い環境や、絶対URLの `media_base` がページと別オリジンの場合は `HTMLAudioElement.volume` フォールバック（動画音量 = 実効ゲーム Gain を 0〜1 に clamp、行音声 = voice Gain clamp、BGM = bgm.volume clamp、ダッキングは音量乗算で近似）。Web Audio 使用時は `video.volume` を 1.0 のままにして二重減衰を避ける。
+  - **BGM のライブ再生**: `bgm.path` ありかつ動画再生中は専用 `<audio data-ce-live-bgm="1">` を `bgm.loop` に従いループ再生し、`bgm.volume` を Gain/volume に反映（変更即時）。位置は動画シーク/再生開始時に `video.currentTime % bgmDuration`（ループ OFF なら尺内のみ）へ同期し、一時停止で pause、停止/終了で停止、`BGMなし` で鳴らさない。フェードイン/アウトはプレビューでは省略（再レンダーで反映）。既存の「▶ 試聴」（BGM 単独試聴）は残し、動画再生開始時に試聴を停止、試聴開始時はライブ BGM を止めて二重再生を防ぐ。
+  - パネルの注記: 「値は『保存』で台本に記録され、『再レンダー』で完成動画に反映。再生中のプレビューにも即時反映（ダッキングは近似、BGMフェードは再レンダーで反映）」。
+  - **再生は「元動画の音声＋台本の行音声（合成済みの行のみ）」を重ねる**: 動画再生中、行 `i` の区間 `at <= video.currentTime < at + dur`（`dur` は `/api/project` の `durations` / 行の `dur`、無ければ文字数フォールバック `max(0.8, 文字数 × 0.347)`）で `/api/line_audio?project_dir=…&index=i` を専用 `HTMLAudioElement` 1 つで再生する。行頭を跨いだら開始し、同じ行は二重再生しない。ゲーム音・行音声の音量は上記のライブミックス（`meta.audio`。Web Audio 使用時は `video.volume` を 1.0 のまま GainNode で制御、HTML フォールバック時は `video.volume` と行音声の `volume` を実効値へ設定）で決まる。
   - 一時停止で行音声も停止、再開で現在位置のオフセットから継続。シーク（タイムラインクリップ移動を含む）時は再生中の行音声を停止し、シーク先が行区間内なら `audio.currentTime = t - at` から再生、区間外なら無音。行切替で前の行を停止する。
   - 行音声は**レンダー後に `projects/<proj>/lines/NNN-*.wav` が存在する行のみ**鳴る。未生成の行は 404 でも例外・エラー表示にせず無音のまま続行する（`play()` の reject は握りつぶす）。台本に未生成の行がある場合はプレーヤー下に「音声未生成の行があります（再レンダーで生成） — N行」の小さな注記を出し、行一覧の `♪` 印（`.ce-laud.is-missing`）とクリップの title で音声あり/未生成を区別する（`/api/project` の `line_audio` 配列）。既存の「この行の音声」ボタン（個別再生）はそのまま。
   - レンダー前は行音声ファイルが無いため、再生しても元動画の音声だけ（行音声は無音）になる。
 - インスペクタは **3 タブ（字幕 | 音声 | 行一覧）**。上部に選択行と開始〜終了を固定表示
   - 字幕: 本文 → 開始秒 / サイズ / 色 → X / Y / 長さ → 頭出し・中央下へ・音声・±0.1秒
   - 音声: ナレーション dB・ゲーム音・ダッキング → BGM 選択 / 音量 / フェード / ループ / 試聴
-    （音量・BGM は保存＋再レンダーで反映、BGM 試聴のみ即時）
+    （**再生中のプレビューにもライブ反映**。値は保存で台本に記録され、完成動画の最終ミックスは再レンダーで反映。BGM のフェードと厳密なダッキング包絡は再レンダー側のみ）
+
   - 行一覧: 検索＋選択（選択は再生位置を変えない。時間移動は「頭出し」）
 - タイムライン: 左に固定トラック見出し（動画 / 字幕 / TTS）、目盛り、動画トラック、字幕クリップ
   （重なりは自動レーン分け。幅 <56px は番号のみ、≥56px で文言、≥150px で開始–終了時刻、波形はテーマ変数で描画）

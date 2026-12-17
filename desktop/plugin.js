@@ -150,6 +150,7 @@ const CSS = `
 .ce-transport{flex:none;display:flex;align-items:center;gap:8px;height:40px;padding:0 10px;border-top:1px solid var(--ui-stroke-secondary)}
 .ce-sync-note{flex:none;padding:2px 10px 4px;font-size:10.5px;line-height:1.35;color:var(--ui-text-secondary);overflow-wrap:anywhere}
 .ce-sync-audio{display:none}
+.ce-live-bgm-audio{display:none}
 .ce-linerow .ce-laud{flex:none;font-size:10px;color:var(--ui-accent);opacity:.9}
 .ce-linerow .ce-laud.is-missing{color:var(--ui-text-quaternary);opacity:.55}
 .ce-root.is-ultra .ce-sync-note{padding:2px 8px 3px;font-size:10px}
@@ -735,6 +736,40 @@ function normalizeAudio(raw) {
       fade_out: numOr(b.fade_out, 1.5, 0, 30),
     },
   }
+}
+
+/** プレビュー再生のライブミックス用の純粋関数。ダッキング係数はレンダーの sidechaincompress に近い近似。 */
+const DUCK_FACTOR = 0.25
+
+function voiceGainFromDb(db) {
+  const v = numOr(db, 0, -24, 12)
+  return Math.pow(10, v / 20)
+}
+
+function duckFactor(duckingOrAudio, voiceActive) {
+  let ducking
+  if (duckingOrAudio && typeof duckingOrAudio === 'object') {
+    ducking = duckingOrAudio.ducking === undefined || duckingOrAudio.ducking === null ? true : Boolean(duckingOrAudio.ducking)
+  } else {
+    ducking = Boolean(duckingOrAudio)
+  }
+  return ducking && voiceActive ? DUCK_FACTOR : 1
+}
+
+function effectiveGameGain(audio, voiceActive) {
+  const a = normalizeAudio(audio)
+  const base = numOr(a.game_volume, 0.3, 0, 2)
+  return base * duckFactor(a.ducking, Boolean(voiceActive))
+}
+
+function effectiveVoiceGain(audio) {
+  const a = normalizeAudio(audio)
+  return voiceGainFromDb(a.voice_db)
+}
+
+function effectiveBgmGain(audio) {
+  const a = normalizeAudio(audio)
+  return numOr(a.bgm.volume, 0.15, 0, 2)
 }
 
 /** 波形SVGの path d（viewBox 0 0 100 100）。幅に応じてピークを間引く。 */
@@ -1409,6 +1444,12 @@ export const __internals = {
   CLIP_MAX_H,
   numOr,
   normalizeAudio,
+  DUCK_FACTOR,
+  voiceGainFromDb,
+  duckFactor,
+  effectiveGameGain,
+  effectiveVoiceGain,
+  effectiveBgmGain,
   wavePath,
   toHex6,
   effectiveSize,
@@ -4364,14 +4405,30 @@ function EditorPage({ ctx }) {
   const syncDurationsRef = useRef([])
   syncDurationsRef.current = (projectQ.data && Array.isArray(projectQ.data.durations)) ? projectQ.data.durations : []
   const bgmAudioRef = useRef(null)
+  const liveBgmAudioRef = useRef(null)
+  const audioMixRef = useRef({
+    ctx: null, videoSource: null, videoGain: null,
+    voiceSource: null, voiceGain: null,
+    bgmSource: null, bgmGain: null,
+    lastDuckActive: null,
+  })
   useEffect(() => () => {
     const a = syncAudioRef.current
     if (a) {
       try { a.pause() } catch (e) { /* noop */ }
     }
+    const b = liveBgmAudioRef.current
+    if (b) {
+      try { b.pause() } catch (e) { /* noop */ }
+    }
     syncLineRef.current = -1
     syncLastOffsetRef.current = -1
   }, [st.docKey])
+  // meta.audio の値変更（スライダー/トグル/BGM選択）を再生中のプレビューへ即時反映
+  useEffect(() => {
+    applyAudioMix()
+    syncLiveBgmToVideo(false)
+  }, [audio.voice_db, audio.game_volume, audio.ducking, audio.bgm.path, audio.bgm.volume, audio.bgm.loop])
 
   const rootSize = useElementSize(rootRef)
   const workSize = useElementSize(workRef)
@@ -4701,6 +4758,205 @@ function EditorPage({ ctx }) {
     }))
   }
 
+  /* ---------- プレビューのライブ・ミックス（Web Audio / HTML音量フォールバック） ---------- */
+  function audioMixElementAttach(ctx, mix, el, srcKey, gainKey) {
+    if (!el || mix[srcKey] || typeof ctx.createMediaElementSource !== 'function') return
+    try {
+      const src = ctx.createMediaElementSource(el)
+      if (!src) return
+      let gain = null
+      if (typeof ctx.createGain === 'function') {
+        gain = ctx.createGain()
+        if (gain) {
+          try { if (gain.gain) gain.gain.value = 1 } catch (e) { /* noop */ }
+          if (typeof gain.connect === 'function' && ctx.destination) gain.connect(ctx.destination)
+        }
+      }
+      if (typeof src.connect === 'function') src.connect(gain || ctx.destination)
+      mix[srcKey] = src
+      if (gain) mix[gainKey] = gain
+    } catch (e) {
+      /* この要素は HTMLAudioElement.volume フォールバック */
+    }
+  }
+
+  function ensureAudioMixSources(ctx) {
+    const mix = audioMixRef.current
+    if (!ctx || !mix || mix.ctx !== ctx) return
+    audioMixElementAttach(ctx, mix, videoRef.current, 'videoSource', 'videoGain')
+    audioMixElementAttach(ctx, mix, syncAudioRef.current, 'voiceSource', 'voiceGain')
+    audioMixElementAttach(ctx, mix, liveBgmAudioRef.current, 'bgmSource', 'bgmGain')
+  }
+
+  /** 初回 play のユーザー操作内で AudioContext を生成/resume し、各要素を1回だけグラフへ接続する。 */
+  function ensureAudioMixGraph() {
+    const mix = audioMixRef.current
+    const root = typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : null)
+    const Ctor = root && (root.AudioContext || root.webkitAudioContext)
+    if (!Ctor) return null
+    // 実ブラウザで絶対URLの media_base がページと別オリジンの場合、MediaElementSource は CORS 無しで無音になるため HTML 音量へフォールバック
+    const mb = String(mediaBaseRef.current || '')
+    let nativeCtor = false
+    try { nativeCtor = /\[native code\]/.test(Function.prototype.toString.call(Ctor)) } catch (e) { nativeCtor = false }
+    if (nativeCtor && /^https?:\/\//i.test(mb)) {
+      try {
+        const po = root.location && root.location.origin
+        const mo = new URL(mb).origin
+        if (po && po !== 'null' && po !== mo) return null
+      } catch (e) { /* noop */ }
+    }
+    if (mix.ctx) {
+      ensureAudioMixSources(mix.ctx)
+      try {
+        if (typeof mix.ctx.resume === 'function') {
+          const pr = mix.ctx.resume()
+          if (pr && typeof pr.catch === 'function') pr.catch(() => {})
+        }
+      } catch (e) { /* noop */ }
+      return mix.ctx
+    }
+    let ctx = null
+    try { ctx = new Ctor() } catch (e) { return null }
+    mix.ctx = ctx
+    mix.lastDuckActive = null
+    ensureAudioMixSources(ctx)
+    try {
+      if (typeof ctx.resume === 'function') {
+        const pr = ctx.resume()
+        if (pr && typeof pr.catch === 'function') pr.catch(() => {})
+      }
+    } catch (e) { /* noop */ }
+    return ctx
+  }
+
+  function setAudioGainParam(ctx, gainNode, target, smoothTau) {
+    if (!gainNode || !gainNode.gain) return
+    const param = gainNode.gain
+    const now = ctx && Number.isFinite(Number(ctx.currentTime)) ? Number(ctx.currentTime) : 0
+    if (smoothTau && typeof param.setTargetAtTime === 'function') {
+      try {
+        if (typeof param.cancelScheduledValues === 'function') param.cancelScheduledValues(now)
+        param.setTargetAtTime(target, now, smoothTau)
+        return
+      } catch (e) { /* fall through */ }
+    }
+    try {
+      if (typeof param.cancelScheduledValues === 'function') param.cancelScheduledValues(now)
+    } catch (e) { /* noop */ }
+    try { param.value = target } catch (e) { /* noop */ }
+  }
+
+  /** meta.audio の現在値（voice_db / game_volume / ducking / bgm.volume）を gain と要素へ適用。 */
+  function applyAudioMix() {
+    const mix = audioMixRef.current
+    const cur = normalizeAudio(docRef.current ? docRef.current.meta.audio : null)
+    const voiceActive = syncLineRef.current >= 0
+    const gameTarget = effectiveGameGain(cur, voiceActive)
+    const voiceTarget = effectiveVoiceGain(cur)
+    const bgmTarget = effectiveBgmGain(cur)
+    const v = videoRef.current
+    const syncA = syncAudioRef.current
+    const liveB = liveBgmAudioRef.current
+    if (mix.ctx) ensureAudioMixSources(mix.ctx)
+    const graphVideo = Boolean(mix.ctx && mix.videoGain)
+    const graphVoice = Boolean(mix.ctx && mix.voiceGain)
+    const graphBgm = Boolean(mix.ctx && mix.bgmGain)
+    if (graphVideo) {
+      if (v) { try { v.volume = 1 } catch (e) { /* noop */ } }
+      const duckChanged = mix.lastDuckActive !== null && mix.lastDuckActive !== voiceActive
+      const tau = duckChanged ? (voiceActive ? 0.03 : 0.35) : null
+      setAudioGainParam(mix.ctx, mix.videoGain, gameTarget, tau)
+    } else if (v) {
+      try { v.volume = clamp(gameTarget, 0, 1) } catch (e) { /* noop */ }
+    }
+    mix.lastDuckActive = voiceActive
+    if (graphVoice) {
+      if (syncA) { try { syncA.volume = 1 } catch (e) { /* noop */ } }
+      setAudioGainParam(mix.ctx, mix.voiceGain, voiceTarget, null)
+    } else if (syncA) {
+      try { syncA.volume = clamp(voiceTarget, 0, 1) } catch (e) { /* noop */ }
+    }
+    if (graphBgm) {
+      if (liveB) { try { liveB.volume = 1 } catch (e) { /* noop */ } }
+      setAudioGainParam(mix.ctx, mix.bgmGain, bgmTarget, null)
+    } else if (liveB) {
+      try { liveB.volume = clamp(bgmTarget, 0, 1) } catch (e) { /* noop */ }
+    }
+    // テスト・デバッグ用の観測値（非表示属性のみ）
+    if (v) {
+      v.dataset.ceMixMode = graphVideo ? 'webaudio' : 'html'
+      v.dataset.ceGameGain = String(Number(gameTarget.toFixed(4)))
+      v.dataset.ceDuck = voiceActive ? '1' : '0'
+    }
+    if (syncA) syncA.dataset.ceVoiceGain = String(Number(voiceTarget.toFixed(4)))
+    if (liveB) liveB.dataset.ceBgmGain = String(Number(bgmTarget.toFixed(4)))
+  }
+
+  function stopManualBgmPreview() {
+    const a = bgmAudioRef.current
+    if (a && !mediaIsPaused(a)) {
+      try { a.pause() } catch (e) { /* noop */ }
+    }
+    if (bgmPlaying) setBgmPlaying(false)
+  }
+
+  function stopLiveBgmAudio() {
+    const a = liveBgmAudioRef.current
+    if (a) {
+      try { a.pause() } catch (e) { /* noop */ }
+    }
+  }
+
+  /** 動画再生中の BGM プレビュー（ループ/音量は meta.audio.bgm、位置は動画時刻に同期）。 */
+  function syncLiveBgmToVideo(forceSeek) {
+    const a = liveBgmAudioRef.current
+    const v = videoRef.current
+    const d = docRef.current
+    if (!a || !v || !d) return
+    const cur = normalizeAudio(d.meta.audio)
+    const bgm = cur.bgm
+    const path = bgm.path ? String(bgm.path).trim() : ''
+    if (!path) {
+      try { a.pause() } catch (e) { /* noop */ }
+      applyAudioMix()
+      return
+    }
+    const url = `${mediaUrl(mediaBaseRef.current, '/api/bgm_audio')}?path=${encodeURIComponent(path)}`
+    if (a.dataset.path !== url) {
+      a.dataset.path = url
+      a.src = url
+    }
+    a.loop = Boolean(bgm.loop)
+    const vt = Number(v.currentTime) || 0
+    const dur = Number(a.duration)
+    let target = null
+    if (Number.isFinite(dur) && dur > 0) {
+      if (bgm.loop) target = vt % dur
+      else target = vt < dur ? vt : null
+    } else {
+      target = vt
+    }
+    if (target !== null) {
+      const curT = Number(a.currentTime) || 0
+      const drift = Math.abs(curT - target)
+      if (forceSeek ? drift > 0.02 : (drift > 0.25 || mediaIsPaused(a))) {
+        try { a.currentTime = Math.max(0, target) } catch (e) { /* noop */ }
+      }
+    }
+    if (mediaIsPaused(v) || target === null) {
+      try { a.pause() } catch (e) { /* noop */ }
+      applyAudioMix()
+      return
+    }
+    if (mediaIsPaused(a)) {
+      try {
+        const pr = a.play()
+        if (pr && typeof pr.catch === 'function') pr.catch(() => {})
+      } catch (e) { /* noop */ }
+    }
+    applyAudioMix()
+  }
+
   /* ---------- 動画・シーク・再生 ---------- */
   function stopSyncedLineAudio() {
     const a = syncAudioRef.current
@@ -4709,6 +4965,7 @@ function EditorPage({ ctx }) {
     }
     syncLineRef.current = -1
     syncLastOffsetRef.current = -1
+    applyAudioMix()
   }
 
   function startSyncedLineAudio(index, offset, force) {
@@ -4732,10 +4989,11 @@ function EditorPage({ ctx }) {
     syncLastOffsetRef.current = off
     try {
       const p = a.play()
-      if (p && typeof p.catch === 'function') p.catch(() => {}) // 404/未生成・自動再生ポリシーは無音のまま
+      if (p && typeof p.catch === 'function') p.catch(() => { applyAudioMix() }) // 404/未生成・自動再生ポリシーは無音のまま
     } catch (e) {
       /* 404/未生成は無音のまま続行 */
     }
+    applyAudioMix() // ダッキング ON なら行音声の再生開始に合わせてゲーム音を下げる
   }
 
   function syncLineAudioToVideo(force) {
@@ -4771,12 +5029,18 @@ function EditorPage({ ctx }) {
 
   function onVideoPlay() {
     setPlaying(true)
+    ensureAudioMixGraph()
+    stopManualBgmPreview() // 動画再生と BGM 単独試聴が二重にならないようにする
+    applyAudioMix()
     syncLineAudioToVideo(true)
+    syncLiveBgmToVideo(true)
   }
 
   function onVideoPause() {
     setPlaying(false)
     stopSyncedLineAudio()
+    stopLiveBgmAudio()
+    applyAudioMix()
   }
 
   function seekTo(t) {
@@ -4794,18 +5058,29 @@ function EditorPage({ ctx }) {
     setTime(next)
     // シーク先が行区間内なら行音声もオフセットから再生（区間外は停止）。onSeeked との二重開始は sync 側で抑止
     syncLineAudioToVideo(true)
+    syncLiveBgmToVideo(true)
   }
 
   function togglePlay() {
     const v = videoRef.current
     if (!v) return
     if (mediaIsPaused(v)) {
+      ensureAudioMixGraph() // 初回 play のユーザー操作内で AudioContext を生成/resume
+      stopManualBgmPreview()
+      applyAudioMix()
       const p = v.play()
       if (p && p.catch) p.catch(() => {})
-      if (!mediaIsPaused(v)) syncLineAudioToVideo(true) // テスト用スタブ等で onPlay が来ない場合も開始
+      if (!mediaIsPaused(v)) {
+        setPlaying(true)
+        syncLineAudioToVideo(true) // テスト用スタブ等で onPlay が来ない場合も開始
+        syncLiveBgmToVideo(true)
+      }
     } else {
       v.pause()
       stopSyncedLineAudio()
+      stopLiveBgmAudio()
+      setPlaying(false)
+      applyAudioMix()
     }
   }
 
@@ -4830,6 +5105,7 @@ function EditorPage({ ctx }) {
     if (!a || !d || !d.meta.audio.bgm.path) return
     const bgm = d.meta.audio.bgm
     if (a.paused) {
+      stopLiveBgmAudio() // 動画再生中の BGM プレビューと二重にしない
       const url = `${mediaUrl(mediaBaseRef.current, '/api/bgm_audio')}?path=${encodeURIComponent(bgm.path)}`
       if (a.dataset.path !== url) {
         a.src = url
@@ -6265,7 +6541,7 @@ function EditorPage({ ctx }) {
       'div',
       {
         className: 'ce-note',
-        children: '値は「保存」で台本JSONの meta.audio に記録され、「再レンダー」に反映されます。',
+        children: '値は「保存」で台本に記録され、「再レンダー」で完成動画に反映。再生中のプレビューにも即時反映（ダッキングは近似、BGMフェードは再レンダーで反映）',
       },
       'note'
     ),
@@ -6286,10 +6562,13 @@ function EditorPage({ ctx }) {
               const v = videoRef.current
               if (v) setTime(v.currentTime || 0)
               syncLineAudioToVideo(true)
+              syncLiveBgmToVideo(true)
             },
             onEnded: () => {
               setPlaying(false)
               stopSyncedLineAudio()
+              stopLiveBgmAudio()
+              applyAudioMix()
             },
           },
           'v'
@@ -6468,6 +6747,13 @@ function EditorPage({ ctx }) {
                                 onPause: () => setBgmPlaying(false),
                                 onEnded: () => setBgmPlaying(false),
                               }, 'bgm-audio'),
+                              jsx('audio', {
+                                ref: liveBgmAudioRef,
+                                className: 'ce-live-bgm-audio',
+                                preload: 'auto',
+                                'data-ce-live-bgm': '1',
+                                'aria-hidden': 'true',
+                              }, 'live-bgm-audio'),
                               jsx('span', { className: 'ce-grow' }),
                               jsxs(
                                 'label',
