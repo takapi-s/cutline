@@ -123,9 +123,9 @@ def test_tool_cannot_modify_locked_line_but_human_can_unlock():
 
 
 def test_history_jsonl_append_and_read(tmp_path):
-    sp = tmp_path / "kain30-script.json"
+    sp = tmp_path / "sample-script.json"
     hp = C.history_path(sp)
-    assert hp == tmp_path / "kain30-script.history.jsonl"
+    assert hp == tmp_path / "sample-script.history.jsonl"
     C.append_history(hp, {"revision": 1, "by": "human", "changes": [], "at": "t1"})
     C.append_history(hp, {"revision": 2, "by": "tool:cutline_update_line", "changes": [], "at": "t2"})
     rows = C.read_history(hp, limit=10)

@@ -1,15 +1,19 @@
 """字幕エディタのタイムライン座標変換（px↔秒）と音声ファイル解決の単体テスト。
 
-座標変換は同梱 server/static/timeline.js にあり、ブラウザとテストで同じコードを使う。
-ここでは node でそのモジュールを直接呼び出して検証する（node が無い環境ではスキップ）。
+座標変換は desktop/plugin.js の純粋関数（__internals）にあり、ブラウザとテストで同じコードを使う。
+ここでは import をスタブに差し替えた一時 ESM を作り、node で __internals を呼び出して検証する
+（node が無い環境ではスキップ）。
 """
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import wave
 from pathlib import Path
 
@@ -21,10 +25,39 @@ if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
     _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
 
 SERVER_DIR = _PKG / "server"
-TIMELINE_JS = SERVER_DIR / "static" / "timeline.js"
 PROJECT_FILES = SERVER_DIR / "project_files.py"
+PLUGIN_JS = _PKG / "desktop" / "plugin.js"
 
 NODE = shutil.which("node")
+_TIMELINE_MODULE = None
+
+
+def _timeline_module() -> Path:
+    """desktop/plugin.js を SDK/React スタブ付きの一時 ESM にして __internals を読めるようにする。"""
+    global _TIMELINE_MODULE
+    if _TIMELINE_MODULE is not None:
+        return _TIMELINE_MODULE
+    src = PLUGIN_JS.read_text(encoding="utf-8")
+
+    def stub_import(match: re.Match) -> str:
+        names, spec = match.group(1), match.group(2)
+        target = {"@hermes/plugin-sdk": "__ceSdkStub", "react": "__ceReactStub"}.get(spec, "__ceJsxStub")
+        cleaned = re.sub(r"\s+as\s+", ": ", names)
+        return f"const {{ {cleaned} }} = globalThis.{target}"
+
+    code = re.sub(r"^import\s*\{([^}]*)\}\s*from\s*'([^']+)'", stub_import, src, flags=re.M)
+    assert not re.search(r"^import\s", code, flags=re.M), "unexpected remaining import in plugin.js"
+    prelude = (
+        "globalThis.__ceSdkStub = new Proxy({}, {get:(_t,p)=>p==='then'?undefined:function(){return null}});\n"
+        "globalThis.__ceReactStub = new Proxy({}, {get:(_t,p)=>p==='then'?undefined:function(){return undefined}});\n"
+        "globalThis.__ceJsxStub = {jsx:(t,p,k)=>({type:t,props:p,key:k}), jsxs:(t,p,k)=>({type:t,props:p,key:k})};\n"
+    )
+    tmp_dir = Path(tempfile.mkdtemp(prefix="cutline-timeline-"))
+    atexit.register(lambda: shutil.rmtree(tmp_dir, ignore_errors=True))
+    out = tmp_dir / "plugin_internals.mjs"
+    out.write_text(prelude + code, encoding="utf-8")
+    _TIMELINE_MODULE = out
+    return out
 
 
 def _load_project_files():
@@ -36,15 +69,16 @@ def _load_project_files():
 
 
 def run_js(expr: str):
-    """timeline.js を node で読み込み、式を評価して JSON で返す。"""
+    """desktop/plugin.js の __internals を node で読み込み、式を評価して JSON で返す。"""
     if NODE is None:
         pytest.skip("node が見つからないため JS の座標変換テストを実行できません")
     script = (
-        f"const T = require({json.dumps(str(TIMELINE_JS))});\n"
+        f"const mod = await import({json.dumps(_timeline_module().as_uri())});\n"
+        f"const T = mod.__internals;\n"
         f"const value = ({expr});\n"
         f"process.stdout.write(JSON.stringify(value));\n"
     )
-    proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([NODE, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
 
@@ -184,19 +218,15 @@ def test_fit_box_returns_zero_for_empty_box():
 
 
 def test_default_top_height_fits_preview_width_and_caps_ratio():
-    # 1440x900: 作業高 854、プレビュー幅 1044、1720x720
-    top = run_js("T.defaultTopHeight({workH: 854, paneW: 1044, aspect: 1720/720, pad: 16, transportH: 40, minTop: 190, maxRatio: 0.72})")
-    expected_natural = (1044 - 16) / (1720 / 720) + 16 + 40
-    assert top == pytest.approx(round(expected_natural), abs=1)
-    # 1920x1080: プレビュー幅 1524 → 自然高さ 687、上限 0.72*1034=744 なので自然高さ採用
-    top2 = run_js("T.defaultTopHeight({workH: 1034, paneW: 1524, aspect: 1720/720, pad: 16, transportH: 40, minTop: 190, maxRatio: 0.72})")
-    assert top2 == pytest.approx(round((1524 - 16) / (1720 / 720) + 56), abs=1)
-    # 上限が効くケース（作業高が小さい）
-    capped = run_js("T.defaultTopHeight({workH: 400, paneW: 1044, aspect: 1720/720, pad: 16, transportH: 40, minTop: 190, maxRatio: 0.72})")
-    assert capped == pytest.approx(288, abs=1)
-    # 下限で下支え
-    tiny = run_js("T.defaultTopHeight({workH: 300, paneW: 1044, aspect: 1720/720, pad: 16, transportH: 40, minTop: 190, maxRatio: 0.5})")
-    assert tiny == 190
+    # 作業高の 60.4%（MIN_TOP=320 / MIN_TIMELINE=240 で clamp）
+    assert run_js("T.defaultTopHeight({workH: 854})") == round(854 * 0.604)
+    assert run_js("T.defaultTopHeight({workH: 1400})") == round(1400 * 0.604)
+    # 小さすぎる作業高は下限 320 に張り付く（上限も 320 になる）
+    assert run_js("T.defaultTopHeight({workH: 300})") == 320
+    # 明示オプション（minTop / minTimeline / ratio）が効く
+    assert run_js("T.defaultTopHeight({workH: 800, minTop: 190, minTimeline: 300, ratio: 0.5})") == 400
+    # 上限は workH - minTimeline - 8 = 192（下限 190 より大きい）
+    assert run_js("T.defaultTopHeight({workH: 800, minTop: 190, minTimeline: 600, ratio: 0.8})") == 192
 
 
 def test_clamp_split_keeps_value_within_bounds():
@@ -207,18 +237,15 @@ def test_clamp_split_keeps_value_within_bounds():
 
 
 def test_timeline_geometry_fills_viewport_and_caps_clip_height():
-    # 1440x900: タイムライン表示高 250、固定分 62 → 188 のレーン、クリップは上限 120
+    # 利用可能高 188: レーン上限 96、クリップは laneHeight - gap = 88
     g = run_js("T.timelineGeometry(250, 62, 1, 54, 8, 120)")
-    assert g == {"lanesHeight": 188, "laneHeight": 188, "clipHeight": 120}
-    # 3レーンなら各 122、クリップ 114
+    assert g == {"lanesHeight": 96, "laneHeight": 96, "clipHeight": 88}
+    # 3レーンでもレーン上限 96 にキャップされる
     g3 = run_js("T.timelineGeometry(430, 62, 3, 54, 8, 120)")
-    assert g3["laneHeight"] == 122
-    assert g3["clipHeight"] == 114
-    assert g3["lanesHeight"] == 366
-    # 狭いときは最小レーン高を確保してスクロールになる
+    assert g3 == {"lanesHeight": 288, "laneHeight": 96, "clipHeight": 88}
+    # 狭いときは最小レーン高 54 を確保し、クリップは 54 - gap = 46
     gmin = run_js("T.timelineGeometry(100, 62, 2, 54, 8, 120)")
-    assert gmin["lanesHeight"] == 108
-    assert gmin["clipHeight"] == 46
+    assert gmin == {"lanesHeight": 108, "laneHeight": 54, "clipHeight": 46}
 
 
 def test_format_helpers_for_ruler_and_playhead():

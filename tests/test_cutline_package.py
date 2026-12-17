@@ -67,8 +67,6 @@ def test_package_layout_is_a_root_plugin_package():
         "server/make_longform.py",
         "server/line_audio_cache.py",
         "server/synth_worker.py",
-        "server/static/index.html",
-        "server/static/timeline.js",
         "skills/script-generation/SKILL.md",
         "skills/script-generation/scripts/sample_video.sh",
     ):
@@ -81,7 +79,14 @@ def test_package_layout_is_a_root_plugin_package():
 
 def test_no_personal_environment_defaults_in_package():
     """既定値に個人パス・個人 IP・固有名を残さない（上書きは環境変数で行う）。"""
-    forbidden = ["/home/takapi", "insight-capture", "100.77.14.110", "kain30", "CUTLINE_EDITOR_REPO", "D:\\\\agents"]
+    forbidden = [
+        "/home/" + "takapi",
+        "insight" + "-capture",
+        ".".join(["100", "77", "14", "110"]),
+        "kain" + "30",
+        "CUTLINE_EDITOR_REPO",
+        "D:" + "\\\\" + "agents",
+    ]
     hits: list[str] = []
     skip_dirs = {".git", ".venv", "editor-venv", "tests", "docs", "node_modules", "__pycache__"}
     for path in PKG.rglob("*"):
@@ -186,7 +191,6 @@ print(json.dumps({
     "output_roots": [str(p) for p in mod.OUTPUT_ROOTS],
     "render_py": mod.RENDER_PY,
     "make_longform": str(mod.MAKE_LONGFORM),
-    "static": str(mod.STATIC),
     "server_dirs_created": [Path(mod.SCRIPTS_DIR).is_dir(), Path(mod.PROJECTS_DIR).is_dir()],
 }))
 """
@@ -207,7 +211,6 @@ print(json.dumps({
     assert out["server_dirs_created"] == [True, True]
     assert out["render_py"] == py
     assert Path(out["make_longform"]) == PKG / "server" / "make_longform.py"
-    assert Path(out["static"]) == PKG / "server" / "static"
     # データ根が自動作成するのは scripts/ と projects/（要求どおり）
     assert (data_dir / "scripts").is_dir() and (tmp_path / "out-projects").is_dir()
 

@@ -662,7 +662,7 @@ elif mode == 'stop':
             ok_cmds = [
                 ["ssh", "-V"], ["powershell", "-NoProfile"], ["pwsh", "-NoProfile"],
                 ["cmd", "/c", "echo hi"], ["bash", "-c", "true"], "bash -c 'true'",
-                "powershell -NoProfile -File E:\\agents\\Irodori-TTS-Server\\start.ps1",
+                "powershell -NoProfile -File C:\\path\\to\\Irodori-TTS-Server\\start.ps1",
             ]
             parsed_ok = True
             win_parsed = ""
@@ -676,7 +676,7 @@ elif mode == 'stop':
                         win_parsed = pr["start_command"][-1]
                 except ValueError:
                     parsed_ok = False
-            check("lifecycle: whitelisted commands + string parse (Windows path kept)", parsed_ok and win_parsed == "E:\\agents\\Irodori-TTS-Server\\start.ps1", (parsed_ok, win_parsed))
+            check("lifecycle: whitelisted commands + string parse (Windows path kept)", parsed_ok and win_parsed == "C:\\path\\to\\Irodori-TTS-Server\\start.ps1", (parsed_ok, win_parsed))
             # defaults + ranges
             base_prov = tts.sanitize_provider({"id": "irodori-openai", "base_url": "http://127.0.0.1:8088", "model": "irodori-tts"})
             check("lifecycle: defaults start_timeout=300 / idle_stop=600 / commands empty",

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -26,6 +27,24 @@ RENDER_PROBE = ROOT / "tests" / "helpers" / "plugin_render_probe.mjs"
 NODE = shutil.which("node")
 
 ALLOWED_IMPORTS = {"@hermes/plugin-sdk", "react", "react/jsx-runtime"}
+
+
+def _pnpm_store() -> str | None:
+    """CE_PNPM_DIR 優先、未設定なら隣接 hermes-agent や ~/Projects/hermes-agent を自動探索。"""
+    env = os.environ.get("CE_PNPM_DIR")
+    if env and Path(env).is_dir():
+        return env
+    hermes_candidates = []
+    hd = os.environ.get("CE_HERMES_AGENT_DIR")
+    if hd:
+        hermes_candidates.append(Path(hd))
+    hermes_candidates.append(ROOT.parent / "hermes-agent")
+    hermes_candidates.append(Path.home() / "Projects" / "hermes-agent")
+    for h in hermes_candidates:
+        store = h / "node_modules" / ".pnpm"
+        if store.is_dir():
+            return str(store)
+    return None
 
 
 def _src() -> str:
@@ -215,9 +234,9 @@ def test_desktop_page_renders_and_basic_interactions():
         pytest.skip("node が見つかりません")
     import os
 
-    pnpm = os.environ.get("CE_PNPM_DIR") or "/home/takapi-s/Projects/hermes-agent/node_modules/.pnpm"
-    if not Path(pnpm).is_dir():
-        pytest.skip("react/react-dom/jsdom を含む pnpm ストアが見つかりません")
+    pnpm = _pnpm_store()
+    if not pnpm:
+        pytest.skip("react/react-dom/jsdom を含む pnpm ストアが見つかりません（CE_PNPM_DIR か CE_HERMES_AGENT_DIR を設定してください）")
     env = dict(os.environ)
     env["CE_PNPM_DIR"] = pnpm
     r = subprocess.run([node, str(RENDER_PROBE), str(PLUGIN)], capture_output=True, text=True, timeout=180, cwd=str(ROOT), env=env)
@@ -235,9 +254,9 @@ def _render_probe(extra_env: dict | None = None) -> dict:
         pytest.skip("node が見つかりません")
     import os
 
-    pnpm = os.environ.get("CE_PNPM_DIR") or "/home/takapi-s/Projects/hermes-agent/node_modules/.pnpm"
-    if not Path(pnpm).is_dir():
-        pytest.skip("react/react-dom/jsdom を含む pnpm ストアが見つかりません")
+    pnpm = _pnpm_store()
+    if not pnpm:
+        pytest.skip("react/react-dom/jsdom を含む pnpm ストアが見つかりません（CE_PNPM_DIR か CE_HERMES_AGENT_DIR を設定してください）")
     env = dict(os.environ)
     env["CE_PNPM_DIR"] = pnpm
     if extra_env:

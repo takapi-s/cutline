@@ -29,8 +29,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import Body, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 # server/ 同梱モジュール（audio_settings / subtitle_style / make_longform / mcp_server）を読む
@@ -77,7 +76,6 @@ AUDIO_ROOTS = [DATA_DIR / "bgm", DATA_DIR / "music"] + _env_paths("CUTLINE_AUDIO
 OUTPUT_ROOTS = [DATA_DIR, PROJECTS_DIR] + PROJECT_ROOTS + MEDIA_ROOTS
 RENDER_PY = os.environ.get("CUTLINE_RENDER_PYTHON") or sys.executable
 MAKE_LONGFORM = ROOT / "make_longform.py"
-STATIC = ROOT / "static"
 FFMPEG = os.environ.get("CUTLINE_FFMPEG") or "ffmpeg"
 FFPROBE = os.environ.get("CUTLINE_FFPROBE") or "ffprobe"
 THUMB_DIR = DATA_DIR / "thumbs"
@@ -150,7 +148,6 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Commentary Editor", lifespan=_lifespan)
-app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
 
 def _safe(path: str, roots: list[Path]) -> Path:
@@ -228,11 +225,6 @@ class RenderPayload(BaseModel):
     game_volume: float | None = None  # 明示指定があれば meta.audio.game_volume より優先
     mix_only: bool = False
     out_name: str = "render.mp4"
-
-
-@app.get("/", response_class=HTMLResponse)
-def index() -> HTMLResponse:
-    return HTMLResponse((STATIC / "index.html").read_text(encoding="utf-8"))
 
 
 @app.get("/api/projects")

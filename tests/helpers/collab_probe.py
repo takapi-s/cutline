@@ -44,7 +44,7 @@ appmod.MEDIA_ROOTS = [tmp / "media"]
 appmod.AUDIO_ROOTS = [tmp / "audio"]
 appmod._probe_size = lambda path: {"width": 1920, "height": 1080, "duration": 12.0}
 
-script_file = tmp / "scripts" / "kain30-script.json"
+script_file = tmp / "scripts" / "sample-script.json"
 video_file = tmp / "media" / "v.mp4"
 video_file.write_bytes(b"x")
 project_dir = tmp / "proj"

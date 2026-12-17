@@ -11,9 +11,17 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const file = process.argv[2]
+const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+const file = process.argv[2] || [
+  path.join(scriptRoot, 'hermes-plugin', 'cutline', 'desktop', 'plugin.js'),
+  path.join(scriptRoot, 'desktop', 'plugin.js'),
+].find((p) => fs.existsSync(p))
+if (!file) {
+  console.error('usage: node tests/helpers/plugin_probe.mjs <plugin.js>')
+  process.exit(2)
+}
 const src = fs.readFileSync(file, 'utf8')
 
 const stubSdk = new Proxy(

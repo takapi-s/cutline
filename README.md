@@ -19,8 +19,7 @@ YouTube ハイライトの字幕タイムライン編集と 音量/BGM ミック
 ├── server/                # 同梱エディタサーバー（FastAPI）＋レンダー（ffmpeg）
 │   ├── app.py             #   起動: python server/app.py（plugin_api が未起動時に自動起動）
 │   ├── cutline_collab.py / project_files.py / mcp_server.py
-│   ├── audio_settings.py / subtitle_style.py / make_longform.py
-│   └── static/            #   index.html / timeline.js
+│   └── audio_settings.py / subtitle_style.py / make_longform.py
 ├── skills/
 │   └── script-generation/ # 同梱スキル（cutline:script-generation。SKILL.md + scripts/sample_video.sh）
 ├── docs/                  # 要件定義・ロードマップ
@@ -382,7 +381,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 - レンダー（`make_longform` の `synthesize` → `ensure_ready` 同期起動）は HTTP UI 経由ではないため従来どおり同期起動してよい（60秒上限の対象外）。
 - ゲートウェイ中継（`dashboard/plugin_api.py`）は `/tts/start` を追加し、`/tts/test`・`/tts/preview` は通常の `TIMEOUT` のまま（起動待ち用の timeout 延長はしない）。plugin.js 側も `/tts/start` → `GET /tts/providers` ポーリングを使い、単発 HTTP リクエストで起動を待たない（`timeoutMs` も延長しない）。
 - UI: 一覧/詳細に「**起動中**」（running）、「**起動中…**」（起動処理中 starting）、「**停止中（必要時に起動）**」、「**未設定**」を表示（停止中でも `接続テスト`/`試聴` は押せる）。詳細の **詳細設定**（`<details>`）内に 起動コマンド / 停止コマンド / 起動待ち秒（1〜600）/ アイドル停止秒（0で自動停止なし・60〜7200）と説明「起動コマンドを設定すると、使うときだけ同じマシンの TTS サーバーを起動し、無通信が続くと自動で停止します」を置く。`試聴`/`接続テスト` 押下時、停止中で起動設定があるプロバイダは `POST /tts/start` を呼び、**「サーバーを起動中…（最大◯秒）」** を表示したまま 1.5 秒間隔で `GET /tts/providers` をポーリング → `running:true` になったら自動で本来の `/tts/test` または `/tts/preview` を実行する。`start_timeout_seconds` を超えて running にならない場合は `start_error` があればそれを、なければ「起動コマンドを実行しましたが起動しませんでした（起動待ち N 秒）」を表示する。ポーリング中に画面を閉じる・プロバイダ切替・入力変更があった場合はポーリングを中止し、古い結果を採用しない（世代トークンとタイマーキャンセル）。300px でも横スクロールしない。
-- Windows×GPU 実機構築例（Windows + RTX 3070 Ti 8GB）: `E:\agents\Irodori-TTS-Server` で `uv sync --extra cu128`（torch 2.10.0+cu128 CUDA OK）。環境変数 `IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v5-Small-MF`、`IRODORI_MODEL_PRECISION=bf16`、`IRODORI_CODEC_PRECISION=bf16`、ホスト `0.0.0.0:8088`。Windows タスクスケジューラ `IrodoriTTS` 経由の `start.ps1`（`-Wait -TimeoutSeconds 240`）／`stop.ps1`（8088 の listen プロセスを停止）を用意する。初回（コールド）は約 200 秒、ウォームは約 25 秒。`ssh` は `ssh config` の別名（別鍵で失敗）ではなく **IP 直指定**を使い、鍵認証でパスワードなし実行にする。停止時は C（sshd）ではなく サーバー側の `stop.ps1` を実行する。Cutline の起動/停止コマンドはバックエンドが動くマシン上で実行される（別マシンなら鍵認証 ssh 経由）。例（JSON argv、`start_timeout_seconds: 300`）:
+- Windows×GPU 実機構築例（Windows + RTX 3070 Ti 8GB）: `C:\path\to\Irodori-TTS-Server` で `uv sync --extra cu128`（torch 2.10.0+cu128 CUDA OK）。環境変数 `IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v5-Small-MF`、`IRODORI_MODEL_PRECISION=bf16`、`IRODORI_CODEC_PRECISION=bf16`、ホスト `0.0.0.0:8088`。Windows タスクスケジューラ `IrodoriTTS` 経由の `start.ps1`（`-Wait -TimeoutSeconds 240`）／`stop.ps1`（8088 の listen プロセスを停止）を用意する。初回（コールド）は約 200 秒、ウォームは約 25 秒。`ssh` は `ssh config` の別名（別鍵で失敗）ではなく **IP 直指定**を使い、鍵認証でパスワードなし実行にする。停止時は C（sshd）ではなく サーバー側の `stop.ps1` を実行する。Cutline の起動/停止コマンドはバックエンドが動くマシン上で実行される（別マシンなら鍵認証 ssh 経由）。例（JSON argv、`start_timeout_seconds: 300`）:
   `["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\Irodori-TTS-Server\\start.ps1","-Wait","-TimeoutSeconds","240"]`
   `["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\Irodori-TTS-Server\\stop.ps1"]`
   この例では `idle_stop_seconds: 600` 程度、コールド起動を待つため `start_timeout_seconds` は 300 を推奨。

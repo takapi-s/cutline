@@ -15,12 +15,26 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const pluginPath = process.argv[2]
-const pnpmDir = process.env.CE_PNPM_DIR || ''
-if (!pnpmDir || !fs.existsSync(pnpmDir)) {
-  console.log(JSON.stringify({ skip: 'no pnpm store' }))
+const PROBE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+const pluginPath = process.argv[2] || [
+  path.join(PROBE_ROOT, 'hermes-plugin', 'cutline', 'desktop', 'plugin.js'),
+  path.join(PROBE_ROOT, 'desktop', 'plugin.js'),
+].find((p) => fs.existsSync(p))
+if (!pluginPath) {
+  console.error('usage: node tests/helpers/plugin_render_probe.mjs <plugin.js>')
+  process.exit(2)
+}
+const pnpmCandidates = [
+  process.env.CE_PNPM_DIR,
+  ...[process.env.CE_HERMES_AGENT_DIR, path.resolve(PROBE_ROOT, '..', 'hermes-agent'), path.join(os.homedir(), 'Projects', 'hermes-agent')]
+    .filter(Boolean)
+    .map((h) => path.join(h, 'node_modules', '.pnpm')),
+].filter(Boolean)
+const pnpmDir = pnpmCandidates.find((d) => fs.existsSync(d)) || ''
+if (!pnpmDir) {
+  console.log(JSON.stringify({ skip: 'no pnpm store (set CE_PNPM_DIR or CE_HERMES_AGENT_DIR)' }))
   process.exit(3)
 }
 
@@ -164,8 +178,8 @@ const QUERIES = {
     scripts: [
       { path: '/data/scripts/first-script.json', name: 'first-script.json', source_video: null, project_dir: null },
       {
-        path: '/repo/scripts/kain30-script.json',
-        name: 'kain30-script.json',
+        path: '/repo/scripts/sample-script.json',
+        name: 'sample-script.json',
         source_video: '/mnt/other.mp4',
         project_dir: '/custom/second-proj',
       },
@@ -194,11 +208,11 @@ function fakeRest(pathname, opts = {}) {
     return Promise.resolve({ running: false, queued: 0, done: 0, total: 0, currentIndex: null, errors: {}, startedAt: null, finishedAt: null, providerId: '' })
   }
   if (pathname.startsWith('/revision')) {
-    return Promise.resolve({ script_path: '/repo/scripts/kain30-script.json', revision: serverRevision, lines: serverLines.length, mtime: 0 })
+    return Promise.resolve({ script_path: '/repo/scripts/sample-script.json', revision: serverRevision, lines: serverLines.length, mtime: 0 })
   }
   if (pathname.startsWith('/history')) {
     return Promise.resolve({
-      script_path: '/repo/scripts/kain30-script.json',
+      script_path: '/repo/scripts/sample-script.json',
       revision: serverRevision,
       entries: historyEntries.slice().reverse().slice(0, 30),
     })
@@ -206,7 +220,7 @@ function fakeRest(pathname, opts = {}) {
   if (pathname.startsWith('/project')) {
     const spq = new URL('http://x' + pathname).searchParams
     projectCalls.push(Object.fromEntries(spq.entries()))
-    const second = String(spq.get('script_path') || '').includes('kain30-script')
+    const second = String(spq.get('script_path') || '').includes('sample-script')
     const srcq = String(spq.get('source_video') || '') || (second ? '/mnt/other.mp4' : '/mnt/v.mp4')
     return Promise.resolve({
       script_path: spq.get('script_path') || '/data/scripts/first-script.json',
@@ -1485,11 +1499,11 @@ async function waitLoaded() {
 
   // 台本切替: 下書きのみ更新（メタ追随は維持）。/project は呼ばれない
   projectCalls.length = 0
-  const opt = scriptOption('/repo/scripts/kain30-script.json')
+  const opt = scriptOption('/repo/scripts/sample-script.json')
   assert.ok(opt, 'second script option present')
   await click(opt)
   for (let i = 0; i < 12; i++) await flush(20)
-  assert.equal(scriptSelValue(), '/repo/scripts/kain30-script.json')
+  assert.equal(scriptSelValue(), '/repo/scripts/sample-script.json')
   assert.equal(projectCalls.length, 0, 'selecting a candidate never calls /project by itself')
   assert.equal(videoBtn().querySelector('.ce-vname').textContent, 'other.mp4', 'draft video follows script meta.source_video')
   assert.ok(fieldNote().textContent.includes('台本に紐づく動画'))
@@ -1499,7 +1513,7 @@ async function waitLoaded() {
   // 編集対象を開く で初めて /project
   projectCalls.length = 0
   await click(openBtn())
-  const pc = await waitProjectCalls('/repo/scripts/kain30-script.json')
+  const pc = await waitProjectCalls('/repo/scripts/sample-script.json')
   assert.ok(pc, 'editing target open triggers /project: ' + JSON.stringify(projectCalls))
   assert.equal(pc.source_video, '/mnt/other.mp4', 'meta.source_video used: ' + JSON.stringify(pc))
   assert.equal(pc.project_dir, '/custom/second-proj', 'meta.project_dir used: ' + JSON.stringify(pc))
@@ -1511,7 +1525,7 @@ async function waitLoaded() {
   const vAfter = rootEl.querySelector('video')
   assert.ok(String(vAfter.src || '').includes('http://192.0.2.10:8770/media?path=%2Fmnt%2Fother.mp4'), 'video element follows meta.source_video: ' + vAfter.src)
   const stored = globalThis.__cePluginStorage.get('lastProject') || {}
-  assert.equal(stored.script_path, '/repo/scripts/kain30-script.json')
+  assert.equal(stored.script_path, '/repo/scripts/sample-script.json')
   assert.equal(stored.source_video, '/mnt/other.mp4')
   assert.equal(stored.project_dir, '/custom/second-proj')
 
@@ -2556,8 +2570,8 @@ async function waitLoaded() {
   assert.equal(lfStartInput.value, '', 'empty start command initially')
   assert.equal(lfStartTo.value, '300', 'default start_timeout 300')
   assert.equal(lfIdle.value, '600', 'default idle_stop 600')
-  const startArgv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'pocky@100.117.93.79', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'E:\\agents\\Irodori-TTS-Server\\start.ps1', '-Wait', '-TimeoutSeconds', '240']
-  const stopArgv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'pocky@100.117.93.79', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'E:\\agents\\Irodori-TTS-Server\\stop.ps1']
+  const startArgv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'user@example-host', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\path\\to\\Irodori-TTS-Server\\start.ps1', '-Wait', '-TimeoutSeconds', '240']
+  const stopArgv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'user@example-host', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\path\\to\\Irodori-TTS-Server\\stop.ps1']
   await setInput(lfStartInput, JSON.stringify(startArgv))
   await setInput(lfStopInput, JSON.stringify(stopArgv))
   await setInput(lfStartTo, '120')

@@ -32,15 +32,25 @@ const PLUGIN = [
   path.join(ROOT, 'hermes-plugin', 'cutline', 'desktop', 'plugin.js'),
   path.join(ROOT, 'desktop', 'plugin.js'),
 ].find((p) => fs.existsSync(p))
-const HERMES = process.env.CE_HERMES_AGENT_DIR || '/home/takapi-s/Projects/hermes-agent'
+const HERMES_CANDIDATES = [
+  process.env.CE_HERMES_AGENT_DIR,
+  path.resolve(ROOT, '..', 'hermes-agent'),
+  path.join(os.homedir(), 'Projects', 'hermes-agent'),
+].filter(Boolean)
+const HERMES = HERMES_CANDIDATES.find((d) => fs.existsSync(path.join(d, 'node_modules', '.pnpm'))) || HERMES_CANDIDATES[0] || ''
 
 function resolveFromPkg(baseDir) {
   return createRequire(path.join(baseDir, 'package.json'))
 }
 
 async function main() {
-  const pnpmDir = path.join(HERMES, 'node_modules', '.pnpm')
-  if (!fs.existsSync(pnpmDir)) return skip('hermes-agent node_modules/.pnpm not found at ' + pnpmDir)
+  const pnpmDirCandidates = [
+    process.env.CE_PNPM_DIR,
+    ...HERMES_CANDIDATES.map((h) => path.join(h, 'node_modules', '.pnpm')),
+  ].filter(Boolean)
+  const pnpmDir = pnpmDirCandidates.find((d) => fs.existsSync(d)) || ''
+  if (!pnpmDir) return skip('pnpm store not found (set CE_PNPM_DIR or CE_HERMES_AGENT_DIR): ' + pnpmDirCandidates.join(', '))
+  const nodeModulesDir = path.basename(pnpmDir) === '.pnpm' ? path.resolve(pnpmDir, '..') : path.resolve(pnpmDir, '..')
   const findPkgIn = (dir, prefix) => {
     try {
       const name = fs.readdirSync(dir).find((e) => e.startsWith(prefix + '@'))
@@ -553,7 +563,7 @@ window.__ceRemount = (opts = {}) => {
       bundle: true, format: 'iife', outfile,
       platform: 'browser', target: ['chrome120'], logLevel: 'silent',
       define: { 'process.env.NODE_ENV': '"development"' },
-      nodePaths: [path.join(HERMES, 'node_modules')],
+      nodePaths: [nodeModulesDir],
     })
   } catch (e) {
     await browser.close()
@@ -1235,8 +1245,8 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
       return { summary: (d.querySelector('summary') || {}).textContent || '', text: d.textContent || '' }
     })
     check('browser tts lifecycle: 詳細設定 contains lifecycle fields + explanation', lcMore && lcMore.summary === '詳細設定' && lcMore.text.includes('起動コマンドを設定すると、使うときだけ同じマシンの TTS サーバーを起動し、無通信が続くと自動で停止します') && (await page.locator('#ce-tts-d-startcmd').count()) === 1 && (await page.locator('#ce-tts-d-stopcmd').count()) === 1 && (await page.locator('#ce-tts-d-starttimeout').count()) === 1 && (await page.locator('#ce-tts-d-idlestop').count()) === 1, lcMore && lcMore.summary)
-    await page.fill('#ce-tts-d-startcmd', JSON.stringify(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'pocky@100.117.93.79', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'E:\\agents\\Irodori-TTS-Server\\start.ps1', '-Wait', '-TimeoutSeconds', '240']))
-    await page.fill('#ce-tts-d-stopcmd', JSON.stringify(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'pocky@100.117.93.79', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'E:\\agents\\Irodori-TTS-Server\\stop.ps1']))
+    await page.fill('#ce-tts-d-startcmd', JSON.stringify(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'user@example-host', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\path\\to\\Irodori-TTS-Server\\start.ps1', '-Wait', '-TimeoutSeconds', '240']))
+    await page.fill('#ce-tts-d-stopcmd', JSON.stringify(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'user@example-host', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\path\\to\\Irodori-TTS-Server\\stop.ps1']))
     await page.fill('#ce-tts-d-starttimeout', '120')
     await page.fill('#ce-tts-d-idlestop', '60')
     await page.waitForTimeout(80)
