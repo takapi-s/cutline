@@ -13,13 +13,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import ipaddress
 import json
 import math
 import os
 import re
+import shlex
 import socket
 import struct
+import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -39,6 +43,7 @@ _MSG_UNAUTHORIZED = "認証に失敗しました。環境変数名とサーバ�
 _MSG_UNREACHABLE = "接続できません。URLとサーバーの起動状態を確認してください"
 _MSG_TIMEOUT = "接続がタイムアウトしました"
 _MSG_OK_TEST = "接続OK・合成未確認"
+_MSG_REACHABLE = "サーバーに到達・合成未確認"
 
 
 def data_dir() -> Path:
@@ -59,6 +64,7 @@ TEMPLATES: dict[str, dict] = {
         "model": "irodori-tts",
         "api_key_env": "",
         "enabled": True,
+        "supports_speed": True,
         "coming_soon": False,
     },
     "qwen3tts": {
@@ -69,6 +75,7 @@ TEMPLATES: dict[str, dict] = {
         "model": "",
         "api_key_env": "",
         "enabled": True,
+        "supports_speed": False,
         "coming_soon": False,
     },
     "openai": {
@@ -79,6 +86,7 @@ TEMPLATES: dict[str, dict] = {
         "model": "tts-1",
         "api_key_env": "",
         "enabled": True,
+        "supports_speed": False,
         "coming_soon": False,
     },
     "voicevox": {
@@ -94,6 +102,17 @@ TEMPLATES: dict[str, dict] = {
 }
 ORDER = ["irodori-openai", "qwen3tts", "openai", "voicevox"]
 ALLOWED_IDS = ("irodori-openai", "qwen3tts", "openai")
+# オンデマンド起動・自動停止（lifecycle）の既定値
+DEFAULT_START_TIMEOUT = 300   # 1〜600 秒
+DEFAULT_IDLE_STOP = 600       # 0（自動停止なし）または 60〜7200 秒
+DEFAULT_LIFECYCLE_CMD_TIMEOUT = 20.0
+POLL_INTERVAL_IDLE_HEALTH = 2.0
+LIFECYCLE_ALLOWED_FIRST = ("ssh", "powershell", "pwsh", "cmd", "bash")
+for _tpl in TEMPLATES.values():
+    _tpl.setdefault("start_command", [])
+    _tpl.setdefault("stop_command", [])
+    _tpl.setdefault("start_timeout_seconds", DEFAULT_START_TIMEOUT)
+    _tpl.setdefault("idle_stop_seconds", DEFAULT_IDLE_STOP)
 
 
 class TtsError(Exception):
@@ -154,6 +173,144 @@ def load_store(path: Path | None = None) -> dict:
     return doc
 
 
+def _split_command_string(text: str) -> list[str]:
+    """1本のコマンド文字列を argv に分解する（Windows のドライブパスは posix=False で保持）。"""
+    txt = str(text or "").strip()
+    if not txt:
+        return []
+    if txt.startswith("["):
+        try:
+            arr = json.loads(txt)
+            if isinstance(arr, list):
+                if not all(isinstance(x, str) for x in arr):
+                    raise ValueError("argv の要素はすべて文字列にしてください")
+                return arr
+        except ValueError:
+            pass  # JSON でなければ通常のコマンド文字列として扱う
+    try:
+        if re.search(r"[A-Za-z]:[\\/]", txt):
+            parts = shlex.split(txt, posix=False)
+            out = []
+            for tok in parts:
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("\"", "'"):
+                    tok = tok[1:-1]
+                out.append(tok)
+            return out
+        return shlex.split(txt)
+    except ValueError as exc:
+        raise ValueError("コマンド文字列を解釈できません（引用符を確認してください）") from None
+
+
+def _clean_command(raw, field: str) -> list[str]:
+    """起動/停止コマンドを argv の配列に正規化し、危険な実行ファイル・制御文字を拒否する。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        if not all(isinstance(x, str) for x in raw):
+            raise ValueError(f"{field} の argv は文字列の配列で指定してください")
+        argv = [x for x in raw]
+    elif isinstance(raw, str):
+        if not raw.strip() or raw.strip() == "[]":
+            return []
+        argv = _split_command_string(raw)
+    else:
+        raise ValueError(f"{field} はコマンド文字列または argv の配列で指定してください")
+    if not argv:
+        return []
+    if len(argv) > 40:
+        raise ValueError(f"{field} の引数が多すぎます（最大40個）")
+    for tok in argv:
+        if not isinstance(tok, str):
+            raise ValueError(f"{field} の argv 要素は文字列にしてください")
+        if not tok:
+            raise ValueError(f"{field} の argv に空の要素は使えません")
+        if any(ord(c) < 32 or ord(c) == 127 for c in tok):
+            raise ValueError(f"{field} に制御文字は使えません")
+        if len(tok) > 2000:
+            raise ValueError(f"{field} の引数が長すぎます")
+    first = argv[0].strip()
+    base = re.split(r"[\\/]", first)[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    if base not in LIFECYCLE_ALLOWED_FIRST:
+        raise ValueError(
+            f"{field} の実行ファイルは {' / '.join(LIFECYCLE_ALLOWED_FIRST)} のいずれかにしてください"
+        )
+    return [str(x) for x in argv]
+
+
+def _clean_timeout_setting(raw, default: int, lo: int, hi: int, field: str) -> int:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} は整数（{lo}〜{hi}）で指定してください") from None
+    if val < lo or val > hi:
+        raise ValueError(f"{field} は {lo}〜{hi} の範囲で指定してください")
+    return val
+
+
+def _clean_idle_stop(raw) -> int:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_IDLE_STOP
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError("idle_stop_seconds は 0 または 60〜7200 の整数で指定してください") from None
+    if val == 0:
+        return 0
+    if val < 60 or val > 7200:
+        raise ValueError("idle_stop_seconds は 0（自動停止なし）または 60〜7200 の範囲で指定してください")
+    return val
+
+
+def _stored_command(saved: dict, key: str) -> list[str]:
+    try:
+        return _clean_command(saved.get(key), key)
+    except ValueError:
+        return []
+
+
+def _stored_int(saved: dict, key: str, default: int) -> int:
+    try:
+        val = int(str(saved.get(key))) if saved.get(key) is not None else default
+    except (TypeError, ValueError):
+        return default
+    return val
+
+
+_METADATA_HOSTNAMES = {
+    "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
+    "metadata.azure.internal", "metadata.tencentyun.com", "metadata.google.internal.",
+}
+_METADATA_IPS = {
+    "169.254.169.254", "169.254.169.253", "169.254.170.2", "100.100.100.200", "fd00:ec2::254",
+}
+
+
+def _is_blocked_metadata_host(host: str) -> bool:
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h in _METADATA_HOSTNAMES:
+        return True
+    ip = None
+    try:
+        ip = ipaddress.ip_address(h.strip("[]"))
+    except ValueError:
+        # 10進/16進/短縮表記の IPv4（169.254.169.254 -> 2852039166 / 0xa9fea9fe 等）も正規化して判定
+        try:
+            ip = ipaddress.ip_address(socket.inet_aton(h))
+        except OSError:
+            return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if str(ip) in _METADATA_IPS:
+        return True
+    return bool(ip.is_link_local)
+
+
 def _clean_base_url(url: str) -> str:
     s = str(url or "").strip()
     if not s:
@@ -168,6 +325,8 @@ def _clean_base_url(url: str) -> str:
         raise ValueError("ベースURLは http:// または https:// で始まる URL を指定してください")
     if u.username or u.password:
         raise ValueError("ベースURLにユーザー名・パスワードを含めないでください（認証は環境変数名で指定）")
+    if _is_blocked_metadata_host(u.hostname or ""):
+        raise ValueError("クラウドのメタデータ用IP/ホストには接続できません（http://127.0.0.1 や通常のローカルURLを指定してください）")
     return s.rstrip("/")
 
 
@@ -235,6 +394,17 @@ def sanitize_provider(raw: dict, *, require_id: bool = True) -> dict:
             raise ValueError("モデル名を入力してください")
     enabled = raw.get("enabled")
     enabled = True if enabled is None else bool(enabled)
+    if pid == "irodori-openai":
+        supports_speed = True
+    else:
+        default_speed = bool(tpl.get("supports_speed", False))
+        supports_speed = bool(raw.get("supports_speed", default_speed))
+    start_command = _clean_command(raw.get("start_command", []), "start_command")
+    stop_command = _clean_command(raw.get("stop_command", []), "stop_command")
+    start_timeout = _clean_timeout_setting(
+        raw.get("start_timeout_seconds"), DEFAULT_START_TIMEOUT, 1, 600, "start_timeout_seconds"
+    )
+    idle_stop = _clean_idle_stop(raw.get("idle_stop_seconds"))
     return {
         "id": pid,
         "kind": kind,
@@ -243,6 +413,11 @@ def sanitize_provider(raw: dict, *, require_id: bool = True) -> dict:
         "model": model,
         "api_key_env": api_key_env,
         "enabled": enabled,
+        "supports_speed": supports_speed,
+        "start_command": start_command,
+        "stop_command": stop_command,
+        "start_timeout_seconds": start_timeout,
+        "idle_stop_seconds": idle_stop,
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
@@ -250,6 +425,28 @@ def sanitize_provider(raw: dict, *, require_id: bool = True) -> dict:
 def _public_provider(pid: str, saved: dict | None) -> dict:
     tpl = TEMPLATES[pid]
     if saved:
+        start_cmd = _stored_command(saved, "start_command")
+        stop_cmd = _stored_command(saved, "stop_command")
+        start_timeout = _stored_int(saved, "start_timeout_seconds", DEFAULT_START_TIMEOUT)
+        idle_stop = _stored_int(saved, "idle_stop_seconds", DEFAULT_IDLE_STOP)
+        cfg = {**tpl, **saved, "start_command": start_cmd, "stop_command": stop_cmd,
+               "start_timeout_seconds": start_timeout, "idle_stop_seconds": idle_stop}
+        st = _state_snapshot(pid)
+        has_lifecycle = bool(start_cmd or stop_cmd)
+        if has_lifecycle:
+            running = _cached_running(pid, cfg)
+        else:
+            running = _recent_running(pid)
+        lifecycle = {
+            "configured": has_lifecycle,
+            "has_start_command": bool(start_cmd),
+            "has_stop_command": bool(stop_cmd),
+            "start_timeout_seconds": start_timeout,
+            "idle_stop_seconds": idle_stop,
+            "running": running,
+            "started_by_us": bool(st.get("started_by_us")),
+            "last_used": st.get("last_used"),
+        }
         return {
             "id": pid,
             "kind": tpl["kind"],
@@ -259,6 +456,13 @@ def _public_provider(pid: str, saved: dict | None) -> dict:
             "api_key_env": saved.get("api_key_env") or "",
             "api_key_env_set": bool(saved.get("api_key_env") and os.environ.get(str(saved.get("api_key_env") or ""))),
             "enabled": bool(saved.get("enabled", True)),
+            "supports_speed": bool(saved.get("supports_speed", tpl.get("supports_speed", False))),
+            "start_command": start_cmd,
+            "stop_command": stop_cmd,
+            "start_timeout_seconds": start_timeout,
+            "idle_stop_seconds": idle_stop,
+            "running": running,
+            "lifecycle": lifecycle,
             "configured": True,
             "coming_soon": bool(tpl["coming_soon"]),
             "updated_at": saved.get("updated_at") or "",
@@ -272,6 +476,22 @@ def _public_provider(pid: str, saved: dict | None) -> dict:
         "api_key_env": "",
         "api_key_env_set": False,
         "enabled": False if tpl["coming_soon"] else bool(tpl["enabled"]),
+        "supports_speed": bool(tpl.get("supports_speed", False)),
+        "start_command": [],
+        "stop_command": [],
+        "start_timeout_seconds": DEFAULT_START_TIMEOUT,
+        "idle_stop_seconds": DEFAULT_IDLE_STOP,
+        "running": None,
+        "lifecycle": {
+            "configured": False,
+            "has_start_command": False,
+            "has_stop_command": False,
+            "start_timeout_seconds": DEFAULT_START_TIMEOUT,
+            "idle_stop_seconds": DEFAULT_IDLE_STOP,
+            "running": None,
+            "started_by_us": False,
+            "last_used": None,
+        },
         "configured": False,
         "coming_soon": bool(tpl["coming_soon"]),
         "updated_at": "",
@@ -333,17 +553,56 @@ def _auth_headers(provider: dict) -> dict[str, str]:
     return headers
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """リダイレクトを自動追従しない（メタデータIP等への誘導を防ぐ）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+_HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _extract_error_detail(body: str) -> str:
+    """プロバイダのエラー本文から人間向けメッセージを取り出す（OpenAI 互換 error.message 等）。"""
+    text = str(body or "").strip()
+    if not text:
+        return ""
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return text[:500]
+    if isinstance(obj, dict):
+        err = obj.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err.get("message"))[:500]
+        if isinstance(err, str) and err.strip():
+            return err.strip()[:500]
+        for key in ("message", "detail", "reason"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:500]
+    return text[:500]
+
+
 def _classify_http_error(code: int, body: str = "") -> TtsError:
+    detail = _extract_error_detail(body)
     if code in (401, 403):
-        return TtsError("unauthorized", _MSG_UNAUTHORIZED, http_status=code, detail=body)
+        return TtsError("unauthorized", _MSG_UNAUTHORIZED, http_status=code, detail=detail)
+    if 300 <= code < 400:
+        return TtsError(
+            "invalid_config",
+            f"接続先がリダイレクトを返しました（HTTP {code}）。自動追従しないため、最終的なURLを直接指定してください",
+            http_status=code, detail=detail,
+        )
     if code >= 500:
-        return TtsError("server_error", f"サーバーエラー (HTTP {code})", http_status=code, detail=body)
-    return TtsError("server_error", f"サーバーエラー (HTTP {code})", http_status=code, detail=body)
+        return TtsError("server_error", f"サーバーエラー (HTTP {code})", http_status=code, detail=detail)
+    return TtsError("server_error", f"サーバーエラー (HTTP {code})", http_status=code, detail=detail)
 
 
 def _open(req: urllib.request.Request, timeout: float) -> tuple[int, dict, bytes]:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _HTTP_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as exc:
         body = b""
@@ -376,12 +635,13 @@ def _speech_url(base_url: str) -> str:
 
 
 def _voices_url(base_url: str) -> str:
+    """Irodori-TTS-Server の声一覧エンドポイント（GET /v1/audio/voices）。"""
     b = str(base_url or "").rstrip("/")
-    if b.endswith("/voices"):
+    if b.endswith("/audio/voices"):
         return b
     if b.endswith("/v1"):
-        return b + "/voices"
-    return b + "/v1/voices"
+        return b + "/audio/voices"
+    return b + "/v1/audio/voices"
 
 
 # ---------------------------------------------------------------- adapters
@@ -420,7 +680,7 @@ def _openai_body(provider: dict, tts: dict, text: str, kind: str) -> dict:
         if mode == "caption":
             voice = "none"
         elif mode == "ref":
-            voice = voice or "none"
+            voice = "none"  # 声の指定は択一: 参照音声モードでは声IDを送らない
         else:
             voice = voice or "none"
         body: dict = {
@@ -558,10 +818,12 @@ def _normalize_wav(raw: bytes) -> bytes:
     return bio.getvalue()
 
 
-def synthesize(provider: dict, tts: dict, text: str, *, timeout: float | None = None) -> bytes:
+def synthesize(provider: dict, tts: dict, text: str, *, timeout: float | None = None, _skip_ready: bool = False) -> bytes:
     """プロバイダ設定と声設定で 1 文を合成し、24kHz mono PCM16 WAV を返す。"""
     kind = str(provider.get("kind") or "")
     tmo = SYNTH_TIMEOUT if timeout is None else timeout
+    if not _skip_ready:
+        _ensure_ready_or_raise(provider, "render")
     if kind == "voicevox":
         raise TtsError("unsupported", "VOICEVOX は今後対応予定です")
     if kind == "qwen3tts":
@@ -575,8 +837,244 @@ def synthesize(provider: dict, tts: dict, text: str, *, timeout: float | None = 
     raise TtsError("invalid_config", f"未対応のプロバイダ種類です: {kind}")
 
 
+def _probe_provider(provider: dict, *, timeout: float | None = None) -> dict:
+    """lifecycle を一切起動せずに接続確認だけ行う（内部用）。"""
+    timeout = TEST_TIMEOUT if timeout is None else timeout
+    # 種類別の確認先:
+    # - Irodori: GET /health → /v1/models（実サーバは /health, /v1/models を提供。base ルートは 404 のため使わない）
+    # - OpenAI 互換カスタム: /v1/models → base
+    # - Qwen3-TTS: 設定 URL 自体（POST 専用なら 405 が返る）
+    base = str(provider["base_url"]).rstrip("/")
+    if provider["kind"] == "qwen3tts":
+        urls = [base]
+    elif provider["kind"] == "irodori-openai":
+        root = base[:-3] if base.endswith("/v1") else base
+        urls = [root + "/health", (base + "/models") if base.endswith("/v1") else (base + "/v1/models")]
+    else:
+        urls = [base + "/models" if base.endswith("/v1") else base + "/v1/models", base]
+    last_status: int | None = None
+    for url in urls:
+        req = urllib.request.Request(url, headers=_auth_headers(provider), method="GET")
+        try:
+            status, _headers, _raw = _open(req, timeout)
+            return {"ok": True, "state": "ok", "http_status": status, "message": _MSG_OK_TEST}
+        except TtsError as exc:
+            out = exc.as_dict()
+            out["ok"] = False
+            if exc.state in ("unauthorized", "timeout", "unreachable", "invalid_config"):
+                return out
+            if exc.http_status is None or exc.http_status >= 500:
+                return out
+            # 404/405（POST 専用 URL 等）やその他 4xx は「サーバーには到達した」扱い。次の確認先があれば試す
+            last_status = exc.http_status
+            continue
+    return {"ok": True, "state": "reachable", "http_status": last_status, "message": _MSG_REACHABLE}
+
+
+# ---------------------------------------------------------------- lifecycle（オンデマンド起動・自動停止）
+
+# テストから注入できる時刻・sleep・ポーリング間隔
+_clock = time.time
+_sleep = time.sleep
+_POLL_INTERVAL = POLL_INTERVAL_IDLE_HEALTH  # 既定 2.0 秒
+_RUNNING_CACHE_TTL = 3.0
+
+_lifecycle_guard = threading.RLock()
+_lifecycle_state: dict[str, dict] = {}
+_provider_locks: dict[str, threading.Lock] = {}
+_monitor_guard = threading.Lock()
+_monitor_event: threading.Event | None = None
+_monitor_thread: threading.Thread | None = None
+
+
+def _now() -> float:
+    try:
+        return float(_clock())
+    except Exception:  # noqa: BLE001
+        return time.time()
+
+
+def _state_snapshot(pid: str) -> dict:
+    with _lifecycle_guard:
+        st = _lifecycle_state.get(pid) or {}
+        return {
+            "last_used": st.get("last_used"),
+            "started_by_us": bool(st.get("started_by_us")),
+            "running": st.get("running"),
+            "running_checked_at": st.get("running_checked_at"),
+            "started_at": st.get("started_at"),
+            "stopped_at": st.get("stopped_at"),
+            "last_probe_ok": st.get("last_probe_ok"),
+            "last_start_error": str(st.get("last_start_error") or ""),
+            "last_stop_error": str(st.get("last_stop_error") or ""),
+        }
+
+
+def _update_lifecycle(pid: str, **patch) -> dict:
+    with _lifecycle_guard:
+        st = _lifecycle_state.setdefault(pid, {})
+        st.update(patch)
+        return _state_snapshot(pid)
+
+
+def reset_lifecycle_state() -> None:
+    """テスト用: lifecycle の状態・キャッシュをリセットする（実行中プロセスは停止しない）。"""
+    with _lifecycle_guard:
+        _lifecycle_state.clear()
+        _provider_locks.clear()
+
+
+def _provider_lock(pid: str) -> threading.Lock:
+    with _lifecycle_guard:
+        lock = _provider_locks.get(pid)
+        if lock is None:
+            lock = threading.Lock()
+            _provider_locks[pid] = lock
+        return lock
+
+
+def _probe_timeout() -> float:
+    try:
+        base = float(TEST_TIMEOUT)
+    except Exception:  # noqa: BLE001
+        base = 2.0
+    return max(0.2, min(base, 2.0))
+
+
+def _recent_running(pid: str) -> bool | None:
+    st = _state_snapshot(pid)
+    checked = st.get("running_checked_at")
+    if checked is None or st.get("running") is None:
+        return None
+    if _now() - float(checked) < _RUNNING_CACHE_TTL:
+        return bool(st["running"])
+    return None
+
+
+def _cached_running(pid: str, cfg: dict) -> bool:
+    st = _state_snapshot(pid)
+    now = _now()
+    checked = st.get("running_checked_at")
+    if checked is not None and st.get("running") is not None and now - float(checked) < _RUNNING_CACHE_TTL:
+        return bool(st["running"])
+    try:
+        probe = _probe_provider(cfg, timeout=_probe_timeout())
+        ok = bool(probe.get("ok"))
+    except Exception:  # noqa: BLE001
+        ok = False
+    _update_lifecycle(pid, running=ok, running_checked_at=now, last_probe_ok=ok)
+    return ok
+
+
+def _run_command(argv: list[str], timeout: float = DEFAULT_LIFECYCLE_CMD_TIMEOUT) -> tuple[int, str, str]:
+    """argv のみで実行する（shell=True は禁止）。コマンド内容はログに出さない。"""
+    cp = subprocess.run(
+        list(argv),
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return int(cp.returncode or 0), str(cp.stdout or "")[-2000:], str(cp.stderr or "")[-2000:]
+
+
+def ensure_ready(provider: dict, purpose: str = "unknown", *, probe_timeout: float | None = None) -> dict:
+    """合成・接続テストの前にプロバイダを ready にする。
+
+    health が OK なら last_used を更新して返す。NG かつ start_command があれば
+    argv 実行（20秒タイムアウト）→ start_timeout まで 2 秒間隔で health をポーリング。
+    戻り値: {ok, started, start_attempted, waited_seconds, check, running, started_by_us, ...}
+    """
+    pid = str(provider.get("id") or provider.get("kind") or "unknown")
+    lock = _provider_lock(pid)
+    try:
+        pt = _probe_timeout() if probe_timeout is None else max(0.05, min(float(probe_timeout), 10.0))
+    except (TypeError, ValueError):
+        pt = _probe_timeout()
+    with lock:
+        started_at = _now()
+        probe = _probe_provider(provider, timeout=pt)
+        if probe.get("ok"):
+            st = _update_lifecycle(
+                pid, last_used=_now(), running=True, running_checked_at=_now(),
+                last_probe_ok=True, last_start_error="",
+            )
+            return {
+                "ok": True, "started": False, "start_attempted": False, "waited_seconds": 0.0,
+                "check": probe, "running": True, "started_by_us": bool(st.get("started_by_us")),
+                "purpose": purpose,
+            }
+        start_cmd = provider.get("start_command") or []
+        if not start_cmd:
+            prev = _state_snapshot(pid)
+            _update_lifecycle(pid, last_used=_now(), running=False, running_checked_at=_now(), last_probe_ok=False)
+            return {
+                "ok": False, "started": False, "start_attempted": False, "waited_seconds": 0.0,
+                "check": probe, "running": False, "started_by_us": bool(prev.get("started_by_us")),
+                "has_start_command": False, "purpose": purpose,
+                "state": probe.get("state") or "unreachable",
+                "message": probe.get("message") or _MSG_UNREACHABLE,
+                "http_status": probe.get("http_status"),
+                "detail": probe.get("detail") or "",
+            }
+        start_timeout = _stored_int(
+            {"start_timeout_seconds": provider.get("start_timeout_seconds")},
+            "start_timeout_seconds", DEFAULT_START_TIMEOUT,
+        )
+        if not (1 <= start_timeout <= 600):
+            start_timeout = DEFAULT_START_TIMEOUT
+        cmd_error = ""
+        try:
+            rc, _out, _err = _run_command(list(start_cmd), timeout=DEFAULT_LIFECYCLE_CMD_TIMEOUT)
+            if rc != 0:
+                cmd_error = f"起動コマンドが終了コード {rc} を返しました"
+        except subprocess.TimeoutExpired:
+            cmd_error = "起動コマンドがタイムアウトしました（20秒）"
+        except OSError:
+            cmd_error = "起動コマンドを実行できませんでした"
+        deadline = _now() + start_timeout
+        last_probe = probe
+        while True:
+            last_probe = _probe_provider(provider, timeout=pt)
+            if last_probe.get("ok"):
+                break
+            now = _now()
+            if now >= deadline:
+                break
+            _sleep(max(0.0, min(_POLL_INTERVAL, deadline - now)))
+        if last_probe.get("ok"):
+            now = _now()
+            elapsed = round(max(0.0, now - started_at), 3)
+            st = _update_lifecycle(
+                pid, last_used=now, running=True, running_checked_at=now,
+                started_by_us=True, started_at=started_at, last_start_error="", last_probe_ok=True,
+            )
+            return {
+                "ok": True, "started": True, "start_attempted": True, "waited_seconds": elapsed,
+                "check": last_probe, "running": True, "started_by_us": bool(st.get("started_by_us")),
+                "start_timeout_seconds": start_timeout, "purpose": purpose,
+            }
+        msg = f"起動コマンドを実行しましたが起動しませんでした（起動待ち {start_timeout} 秒）"
+        if cmd_error:
+            msg = msg + "。" + cmd_error
+        now = _now()
+        elapsed = round(max(0.0, now - started_at), 3)
+        _update_lifecycle(
+            pid, last_used=now, running=False, running_checked_at=now,
+            started_by_us=False, last_probe_ok=False, last_start_error=msg,
+        )
+        return {
+            "ok": False, "state": "start_failed", "message": msg, "started": False, "start_attempted": True,
+            "waited_seconds": elapsed, "check": last_probe, "running": False, "started_by_us": False,
+            "start_timeout_seconds": start_timeout, "http_status": None, "detail": "", "purpose": purpose,
+        }
+
+
 def test_provider(raw: dict, *, timeout: float | None = None) -> dict:
-    """保存前の入力でも実行できる接続テスト（合成はしない）。"""
+    """保存前の入力でも実行できる接続テスト（合成はしない）。停止中で start_command があれば起動する。"""
     try:
         if raw.get("id") in (None, "") and raw.get("kind") in ALLOWED_IDS:
             raw = {**raw, "id": raw.get("kind")}
@@ -592,19 +1090,143 @@ def test_provider(raw: dict, *, timeout: float | None = None) -> dict:
         provider = sanitize_provider(merged)
     except ValueError as exc:
         return {"ok": False, "state": "invalid_config", "message": str(exc)}
-    timeout = TEST_TIMEOUT if timeout is None else timeout
-    req = urllib.request.Request(provider["base_url"], headers=_auth_headers(provider), method="GET")
+    res = ensure_ready(provider, "test", probe_timeout=timeout)
+    probe = res.get("check") or {}
+    if res.get("ok"):
+        out = dict(probe)
+        out["ok"] = True
+        out.setdefault("state", "ok")
+        out.setdefault("message", _MSG_OK_TEST)
+    else:
+        out = {
+            "ok": False,
+            "state": res.get("state") or probe.get("state") or "unreachable",
+            "message": res.get("message") or probe.get("message") or _MSG_UNREACHABLE,
+        }
+        hs = res.get("http_status")
+        if hs is None and out["state"] != "start_failed":
+            hs = probe.get("http_status")
+        if hs is not None:
+            out["http_status"] = hs
+        dt = res.get("detail") or probe.get("detail")
+        if dt:
+            out["detail"] = dt
+    out.update({
+        "started": bool(res.get("started")),
+        "start_attempted": bool(res.get("start_attempted")),
+        "waited_seconds": res.get("waited_seconds", 0.0),
+        "start_timeout_seconds": int(provider.get("start_timeout_seconds") or DEFAULT_START_TIMEOUT),
+        "running": bool(res.get("running", res.get("ok"))),
+        "started_by_us": bool(res.get("started_by_us", False)),
+        "has_start_command": bool(provider.get("start_command")),
+    })
+    return out
+
+
+def _ensure_ready_or_raise(provider: dict, purpose: str) -> None:
+    res = ensure_ready(provider, purpose)
+    if not res.get("ok"):
+        raise TtsError(
+            res.get("state") or "start_failed",
+            res.get("message") or _MSG_UNREACHABLE,
+            http_status=res.get("http_status"),
+            detail=res.get("detail") or "",
+        )
+
+
+def lifecycle_tick(*, now: float | None = None, store_file: Path | None = None) -> dict:
+    """アイドル停止の 1 tick。started_by_us かつ idle_stop_seconds 経過かつ stop_command ありで停止する。"""
+    ts = _now() if now is None else float(now)
     try:
-        status, _headers, _raw = _open(req, timeout)
-        return {"ok": True, "state": "ok", "http_status": status, "message": _MSG_OK_TEST}
-    except TtsError as exc:
-        out = exc.as_dict()
-        out["ok"] = False
-        return out
+        doc = load_store(store_file)
+    except Exception:  # noqa: BLE001
+        doc = {"providers": {}}
+    saved_providers = doc.get("providers") or {}
+    with _lifecycle_guard:
+        pids = list(_lifecycle_state.keys())
+    stopped: list[str] = []
+    errors: list[dict] = []
+    for pid in pids:
+        st = _state_snapshot(pid)
+        if not st.get("started_by_us"):
+            continue
+        saved = saved_providers.get(pid)
+        if not saved:
+            _update_lifecycle(pid, started_by_us=False, running=False, last_used=None)
+            continue
+        cfg = {**TEMPLATES.get(pid, {}), **saved}
+        try:
+            idle_stop = int(cfg.get("idle_stop_seconds", DEFAULT_IDLE_STOP))
+        except (TypeError, ValueError):
+            idle_stop = DEFAULT_IDLE_STOP
+        stop_cmd = _stored_command(cfg, "stop_command")
+        last_used = st.get("last_used")
+        if idle_stop <= 0 or not stop_cmd or last_used is None:
+            continue
+        if ts - float(last_used) < idle_stop:
+            continue
+        lock = _provider_lock(pid)
+        with lock:
+            st2 = _state_snapshot(pid)
+            lu = st2.get("last_used")
+            if not st2.get("started_by_us") or lu is None or ts - float(lu) < idle_stop:
+                continue
+            stop_error = ""
+            try:
+                rc, _out, _err = _run_command(stop_cmd, timeout=DEFAULT_LIFECYCLE_CMD_TIMEOUT)
+                if rc != 0:
+                    stop_error = f"停止コマンドが終了コード {rc} を返しました"
+            except subprocess.TimeoutExpired:
+                stop_error = "停止コマンドがタイムアウトしました（20秒）"
+            except OSError:
+                stop_error = "停止コマンドを実行できませんでした"
+            _update_lifecycle(
+                pid, started_by_us=False, running=False, running_checked_at=ts,
+                last_used=None, started_at=None, stopped_at=ts, last_stop_error=stop_error,
+            )
+            stopped.append(pid)
+            if stop_error:
+                errors.append({"providerId": pid, "error": stop_error})
+    return {"ok": not errors, "stopped": stopped, "errors": errors, "checked_at": ts}
+
+
+def start_lifecycle_monitor(interval: float = 30.0) -> threading.Event:
+    """デーモンスレッドで lifecycle_tick を interval 秒ごとに実行する（既定 30 秒）。"""
+    global _monitor_event, _monitor_thread
+    stop_lifecycle_monitor()
+    ev = threading.Event()
+    with _monitor_guard:
+        _monitor_event = ev
+
+    def _loop() -> None:
+        while not ev.wait(max(0.01, float(interval))):
+            try:
+                lifecycle_tick()
+            except Exception:  # noqa: BLE001
+                pass
+
+    t = threading.Thread(target=_loop, name="cutline-tts-lifecycle", daemon=True)
+    with _monitor_guard:
+        _monitor_thread = t
+    t.start()
+    return ev
+
+
+def stop_lifecycle_monitor() -> None:
+    global _monitor_event, _monitor_thread
+    with _monitor_guard:
+        ev = _monitor_event
+        _monitor_event = None
+        t = _monitor_thread
+        _monitor_thread = None
+    if ev is not None:
+        ev.set()
+    if t is not None and t.is_alive() and t is not threading.current_thread():
+        t.join(timeout=1.0)
 
 
 def list_voices(provider: dict, *, timeout: float | None = None) -> dict:
-    """声一覧（対応プロバイダのみ）。irodori-openai は /v1/voices を読む。"""
+    """声一覧（対応プロバイダのみ）。irodori-openai は GET /v1/audio/voices（OpenAI list 形式）を読む。"""
     kind = str(provider.get("kind") or "")
     if kind not in ("irodori-openai",):
         return {"ok": True, "supported": False, "voices": [], "providerId": provider.get("id")}
@@ -618,15 +1240,26 @@ def list_voices(provider: dict, *, timeout: float | None = None) -> dict:
         data = json.loads(raw.decode("utf-8"))
         items = data
         if isinstance(data, dict):
-            items = data.get("voices") or data.get("data") or data.get("items") or []
+            # 実 Irodori: {"object":"list","data":[{"id":"none","object":"voice",...}]}。
+            # 旧モックの {"voices":[...]} も後方互換で読む。
+            items = data.get("data") or data.get("voices") or data.get("items") or []
         voices = []
+        seen = set()
         for it in items or []:
+            vid = ""
+            name = ""
             if isinstance(it, str):
-                voices.append({"id": it, "name": it})
+                vid = it.strip()
+                name = vid
             elif isinstance(it, dict):
-                vid = it.get("id") or it.get("voice_id") or it.get("name")
-                if vid:
-                    voices.append({"id": str(vid), "name": str(it.get("name") or it.get("display_name") or vid)})
+                vid = str(it.get("id") or it.get("voice_id") or it.get("name") or "").strip()
+                name = str(it.get("name") or it.get("display_name") or it.get("label") or vid).strip()
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            if vid == "none" and (not name or name == "none"):
+                name = "指定なし（none）"
+            voices.append({"id": vid, "name": name or vid})
         return {"ok": True, "supported": True, "voices": voices, "providerId": provider.get("id")}
     except TtsError as exc:
         out = exc.as_dict()
@@ -662,7 +1295,8 @@ def preview(raw_provider: dict, raw_tts: dict, *, timeout: float | None = None) 
         raise TtsError("invalid_config", "参照音声のパスを入力してください")
     if provider["kind"] != "qwen3tts" and mode == "id" and not tts["voice"].strip():
         raise TtsError("invalid_config", "声IDを入力してください")
-    raw = synthesize(provider, tts, PREVIEW_TEXT, timeout=timeout if timeout is not None else PREVIEW_TIMEOUT)
+    _ensure_ready_or_raise(provider, "preview")
+    raw = synthesize(provider, tts, PREVIEW_TEXT, timeout=timeout if timeout is not None else PREVIEW_TIMEOUT, _skip_ready=True)
     if raw[:4] != b"RIFF":
         raw = _normalize_wav(raw)
     return raw
@@ -722,7 +1356,7 @@ def sanitize_tts_meta(raw) -> dict | None:
     else:
         out.pop("instruct", None)
         if mode == "ref":
-            out["voice"] = out.get("voice") or "none"
+            out["voice"] = "none"
         elif mode == "caption":
             out["voice"] = "none"
         elif not out.get("voice"):

@@ -117,12 +117,19 @@ const HISTORY_MAX = 60
 const CSS = `
 .ce-root{display:flex;flex-direction:column;height:100%;width:100%;min-height:0;overflow:hidden;color:var(--ui-text-primary);font-size:12px}
 .ce-root *{box-sizing:border-box}
-.ce-modal{position:absolute;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:12px;background:color-mix(in srgb, var(--ui-bg-primary) 72%, transparent)}
-.ce-modal-card{display:flex;flex-direction:column;gap:8px;width:min(320px,100%);padding:12px;border-radius:8px;border:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-tertiary);color:var(--ui-text-primary);box-shadow:0 8px 24px color-mix(in srgb, var(--ui-bg-primary) 60%, transparent)}
-.ce-modal-title{font-weight:600;font-size:13px}
-.ce-modal-hint{font-size:11px;color:var(--ui-text-secondary)}
-.ce-modal-err{color:var(--ui-red)}
-.ce-modal-actions{display:flex;justify-content:flex-end;gap:6px}
+/* 不透明サーフェス／罫線（ホストの --ui-bg-* は半透明前提のため実値が不透明なトークンを使う） */
+.ce-root,.ce-picker-dialog,.ce-picker-dialog-body{--ce-surface:var(--ui-chat-bubble-opaque-background,var(--dt-card,var(--background)));--ce-line:var(--dt-border,var(--ui-stroke-secondary))}
+.ce-modal{position:absolute;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:16px;background:color-mix(in srgb, black 58%, transparent)}
+.ce-modal-card{display:flex;flex-direction:column;gap:12px;width:min(380px,100%);max-width:100%;max-height:calc(100% - 16px);overflow-y:auto;padding:16px;border-radius:10px;border:1px solid var(--ce-line);background:var(--ce-surface)!important;color:var(--foreground,var(--ui-text-primary));box-shadow:0 12px 32px color-mix(in srgb, black 45%, transparent)}
+.ce-modal-title{font-weight:600;font-size:14px;line-height:1.3;color:var(--foreground,var(--ui-text-primary))}
+.ce-modal-hint{font-size:12px;line-height:1.5;color:var(--ui-text-secondary);word-break:break-word}
+.ce-modal-inp{width:100%;min-width:0;min-height:32px;padding:6px 8px;font-size:13px;border-radius:6px;border:1px solid var(--ce-line)!important;background:var(--ce-surface)!important;color:var(--foreground,var(--ui-text-primary))!important}
+.ce-modal-inp::placeholder{color:var(--ui-text-secondary);opacity:.85}
+.ce-modal-err{font-size:12px;line-height:1.4;color:var(--ui-red)}
+.ce-modal-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
+.ce-modal button{background:var(--ce-surface);color:var(--foreground,var(--ui-text-primary));border:1px solid var(--ce-line);border-radius:6px;min-height:28px;padding:4px 12px;font-size:12px;line-height:1.2;cursor:pointer}
+.ce-modal button:last-child{background:var(--ui-accent);color:var(--dt-primary-foreground,var(--ui-bg-editor));border-color:var(--ui-accent)}
+.ce-modal button:disabled{opacity:.5;cursor:default}
 .ce-header{display:flex;align-items:flex-start;flex-wrap:wrap;gap:4px 8px;min-height:44px;height:auto;padding:6px 12px;border-bottom:1px solid var(--ui-stroke-secondary);flex:none;min-width:0;white-space:normal}
 .ce-title{font-weight:600;font-size:12px;letter-spacing:.02em;margin-right:2px}
 .ce-header .ce-sel{min-width:0;width:170px}
@@ -298,8 +305,8 @@ const CSS = `
 .ce-lbl{font-size:12px;color:var(--ui-text-secondary);line-height:1.2}
 .ce-field-script .ce-sel{width:100%;min-width:0}
 .ce-root.is-ultra .ce-field-script .ce-sel{width:100%;flex:1 1 auto}
-.ce-sel-sep{height:1px;margin:4px 0;background:var(--border)}
-.ce-vbtn{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;width:100%;height:28px;padding:0 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--foreground);font-size:13px;text-align:left;cursor:pointer}
+.ce-sel-sep{height:1px;margin:4px 0;background:var(--ce-line)}
+.ce-vbtn{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;width:100%;height:28px;padding:0 8px;border:1px solid var(--ce-line);border-radius:6px;background:var(--ce-surface);color:var(--foreground);font-size:13px;text-align:left;cursor:pointer}
 .ce-vbtn:hover{border-color:var(--ui-accent)}
 .ce-vbtn:focus-visible,.ce-pdir-toggle:focus-visible,.ce-vrow:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .ce-vbtn.is-warn{border-color:var(--ui-yellow)}
@@ -314,59 +321,77 @@ const CSS = `
 .ce-pdir-why{font-size:12px;color:var(--ui-yellow);line-height:1.3}
 .ce-header.is-ultra .ce-pdirfull{display:none}
 /* ---- 動画ピッカー ---- */
-.ce-picker-overlay{position:absolute;inset:0;z-index:45;display:flex;flex-direction:column;background:var(--ui-bg-primary);overflow:hidden}
-.ce-picker{display:flex;flex-direction:column;gap:8px;min-height:0;min-width:0;width:100%;height:100%;padding:8px;color:var(--foreground);font-size:13px;overflow:hidden}
-.ce-picker.is-dialog{height:min(560px,80vh);max-height:80vh}
-.ce-picker-dialog{width:min(960px,calc(100vw - 32px));max-width:960px!important;padding:12px!important}
+.ce-picker-overlay{position:absolute;inset:0;z-index:45;display:flex;flex-direction:column;background:var(--ce-surface);overflow:hidden}
+.ce-picker{display:flex;flex-direction:column;gap:8px;min-height:0;min-width:0;width:100%;height:100%;padding:8px;color:var(--foreground,var(--ui-text-primary));font-size:13px;overflow:hidden;flex:1 1 auto;background:var(--ce-surface)}
+.ce-picker.is-inline{height:100%}
+.ce-picker.is-dialog{height:auto;min-height:0;flex:1 1 auto;padding:8px 12px 12px}
+/* ホスト DialogContent: 外側 shell に className、内側 body に bodyClassName が付く。
+   既定の body は grid + overflow-y:auto + padding なので、flex 縦積み・高さ確保・padding 0 に上書きする。 */
+.ce-picker-dialog{width:min(960px,calc(100vw - 32px))!important;max-width:960px!important;height:min(600px,84vh)!important;max-height:85vh;padding:0!important;gap:0!important;background:var(--ce-surface)!important;color:var(--foreground,var(--ui-text-primary))!important;overflow:hidden}
+.ce-picker-dialog-body{display:flex!important;flex-direction:column!important;flex:1 1 auto!important;gap:0!important;padding:0!important;overflow:hidden!important;min-height:0!important;min-width:0!important;border-radius:inherit;background:var(--ce-surface)}
+.ce-picker-dialog-head{flex:none;padding:12px 40px 0 16px;text-align:left;min-width:0}
+.ce-picker-dialog-head h2,.ce-picker-dialog-head p,.ce-picker-dialog-head .stub-dialog-title,.ce-picker-dialog-head .stub-dialog-desc{margin:0}
+.ce-picker-dialog-head .stub-dialog-desc{font-size:12px;color:var(--ui-text-secondary);line-height:1.4;margin-top:4px}
+.ce-picker-overlay-dim{background:color-mix(in srgb, black 58%, transparent)!important}
 .ce-vsearch{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:none;min-width:0}
-.ce-vsearchfield{flex:1 1 160px;min-width:0}
-.ce-vtabs{display:flex;gap:4px;flex:none}
-.ce-vinline-prev{flex:none;min-height:0}
-.ce-picker.is-inline .ce-vstage{height:150px}
-.ce-picker.is-inline .ce-vlist{flex:1 1 auto;min-height:120px}
-.ce-vsplit{display:flex;gap:12px;min-height:0;min-width:0;flex:1 1 auto}
+.ce-vsearchfield{flex:1 1 160px;min-width:0;opacity:1!important;min-height:30px;border:1px solid var(--ce-line)!important;border-radius:6px!important;background:var(--ce-surface)!important;padding:0 8px!important;color:var(--foreground,var(--ui-text-primary))}
+.ce-picker .ce-vsearchfield input{width:100%;min-width:0;flex:1 1 auto;border:0;background:transparent;color:inherit;font-size:13px;outline:none;min-height:28px}
+.ce-vhint{flex:1 0 100%;font-size:11px;line-height:1.3;color:var(--ui-text-secondary)}
+.ce-vtabs{display:flex;gap:4px;flex:none;flex-wrap:wrap}
+.ce-vinline-prev{flex:none;min-height:0;width:100%}
+.ce-picker.is-inline .ce-vprev{flex:none;width:100%}
+.ce-picker.is-inline .ce-vstage{height:150px;width:100%;flex:none;aspect-ratio:16/9;max-height:36vh}
+.ce-picker.is-inline .ce-vlist{flex:1 1 0%;height:auto;min-height:100px}
+.ce-pksplit{display:flex;gap:12px;min-height:0;min-width:0;flex:1 1 auto;align-items:stretch}
 .ce-vleft{display:flex;flex-direction:column;flex:1 1 46%;min-width:0;min-height:0}
-.ce-vleft .ce-vlist{flex:1 1 auto;min-height:0;height:100%}
+.ce-picker.is-dialog .ce-vleft .ce-vlist{flex:1 1 0%;height:auto;min-height:120px;min-width:0;border:1px solid var(--ce-line);border-radius:6px;background:var(--ce-surface)}
 .ce-vright{display:flex;flex-direction:column;flex:1 1 54%;min-width:0;min-height:0}
-.ce-vlist{min-height:0;overflow:hidden}
-.ce-vlistwrap{height:100%;min-height:0;overflow-y:auto}
-.ce-vlistbox{display:flex;flex-direction:column}
-.ce-vrow{display:flex;align-items:center;gap:8px;height:60px;padding:8px;border-radius:6px;cursor:pointer;min-width:0;border:1px solid transparent}
-.ce-vrow:hover{background:var(--ui-row-hover-background)}
-.ce-vrow.is-selected{background:var(--ui-row-active-background);border-color:var(--ui-accent)}
+.ce-vlist{min-height:0;min-width:0;overflow:hidden;display:flex;flex-direction:column}
+.ce-vlistwrap{height:100%;min-height:0;min-width:0;overflow-y:auto;overflow-x:hidden;flex:1 1 auto}
+.ce-vlistbox{display:flex;flex-direction:column;min-width:0}
+.ce-vrow{display:flex;align-items:center;gap:8px;height:60px;padding:8px;border-radius:6px;cursor:pointer;min-width:0;max-width:100%;border:1px solid transparent;color:var(--foreground,var(--ui-text-primary));background:transparent}
+.ce-vrow:hover{background:color-mix(in srgb, var(--ui-accent) 7%, var(--ce-surface))}
+.ce-vrow.is-selected{background:color-mix(in srgb, var(--ui-accent) 16%, var(--ce-surface));border-color:var(--ui-accent)}
 .ce-vrow.is-focused{box-shadow:inset 0 0 0 1px var(--ui-accent)}
-.ce-vthumb{flex:0 0 auto;border-radius:4px;object-fit:cover;background:var(--ui-bg-tertiary);display:flex;align-items:center;justify-content:center;color:var(--ui-text-secondary)}
+.ce-vthumb{flex:0 0 auto;border-radius:4px;object-fit:cover;background:var(--ce-line);display:flex;align-items:center;justify-content:center;color:var(--ui-text-secondary)}
 .ce-vthumb.is-empty{opacity:.35}
 .ce-vbody{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
-.ce-vname{font-size:13px;color:var(--foreground);line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-all}
+.ce-vname{font-size:13px;color:var(--foreground,var(--ui-text-primary));line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-all}
 .ce-vmeta{font-size:12px;color:var(--ui-text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ce-vcheck{flex:0 0 auto;color:var(--ui-accent)}
 .ce-vprev{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0}
-.ce-vprev.is-empty{flex:1 1 auto;align-items:center;justify-content:center;color:var(--ui-text-secondary);font-size:12px;border:1px dashed var(--border);border-radius:8px;padding:12px;text-align:center}
-.ce-vstage{position:relative;display:flex;align-items:center;justify-content:center;background:var(--ui-bg-tertiary);border-radius:6px;overflow:hidden;min-height:0;flex:1 1 auto}
-.ce-vstage video{display:block;width:100%;height:100%;max-height:100%;object-fit:contain;background:var(--ui-bg-tertiary)}
-.ce-vpreverr{position:absolute;left:8px;right:8px;bottom:8px;padding:6px 8px;border-radius:6px;background:var(--card);color:var(--ui-yellow);font-size:12px;text-align:center}
+.ce-picker.is-dialog .ce-vprev{flex:1 1 auto;min-height:0;height:100%}
+.ce-vprev.is-empty{flex:1 1 auto;min-height:160px;align-items:center;justify-content:center;color:var(--ui-text-secondary);font-size:12px;border:1px dashed var(--ce-line);border-radius:8px;padding:12px;text-align:center;background:var(--ce-surface)}
+.ce-vstage{position:relative;display:flex;align-items:center;justify-content:center;background:var(--ce-line);border-radius:6px;overflow:hidden;min-height:0;flex:1 1 auto;min-width:0}
+.ce-picker.is-dialog .ce-vstage{flex:1 1 auto;min-height:160px;height:auto;width:100%}
+.ce-vstage video{display:block;width:100%;height:100%;min-height:0;max-height:100%;object-fit:contain;background:var(--ce-line)}
+.ce-vpreverr{position:absolute;left:8px;right:8px;bottom:8px;padding:6px 8px;border-radius:6px;background:var(--ce-surface);color:var(--ui-yellow);font-size:12px;text-align:center}
 .ce-vprevctl{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:none;min-width:0}
 .ce-vrange{flex:1 1 100px;min-width:60px}
 .ce-vtime{font-size:12px;color:var(--ui-text-secondary);font-variant-numeric:tabular-nums}
 .ce-vprevinfo{font-size:12px;color:var(--ui-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ce-vnotice{display:flex;flex-direction:column;align-items:center;gap:8px;padding:16px;color:var(--ui-text-secondary);font-size:13px;text-align:center}
-.ce-vfoot{display:flex;align-items:center;gap:8px;flex:none;min-width:0;padding-top:4px;border-top:1px solid var(--border)}
+.ce-vnotice{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:16px;min-height:120px;width:100%;color:var(--ui-text-secondary);font-size:13px;text-align:center;flex:1 1 auto}
+.ce-vfoot{display:flex;align-items:center;gap:8px;flex:none;min-width:0;padding-top:6px;border-top:1px solid var(--ce-line)}
 .ce-vpickinfo{font-size:12px;color:var(--ui-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}
+/* Dialog ポータル内でも Button が素のテキストにならないよう、ピッカー内のボタンは自前で色を担保する */
+.ce-picker button{flex:0 0 auto;background:var(--ce-surface);color:var(--foreground,var(--ui-text-primary));border:1px solid var(--ce-line);border-radius:6px;min-height:26px;padding:3px 9px;font-size:12px;line-height:1.2;white-space:nowrap;cursor:pointer}
+.ce-picker button:hover{border-color:var(--ui-accent)}
+.ce-picker button:disabled{opacity:.5;cursor:default}
+.ce-vfoot button:last-child{background:var(--ui-accent);color:var(--dt-primary-foreground,var(--ui-bg-editor));border-color:var(--ui-accent)}
 
 /* ---- 音声（TTS）設定ビュー ---- */
 .ce-voicechip{max-width:100%;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
 .ce-root.is-ultra .ce-voicechip{max-width:100%}
-.ce-tts-overlay{position:absolute;inset:0;z-index:44;display:flex;min-height:0;min-width:0;background:var(--ui-bg-primary);overflow:hidden}
-.ce-tts{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;min-height:0;color:var(--foreground);font-size:13px;background:var(--ui-bg-primary)}
-.ce-tts-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);flex:none;min-width:0}
+.ce-tts-overlay{position:absolute;inset:0;z-index:44;display:flex;min-height:0;min-width:0;overflow:hidden;--ce-surface:var(--ui-chat-bubble-opaque-background,var(--dt-card,var(--background)));--ce-line:var(--dt-border,var(--ui-stroke-secondary));background:var(--ce-surface)!important;color:var(--foreground,var(--ui-text-primary))}
+.ce-tts{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;min-height:0;color:var(--foreground,var(--ui-text-primary));font-size:13px;background:var(--ce-surface)!important}
+.ce-tts-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 12px;border-bottom:1px solid var(--ce-line);flex:none;min-width:0}
 .ce-tts-title{font-size:14px}
 .ce-tts-muted{font-size:12px;color:var(--ui-text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis}
 .ce-tts-body{flex:1 1 auto;overflow-y:auto;overflow-x:hidden;padding:12px;display:flex;flex-direction:column;gap:12px;min-width:0;min-height:0}
-.ce-tts-section{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--card)}
+.ce-tts-section{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px;border:1px solid var(--ce-line);border-radius:8px;background:var(--ce-surface)}
 .ce-tts-subhead{font-size:13px;font-weight:600;color:var(--foreground);line-height:1.3}
-.ce-tts-divider{height:1px;background:var(--border);flex:none}
-.ce-tts-note{font-size:12px;color:var(--ui-text-secondary);line-height:1.45;padding:8px;border:1px dashed var(--border);border-radius:6px;word-break:break-word;display:flex;flex-direction:column;gap:8px;align-items:flex-start}
+.ce-tts-divider{height:1px;background:var(--ce-line);flex:none}
+.ce-tts-note{font-size:12px;color:var(--ui-text-secondary);line-height:1.45;padding:8px;border:1px dashed var(--ce-line);border-radius:6px;word-break:break-word;display:flex;flex-direction:column;gap:8px;align-items:flex-start}
 .ce-tts-note.is-warn{color:var(--ui-yellow);border-color:var(--ui-yellow)}
 .ce-tts-hint{font-size:12px;color:var(--ui-text-secondary);line-height:1.4;word-break:break-word}
 .ce-tts-hint.is-warn{color:var(--ui-yellow)}
@@ -375,30 +400,42 @@ const CSS = `
 .ce-tts-row{display:flex;flex-wrap:wrap;gap:8px 12px;min-width:0;align-items:flex-start}
 .ce-tts-row > .ce-tts-field{flex:1 1 160px;min-width:0}
 .ce-tts-field-speed{flex:0 1 120px}
-.ce-tts-input,.ce-tts .stub-input,.ce-tts-sel{width:100%;min-width:0;max-width:100%;box-sizing:border-box}
+.ce-tts-input,.ce-tts .stub-input,.ce-tts-sel{width:100%;min-width:0;max-width:100%;box-sizing:border-box;min-height:30px;padding:4px 8px;border:1px solid var(--ce-line)!important;border-radius:6px!important;background:var(--ce-surface)!important;color:var(--foreground,var(--ui-text-primary))!important}
+.ce-tts-input::placeholder,.ce-tts .stub-input::placeholder{color:var(--ui-text-secondary);opacity:.85}
+/* TTS ビュー内もポータル外だが、ホスト Button の variant に頼らず可視色を担保する */
+.ce-tts button{flex:0 0 auto;background:var(--ce-surface);color:var(--foreground,var(--ui-text-primary));border:1px solid var(--ce-line);border-radius:6px;min-height:26px;padding:3px 10px;font-size:12px;line-height:1.25;white-space:normal;cursor:pointer;max-width:100%}
+.ce-tts button:hover{border-color:var(--ui-accent)}
+.ce-tts button:disabled{opacity:.5;cursor:default}
+.ce-tts .ce-tts-primary{background:var(--ui-accent)!important;color:var(--dt-primary-foreground,var(--ui-bg-editor))!important;border-color:var(--ui-accent)!important}
+
 .ce-tts-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
-.ce-tts-status{font-size:12px;color:var(--ui-text-secondary);line-height:1.4;word-break:break-word}
+.ce-tts-status{font-size:12px;color:var(--ui-text-secondary);line-height:1.4;overflow-wrap:anywhere;word-break:break-word;min-width:0;max-width:100%}
 .ce-tts-status.is-warn{color:var(--ui-yellow)}
 .ce-tts-status.is-ok{color:var(--ui-accent)}
+.ce-tts-status.is-pending{color:var(--ui-yellow)}
+.ce-tts-status.is-error{color:var(--ui-red,var(--ui-yellow))}
+.ce-tts-status.is-idle{color:var(--ui-text-secondary)}
 .ce-tts-playing{font-size:12px;color:var(--ui-accent)}
 .ce-tts-grid{display:flex;flex-direction:column;gap:12px;min-width:0;max-width:100%}
 .ce-tts-grid.is-wide{display:grid;grid-template-columns:240px minmax(0,1fr);gap:12px;align-items:start}
 .ce-tts-listpane{display:flex;flex-direction:column;gap:8px;min-width:0}
-.ce-tts-detailpane{display:flex;flex-direction:column;gap:8px;min-width:0;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--card)}
+.ce-tts-detailpane{display:flex;flex-direction:column;gap:8px;min-width:0;padding:8px;border:1px solid var(--ce-line);border-radius:8px;background:var(--ce-surface)}
 .ce-tts-detail-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
-.ce-tts-badge{font-size:11px;color:var(--ui-text-secondary);border:1px solid var(--border);border-radius:999px;padding:1px 8px}
+.ce-tts-badge{font-size:11px;color:var(--ui-text-secondary);border:1px solid var(--ce-line);border-radius:999px;padding:1px 8px}
 .ce-tts-badge.is-off{color:var(--ui-yellow)}
 .ce-tts-list{display:flex;flex-direction:column;gap:4px;min-width:0}
 .ce-tts-item{display:flex!important;flex-direction:column;align-items:flex-start;justify-content:flex-start;height:auto!important;min-height:36px;text-align:left;padding:6px 8px!important;gap:2px;min-width:0;max-width:100%;white-space:normal}
-.ce-tts-item.is-selected{border:1px solid var(--ui-accent);background:var(--ui-row-active-background)}
+.ce-tts-item.is-selected{border:1px solid var(--ui-accent);background:color-mix(in srgb, var(--ui-accent) 16%, var(--ce-surface))!important}
 .ce-tts-item.is-off{opacity:.6}
 .ce-tts-item-top{display:flex;align-items:center;gap:4px;min-width:0;max-width:100%}
-.ce-tts-item-name{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.ce-tts-item-name{font-size:13px;overflow-wrap:anywhere;word-break:break-word;white-space:normal;min-width:0;flex:1 1 auto;line-height:1.25}
+.ce-tts-kind{flex:none;font-size:10px;line-height:1.4;padding:0 5px;border:1px solid var(--ce-line);border-radius:999px;color:var(--ui-text-secondary)}
 .ce-tts-item-status{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--ui-text-secondary);min-width:0;max-width:100%;flex-wrap:wrap}
 .ce-tts-check{color:var(--ui-accent);flex:none}
 .ce-tts-dot{width:7px;height:7px;border-radius:50%;flex:none;display:inline-block;background:var(--ui-text-secondary)}
 .ce-tts-dot.is-ok{background:var(--ui-accent)}
 .ce-tts-dot.is-warn{background:var(--ui-yellow)}
+.ce-tts-dot.is-neutral{background:transparent;border:1px solid var(--ui-text-secondary);box-sizing:border-box}
 .ce-tts-dot.is-off{background:var(--ui-text-secondary);opacity:.5}
 .ce-tts-add{align-self:flex-start}
 .ce-tts-templates{display:flex;flex-direction:column;gap:4px;align-items:flex-start;min-width:0}
@@ -406,12 +443,37 @@ const CSS = `
 .ce-tts-switchrow{display:flex;align-items:center;gap:8px;font-size:13px;min-width:0}
 .ce-tts-next{align-self:flex-start}
 .ce-tts-stepbar{display:flex;min-width:0}
-.ce-tts-confirm{display:flex;flex-direction:column;gap:8px;padding:8px;border:1px solid var(--ui-yellow);border-radius:6px;background:var(--card);font-size:12px;min-width:0}
-@media (max-width: 520px){
-  .ce-tts-grid.is-wide{grid-template-columns:minmax(0,1fr)}
-  .ce-tts-body{padding:8px}
-  .ce-tts-section{padding:8px}
-}
+.ce-tts-confirm{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--ui-yellow);border-radius:6px;background:var(--ce-surface);font-size:12px;min-width:0}
+.ce-tts-confirm-title{font-weight:600;font-size:13px;color:var(--foreground,var(--ui-text-primary))}
+.ce-tts-note.is-onboarding{font-size:13px;padding:10px;border-style:solid;color:var(--foreground,var(--ui-text-primary))}
+.ce-tts-sample-note{margin-top:2px}
+.ce-tts-checkrow{cursor:pointer;font-size:12px;min-height:28px}
+.ce-tts-more{border:1px solid var(--ce-line);border-radius:6px;padding:8px;min-width:0}
+.ce-tts-more > summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--foreground,var(--ui-text-primary));min-height:24px;line-height:1.4}
+.ce-tts-more[open] > summary{margin-bottom:8px}
+.ce-tts-more .ce-tts-note{margin-bottom:8px}
+.ce-tts-life-status{font-weight:600}
+.ce-tts-hint{overflow-wrap:anywhere;word-break:break-word;min-width:0;max-width:100%}
+.ce-tts-note{overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.ce-tts-muted{overflow-wrap:anywhere}
+.ce-tts-input{overflow-wrap:anywhere}
+/* パネル実効幅（ResizeObserver による is-compact。300px パネル等）で縦積みにする。ウィンドウ幅の @media は使わない */
+.ce-tts.is-compact .ce-tts-body{padding:8px;gap:8px}
+.ce-tts.is-compact .ce-tts-section{padding:8px}
+.ce-tts.is-compact .ce-tts-head{padding:8px}
+.ce-tts.is-compact .ce-tts-row{flex-direction:column;flex-wrap:nowrap;align-items:stretch;gap:8px}
+.ce-tts.is-compact .ce-tts-row > .ce-tts-field,
+.ce-tts.is-compact .ce-tts-field-speed{flex:0 0 auto;width:100%;max-width:100%}
+.ce-tts.is-compact .ce-tts-actions{flex-direction:column;align-items:stretch;flex-wrap:nowrap;gap:8px}
+.ce-tts.is-compact .ce-tts-actions > .ce-grow{display:none}
+.ce-tts.is-compact .ce-tts-actions > button,
+.ce-tts.is-compact .ce-tts-templates > button,
+.ce-tts.is-compact .ce-tts-add,
+.ce-tts.is-compact .ce-tts-next{width:100%;align-self:stretch;white-space:normal}
+.ce-tts.is-compact .ce-tts-item{width:100%}
+.ce-tts.is-compact .ce-tts-detailpane{padding:8px}
+.ce-tts.is-compact .ce-tts-listpane{width:100%}
+
 
 `
 
@@ -1338,6 +1400,18 @@ export const __internals = {
   ttsDetailForm,
   ttsDetailDirty,
   ttsDetailPayload,
+  ttsProbeSignature,
+  ttsMetaEqual,
+  ttsDetailProbeMeta,
+  ttsErrorWithDetail,
+  ttsKindLabel,
+  ttsCommandToInput,
+  ttsCommandFromInput,
+  ttsLifecycleInfo,
+  ttsStartTimeoutOf,
+  ttsFetchTimeoutMs,
+  ttsWillWaitStart,
+  ttsWaitOrFallback,
   NARROW_W,
   layoutMode,
   narrowInspectorHeight,
@@ -1490,7 +1564,12 @@ function orderScriptsByRecent(scripts, recent) {
 /** 動画候補の絞り込み（query・all/recent）と更新日新順ソート。 */
 function filterVideoChoices(videos, opts) {
   const o = opts || {}
-  const q = String(o.query || '').trim().toLowerCase()
+  const norm = (v) =>
+    String(v || '')
+      .normalize('NFKC')
+      .trim()
+      .toLowerCase()
+  const q = norm(o.query)
   const mode = o.mode === 'recent' ? 'recent' : 'all'
   const recentSet = new Set(Array.isArray(o.recent) ? o.recent : [])
   return (videos || [])
@@ -1498,10 +1577,7 @@ function filterVideoChoices(videos, opts) {
     .filter((m) => (mode === 'recent' ? recentSet.has(m.path) : true))
     .filter((m) => {
       if (!q) return true
-      return (
-        String(m.name || '').toLowerCase().includes(q) ||
-        String(m.path || '').toLowerCase().includes(q)
-      )
+      return norm(m.name).includes(q) || norm(m.path).includes(q)
     })
     .slice()
     .sort((a, b) => Number(b.mtime || 0) - Number(a.mtime || 0))
@@ -2002,6 +2078,14 @@ function VideoPicker({
           ? jsxs('div', { className: 'ce-vnotice', children: [
               jsx('div', { children: '検索条件に合う動画がありません' }),
               jsx(Button, { size: 'xs', variant: 'secondary', onClick: () => { setQuery(''); setFilterMode('all') }, children: '検索をクリア' }, 'clear'),
+              filterMode === 'recent'
+                ? jsx(Button, {
+                    size: 'xs',
+                    variant: 'secondary',
+                    onClick: () => { setQuery(''); setFilterMode('all'); setFocusIndex(-1); setScrollTop(0) },
+                    children: 'すべての動画を表示',
+                  }, 'allbtn')
+                : null,
             ] }, 'noresult')
           : jsxs('div', { className: 'ce-vlistwrap', ref: listWrapRef, onScroll: (e) => setScrollTop(Number(e.target.scrollTop || 0)), children: [
               rows.start > 0 ? jsx('div', { style: { height: rows.start * PICKER_ROW_H + 'px' } }, 'sp-top') : null,
@@ -2026,6 +2110,7 @@ function VideoPicker({
           'aria-label': '動画を検索',
           inputRef: searchRef,
           escapeClears: false,
+          variant: 'box',
           containerClassName: 'ce-vsearchfield',
           onKeyDown: (e) => {
             if (e.key === 'ArrowDown') {
@@ -2052,7 +2137,8 @@ function VideoPicker({
           onClick: () => { setFilterMode('recent'); setFocusIndex(-1) },
           children: '最近使った動画',
         }, 'recent'),
-      ] }, 'tabs')
+      ] }, 'tabs'),
+      jsx('div', { className: 'ce-vhint', children: '名前・パスで検索（例: ケイン）。全角/半角は区別しません' }, 'hint')
     ] })
 
   const footer = jsxs('div', { className: 'ce-vfoot', children: [
@@ -2071,7 +2157,7 @@ function VideoPicker({
         ] })
     : jsxs('div', { className: 'ce-picker is-dialog', role: 'region', 'aria-label': '元動画を選ぶ', onKeyDown: onPickerKeyDown, children: [
           searchBar,
-          jsxs('div', { className: 'ce-vsplit', children: [
+          jsxs('div', { className: 'ce-pksplit', children: [
             jsx('div', { className: 'ce-vleft', children: jsx(ScrollArea, { className: 'ce-vlist', children: listArea }, 'list') }, 'left'),
             jsx('div', { className: 'ce-vright', children: previewNode }, 'right'),
           ] }, 'split'),
@@ -2091,15 +2177,15 @@ const TTS_PROVIDER_LABELS = {
 const TTS_TEMPLATES_CLIENT = {
   'irodori-openai': {
     id: 'irodori-openai', kind: 'irodori-openai', name: 'Irodori-TTS',
-    base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', api_key_env: '', enabled: true, coming_soon: false,
+    base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', api_key_env: '', enabled: true, supports_speed: true, coming_soon: false,
   },
   qwen3tts: {
     id: 'qwen3tts', kind: 'qwen3tts', name: 'Qwen3-TTS（ローカル）',
-    base_url: 'http://127.0.0.1:8140/v1/tts', model: '', api_key_env: '', enabled: true, coming_soon: false,
+    base_url: 'http://127.0.0.1:8140/v1/tts', model: '', api_key_env: '', enabled: true, supports_speed: false, coming_soon: false,
   },
   openai: {
     id: 'openai', kind: 'openai', name: 'OpenAI互換カスタム',
-    base_url: 'http://127.0.0.1:8000/v1', model: 'tts-1', api_key_env: '', enabled: true, coming_soon: false,
+    base_url: 'http://127.0.0.1:8000/v1', model: 'tts-1', api_key_env: '', enabled: true, supports_speed: false, coming_soon: false,
   },
   voicevox: {
     id: 'voicevox', kind: 'voicevox', name: 'VOICEVOX',
@@ -2115,7 +2201,7 @@ function voiceChipLabel(meta) {
     const pname = TTS_PROVIDER_LABELS[t.providerId] || String(t.providerId)
     let v = ''
     if (t.voice_mode === 'caption') v = String(t.voice_caption || '')
-    else if (t.voice_mode === 'ref') v = baseName(t.ref_wav || '') || String(t.voice || '')
+    else if (t.voice_mode === 'ref') v = baseName(t.ref_wav || '')
     else v = String(t.voice || '')
     if (!v && t.instruct) v = String(t.instruct)
     return `声: ${pname}${v ? ' / ' + v : ''}`
@@ -2153,8 +2239,86 @@ function ttsFormFromMeta(meta) {
   }
 }
 
+function ttsCommandToInput(v) {
+  if (Array.isArray(v)) {
+    if (!v.length) return ''
+    try { return JSON.stringify(v) } catch (e) { return '' }
+  }
+  return String(v || '')
+}
+
+function ttsCommandFromInput(v) {
+  const text = String(v || '').trim()
+  if (!text) return []
+  if (text.startsWith('[')) {
+    try {
+      const arr = JSON.parse(text)
+      if (Array.isArray(arr)) return arr.map((x) => String(x))
+    } catch (e) { /* fall through: server rejects/parses as string */ }
+  }
+  return text
+}
+
+function ttsStartTimeoutOf(provider, form) {
+  const p = provider || {}
+  const lc = p.lifecycle || {}
+  const raw = form && form.start_timeout_seconds !== undefined && String(form.start_timeout_seconds).trim() !== ''
+    ? form.start_timeout_seconds
+    : (provider ? (lc.start_timeout_seconds !== undefined ? lc.start_timeout_seconds : p.start_timeout_seconds) : undefined)
+  const val = Number(raw)
+  if (!Number.isFinite(val) || val < 1) return 300
+  return Math.min(600, Math.max(1, Math.round(val)))
+}
+
+function ttsFetchTimeoutMs(provider, form) {
+  return (ttsStartTimeoutOf(provider, form) + 45) * 1000
+}
+
+function ttsLifecycleInfo(provider, form) {
+  const p = provider || {}
+  const lc = p.lifecycle || {}
+  let hasStart
+  let hasStop
+  if (form) {
+    hasStart = String(form.start_command || '').trim() !== ''
+    hasStop = String(form.stop_command || '').trim() !== ''
+  } else {
+    hasStart = Boolean(lc.has_start_command !== undefined ? lc.has_start_command : (Array.isArray(p.start_command) && p.start_command.length))
+    hasStop = Boolean(lc.has_stop_command !== undefined ? lc.has_stop_command : (Array.isArray(p.stop_command) && p.stop_command.length))
+  }
+  const configured = hasStart || hasStop
+  const running = lc.running === true || p.running === true
+  if (!configured) {
+    return { configured: false, hasStart: false, hasStop: false, running: null, state: 'unset', label: '未設定' }
+  }
+  if (running) {
+    return { configured: true, hasStart, hasStop, running: true, state: 'running', label: '起動中' }
+  }
+  return {
+    configured: true, hasStart, hasStop, running: false, state: 'stopped',
+    label: hasStart ? '停止中（必要時に起動）' : '停止中',
+  }
+}
+
+function ttsWillWaitStart(provider, form) {
+  const p = provider || {}
+  const lc = p.lifecycle || {}
+  if (!p || (!p.id && !form)) return false
+  const hasStart = form
+    ? String(form.start_command || '').trim() !== ''
+    : Boolean(lc.has_start_command !== undefined ? lc.has_start_command : (Array.isArray(p.start_command) && p.start_command.length))
+  if (!hasStart) return false
+  return !(lc.running === true || p.running === true)
+}
+
+function ttsWaitOrFallback(provider, form, fallback) {
+  if (ttsWillWaitStart(provider, form)) return `サーバーを起動中…（最大${ttsStartTimeoutOf(provider, form)}秒）`
+  return fallback
+}
+
 function ttsDetailForm(provider) {
   const p = provider || {}
+  const lc = p.lifecycle || {}
   return {
     id: String(p.id || ''),
     kind: String(p.kind || p.id || ''),
@@ -2163,6 +2327,11 @@ function ttsDetailForm(provider) {
     model: String(p.model || ''),
     api_key_env: String(p.api_key_env || ''),
     enabled: Boolean(p.enabled),
+    supports_speed: Boolean(p.supports_speed),
+    start_command: ttsCommandToInput(p.start_command),
+    stop_command: ttsCommandToInput(p.stop_command),
+    start_timeout_seconds: String(p.start_timeout_seconds !== undefined ? p.start_timeout_seconds : (lc.start_timeout_seconds !== undefined ? lc.start_timeout_seconds : 300)),
+    idle_stop_seconds: String(p.idle_stop_seconds !== undefined ? p.idle_stop_seconds : (lc.idle_stop_seconds !== undefined ? lc.idle_stop_seconds : 600)),
     coming_soon: Boolean(p.coming_soon),
   }
 }
@@ -2176,16 +2345,58 @@ function ttsDetailPayload(form) {
     model: String(form.model || '').trim(),
     api_key_env: String(form.api_key_env || '').trim(),
     enabled: Boolean(form.enabled),
+    supports_speed: Boolean(form.supports_speed),
+    start_command: ttsCommandFromInput(form.start_command),
+    stop_command: ttsCommandFromInput(form.stop_command),
+    start_timeout_seconds: Number(String(form.start_timeout_seconds === '' || form.start_timeout_seconds === undefined ? 300 : form.start_timeout_seconds)),
+    idle_stop_seconds: Number(String(form.idle_stop_seconds === '' || form.idle_stop_seconds === undefined ? 600 : form.idle_stop_seconds)),
   }
 }
 
 function ttsDetailDirty(form, base) {
   if (!form || !base) return false
-  return ['name', 'base_url', 'model', 'api_key_env', 'enabled'].some((k) => {
-    const a = k === 'enabled' ? Boolean(form[k]) : String(form[k] || '').trim()
-    const b = k === 'enabled' ? Boolean(base[k]) : String(base[k] || '').trim()
+  return ['name', 'base_url', 'model', 'api_key_env', 'enabled', 'supports_speed', 'start_command', 'stop_command', 'start_timeout_seconds', 'idle_stop_seconds'].some((k) => {
+    const boolKeys = k === 'enabled' || k === 'supports_speed'
+    const a = boolKeys ? Boolean(form[k]) : String(form[k] === undefined ? '' : form[k]).trim()
+    const b = boolKeys ? Boolean(base[k]) : String(base[k] === undefined ? '' : base[k]).trim()
     return a !== b
   })
+}
+
+/** 接続テスト結果を照合するための設定シグネチャ（接続先・モデル・認証名・種類）。 */
+function ttsProbeSignature(provider) {
+  const p = provider || {}
+  return JSON.stringify({
+    id: String(p.id || p.kind || ''),
+    kind: String(p.kind || p.id || ''),
+    base_url: String(p.base_url || '').trim(),
+    model: String(p.model || '').trim(),
+    api_key_env: String(p.api_key_env || '').trim(),
+  })
+}
+
+function ttsSortDeep(v) {
+  if (Array.isArray(v)) return v.map(ttsSortDeep)
+  if (v && typeof v === 'object') {
+    const out = {}
+    for (const k of Object.keys(v).sort()) {
+      if (v[k] !== undefined) out[k] = ttsSortDeep(v[k])
+    }
+    return out
+  }
+  return v
+}
+
+function ttsMetaEqual(a, b) {
+  return JSON.stringify(ttsSortDeep(a || null)) === JSON.stringify(ttsSortDeep(b || null))
+}
+
+function ttsKindLabel(kind) {
+  if (kind === 'irodori-openai') return 'Irodori'
+  if (kind === 'qwen3tts') return 'Qwen'
+  if (kind === 'openai') return 'OpenAI互換'
+  if (kind === 'voicevox') return 'VOICEVOX'
+  return String(kind || '')
 }
 
 function ttsVoiceSummary(form, provider) {
@@ -2220,8 +2431,10 @@ function buildTtsMeta(form, provider) {
       },
     }
   }
-  const speed = Number(form.speed === '' || form.speed === undefined || form.speed === null ? 1 : form.speed)
-  if (!Number.isFinite(speed) || speed <= 0) return { error: '速度は正の数値で指定してください' }
+  const speedRaw = Number(form.speed === '' || form.speed === undefined || form.speed === null ? 1 : form.speed)
+  const speedChecked = kind === 'irodori-openai' || (kind === 'openai' && Boolean(provider.supports_speed))
+  if (speedChecked && (!Number.isFinite(speedRaw) || speedRaw <= 0)) return { error: '速度は正の数値で指定してください' }
+  const speed = speedChecked ? speedRaw : 1
   if (kind === 'irodori-openai') {
     const mode = form.voice_mode || 'id'
     const out = { providerId: 'irodori-openai', model: model || 'irodori-tts', voice_mode: mode, speed }
@@ -2234,7 +2447,8 @@ function buildTtsMeta(form, provider) {
     } else if (mode === 'ref') {
       const ref = String(form.ref_wav || '').trim()
       if (!ref) return { error: '参照音声のパスを入力してください' }
-      out.voice = String(form.voice || '').trim() || 'none'
+      // 声の指定は択一: 参照音声モードでは声IDを送らない（voice: none + ref_wav のみ）
+      out.voice = 'none'
       out.ref_wav = ref
       if (String(form.style_caption || '').trim()) out.style_caption = String(form.style_caption).trim()
     } else {
@@ -2247,22 +2461,50 @@ function buildTtsMeta(form, provider) {
   }
   const v = String(form.voice || '').trim()
   if (!v) return { error: '声IDを入力してください' }
-  return { value: { providerId: 'openai', model: model || 'tts-1', voice_mode: 'id', voice: v, speed } }
+  const outOpenAi = { providerId: 'openai', model: model || 'tts-1', voice_mode: 'id', voice: v }
+  // 速度は対応が確認できた接続先（provider.supports_speed=true）だけ送る
+  if (provider.supports_speed) outOpenAi.speed = speed
+  return { value: outOpenAi }
 }
 
 /** プロバイダ詳細の「試聴」用（未保存設定の疎通確認。台本の声は使わない）。 */
+/** 詳細の試聴は台本の声ではない疎通確認用のサンプル音声（未取得の声IDを決め打ちしない）。 */
 function ttsDetailProbeMeta(kind, form, voices) {
   if (kind === 'qwen3tts') return { voice_mode: 'id', voice: 'Ono_Anna', instruct: '' }
   if (kind === 'irodori-openai') {
-    const vid = voices && voices.length ? voices[0].id : 'default'
-    return { voice_mode: 'id', voice: vid, speed: 1.0 }
+    // 声ID一覧に依存せず、固定のサンプル声キャプションで合成確認する
+    return { voice_mode: 'caption', voice: 'none', voice_caption: '落ち着いた声', speed: 1.0 }
   }
-  return { voice_mode: 'id', voice: 'alloy', speed: 1.0 }
+  const first = voices && voices.length && voices[0].id ? String(voices[0].id) : 'alloy'
+  return { voice_mode: 'id', voice: first, ...(form && form.supports_speed ? { speed: 1.0 } : {}) }
 }
 
-function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) {
+/** API のエラー応答から表示文言を作る。サーバーの detail（error.message 等）も状態表示に含める。 */
+function ttsErrorWithDetail(resp, fallback) {
+  const base = String((resp && resp.message) || fallback || '').trim()
+  let detail = ''
+  if (resp && resp.detail !== undefined && resp.detail !== null) {
+    if (typeof resp.detail === 'string') detail = resp.detail.trim()
+    else if (typeof resp.detail === 'object') {
+      const err = resp.detail.error
+      if (err && typeof err === 'object' && err.message) detail = String(err.message).trim()
+      else if (typeof err === 'string') detail = err.trim()
+      else if (resp.detail.message) detail = String(resp.detail.message).trim()
+      else {
+        try { detail = JSON.stringify(resp.detail) } catch (e) { detail = String(resp.detail) }
+      }
+    } else detail = String(resp.detail).trim()
+  }
+  if (!detail) return base || String(fallback || '')
+  if (!base) return detail
+  if (base.includes(detail)) return base
+  return base + ' — ' + detail
+}
+
+function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, onApply }) {
   const nWidth = Number(rootSizeW) || 0
   const wide = !(nWidth > 0 && nWidth < PICKER_SPLIT_W) // 760px 以上（未計測時は wide 扱い）
+  const compact = nWidth > 0 && nWidth < 520 // パネル実効幅で判定（ウィンドウ幅ではない）
   const [providers, setProviders] = useState([])
   const [providersLoading, setProvidersLoading] = useState(true)
   const [providersErr, setProvidersErr] = useState('')
@@ -2271,7 +2513,8 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
   const [step, setStep] = useState('use') // narrow: use | list | detail
   const [selectedId, setSelectedId] = useState('')
   const [voiceForm, setVoiceForm] = useState(() => ttsFormFromMeta(meta))
-  const [voiceNotice, setVoiceNotice] = useState('')
+  const [applyInfo, setApplyInfo] = useState({ state: 'idle', message: '', meta: null })
+  const [voiceTouched, setVoiceTouched] = useState(false)
   const [voicePreview, setVoicePreview] = useState({ state: 'idle', message: '', url: '', playing: false })
   const [voicesState, setVoicesState] = useState({ providerId: '', loading: false, supported: false, voices: [], error: '' })
   const [detailForm, setDetailForm] = useState(null)
@@ -2280,17 +2523,114 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
   const [detailPreview, setDetailPreview] = useState({ state: 'idle', message: '', url: '', playing: false })
   const [detailSaveMsg, setDetailSaveMsg] = useState('')
   const [detailSaveErr, setDetailSaveErr] = useState('')
+  const [detailSaveBusy, setDetailSaveBusy] = useState(false)
   const [adding, setAdding] = useState(false)
-  const [leaveConfirm, setLeaveConfirm] = useState(false)
+  // 破棄確認: null | {type:'back'|'close'|'touse'|'switch'|'template', pid?}
+  const [pendingLeave, setPendingLeave] = useState(null)
   const [testStatesById, setTestStatesById] = useState({})
+  const [focusRequest, setFocusRequest] = useState({ id: 0, target: '' })
   const audioRef = useRef(null)
   const detailAudioRef = useRef(null)
+  const panelRef = useRef(null)
+  const listPaneRef = useRef(null)
+  const detailPaneRef = useRef(null)
+  const confirmRef = useRef(null)
+  const confirmKeepRef = useRef(null)
   const voiceFormRef = useRef(voiceForm)
   voiceFormRef.current = voiceForm
   const detailFormRef = useRef(detailForm)
   detailFormRef.current = detailForm
+  const detailBaseRef = useRef(detailBase)
+  detailBaseRef.current = detailBase
+  const voiceSeqRef = useRef(0)
+  const detailSeqRef = useRef(0)
+  const focusSeqRef = useRef(0)
+  const prevFocusRef = useRef(null)
+  const lastFocusBeforeConfirmRef = useRef(null)
+  const prevWideRef = useRef(wide)
+  const mountedRef = useRef(true)
+  useEffect(() => () => { mountedRef.current = false }, [])
+
+  const panelFocusables = () => {
+    const root = panelRef.current
+    if (!root) return []
+    return Array.from(root.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter((el) => {
+      if (el.getAttribute('aria-hidden') === 'true') return false
+      if (el.closest('.ce-tts-confirm') && pendingLeave && !el.closest('.ce-tts-confirm')) return false
+      return true
+    })
+  }
+  const focusElement = (el) => {
+    if (!el || typeof el.focus !== 'function') return false
+    try {
+      el.focus({ preventScroll: false })
+      return true
+    } catch (e) {
+      return false
+    }
+  }
+  const focusTarget = (target) => {
+    const root = panelRef.current
+    if (!root) return
+    if (target === 'confirm') {
+      const c = confirmRef.current
+      const first = c ? c.querySelector('button:not([disabled])') : null
+      focusElement(confirmKeepRef.current || first)
+      return
+    }
+    const scope = target === 'detail' ? detailPaneRef.current : target === 'list' ? listPaneRef.current : root.querySelector('.ce-tts-body')
+    if (scope) {
+      const first = scope.querySelector('button:not([disabled]), select:not([disabled]), input:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])')
+      if (focusElement(first)) return
+    }
+    const list = panelFocusables()
+    if (list.length) focusElement(list[0])
+  }
+  const requestFocus = (target) => {
+    focusSeqRef.current += 1
+    setFocusRequest({ id: focusSeqRef.current, target })
+  }
+
+  // 開いたら中へフォーカス、閉じたら声チップへ戻す
+  useEffect(() => {
+    prevFocusRef.current = document.activeElement
+    requestFocus('body')
+    return () => {
+      // 閉じたら声チップへフォーカスを戻す（開く前が別要素でもチップが入口）
+      const chip = document.querySelector('.ce-voicechip')
+      if (chip && typeof chip.focus === 'function') {
+        try { chip.focus() } catch (e) { /* noop */ }
+      } else {
+        const prev = prevFocusRef.current
+        if (prev && prev.isConnected && typeof prev.focus === 'function') {
+          try { prev.focus() } catch (e) { /* noop */ }
+        }
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!focusRequest.id) return
+    focusTarget(focusRequest.target)
+  }, [focusRequest.id])
+
+  // 幅の切替で編集中の詳細が隠れないようにする（入力を失わない）
+  useEffect(() => {
+    if (prevWideRef.current === wide) return
+    prevWideRef.current = wide
+    if (!wide && detailIsDirty() && step === 'use') {
+      setStep('detail')
+      requestFocus('detail')
+    }
+  }, [wide])
 
   const providerById = (id) => providers.find((p) => p && p.id === id) || null
+  const detailSourceFor = (id) => {
+    const p = providerById(id)
+    if (p && p.configured) return p
+    const tpl = TTS_TEMPLATES_CLIENT[id]
+    return tpl || p || null
+  }
   const selected = providerById(selectedId)
   const currentVoiceProviderId = voiceForm.providerId
   const currentVoiceProvider = providerById(currentVoiceProviderId)
@@ -2308,7 +2648,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
           setProviders(r.providers)
           setProvidersRev(Number(r.revision || 0))
           const prefId = selectedId || String((meta && meta.tts && meta.tts.providerId) || '') ||
-            (r.providers.find((p) => p && p.configured && !p.coming_soon) || r.providers[0] || {}).id || ''
+            (r.providers.find((p) => p && p.configured && !p.coming_soon && p.enabled) || r.providers[0] || {}).id || ''
           setSelectedId(prefId)
           if (!detailFormRef.current) {
             const dp = r.providers.find((p) => p && p.id === prefId)
@@ -2319,7 +2659,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
           }
           if (!voiceFormRef.current.providerId) {
             const pref = (meta && meta.tts && meta.tts.providerId) ||
-              (r.providers.find((p) => p && p.configured && !p.coming_soon) || {}).id || ''
+              (r.providers.find((p) => p && p.configured && !p.coming_soon && p.enabled) || {}).id || ''
             if (pref) setVoiceForm((f) => ({ ...f, providerId: pref }))
           }
         } else {
@@ -2342,9 +2682,13 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
   useEffect(() => {
     if (lastDocKeyRef.current === docKey) return
     lastDocKeyRef.current = docKey
+    voiceSeqRef.current += 1
+    detailSeqRef.current += 1
     setVoiceForm(ttsFormFromMeta(meta))
-    setVoiceNotice('')
+    setVoiceTouched(false)
+    setApplyInfo({ state: 'idle', message: '', meta: null })
     setVoicePreview({ state: 'idle', message: '', url: '', playing: false })
+    setPendingLeave(null)
   }, [docKey])
 
   // 選択プロバイダの声一覧（対応プロバイダのみ）
@@ -2420,13 +2764,16 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
 
   const updateVoice = (patch) => {
     stopVoiceAudio()
+    voiceSeqRef.current += 1 // 以前の入力に対する遅延応答を採用しない
     setVoiceForm((f) => ({ ...f, ...patch }))
     setVoicePreview({ state: 'idle', message: '', url: '', playing: false }) // 入力変更で古いテスト結果を未確認へ戻す
-    setVoiceNotice('')
+    setApplyInfo({ state: 'idle', message: '', meta: null })
+    setVoiceTouched(true)
   }
 
   const updateDetail = (patch) => {
     stopDetailAudio()
+    detailSeqRef.current += 1 // 以前の入力に対する遅延応答（接続テスト/試聴/保存）を採用しない
     setDetailForm((f) => (f ? { ...f, ...patch } : f))
     setDetailTest({ state: 'idle', message: '未確認' }) // 入力変更で古いテスト結果を未確認へ戻す
     setDetailPreview({ state: 'idle', message: '', url: '', playing: false })
@@ -2434,23 +2781,32 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
     setDetailSaveErr('')
   }
 
+  const resetDetailForBase = () => {
+    stopDetailAudio()
+    detailSeqRef.current += 1
+    const base = detailBaseRef.current
+    if (base) {
+      setDetailForm({ ...base })
+      setDetailBase({ ...base })
+    }
+    setDetailTest({ state: 'idle', message: '未確認' })
+    setDetailPreview({ state: 'idle', message: '', url: '', playing: false })
+    setDetailSaveMsg('')
+    setDetailSaveErr('')
+  }
+
   const selectProvider = (pid) => {
-    const p = providerById(pid)
+    stopDetailAudio()
+    detailSeqRef.current += 1
+    const src = detailSourceFor(pid)
     setSelectedId(pid)
     setAdding(false)
     setDetailSaveMsg('')
     setDetailSaveErr('')
-    if (p) {
-      const f = ttsDetailForm(p)
+    if (src) {
+      const f = ttsDetailForm(src)
       setDetailForm(f)
-      setDetailBase(ttsDetailForm(p))
-    } else {
-      const tpl = TTS_TEMPLATES_CLIENT[pid]
-      if (tpl) {
-        const f = ttsDetailForm(tpl)
-        setDetailForm(f)
-        setDetailBase(ttsDetailForm(tpl))
-      }
+      setDetailBase(ttsDetailForm(src))
     }
     setDetailTest({ state: 'idle', message: '未確認' })
     setDetailPreview({ state: 'idle', message: '', url: '', playing: false })
@@ -2459,33 +2815,152 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
   const goDetail = (pid) => {
     selectProvider(pid)
     setStep('detail')
+    requestFocus('detail')
   }
 
+  /** 詳細フォームの未保存差分は「初期値（detailBase）との差分」だけで判定する。保存直後の成功表示は dirty に数えない。 */
   const detailIsDirty = () => {
     const f = detailFormRef.current
-    const b = detailBase
+    const b = detailBaseRef.current
     if (!f || !b) return false
-    // 未設定プロバイダ（configured false）でフォームを開いただけなら dirty ではない
-    const isSaved = Boolean(providerById(f.id) && providerById(f.id).configured)
-    if (!isSaved && !adding) return false
-    return ttsDetailDirty(f, b) || detailSaveMsg !== ''
+    return ttsDetailDirty(f, b)
+  }
+
+  const cancelLeave = () => {
+    setPendingLeave(null)
+    const prev = lastFocusBeforeConfirmRef.current
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      try { prev.focus() } catch (e) { /* noop */ }
+    }
+  }
+
+  const askLeave = (type, pid) => {
+    lastFocusBeforeConfirmRef.current = document.activeElement
+    setPendingLeave({ type, pid: pid || '' })
+    requestFocus('confirm')
+  }
+
+  const applyTemplate = (pid) => {
+    stopDetailAudio()
+    detailSeqRef.current += 1
+    setAdding(false)
+    setSelectedId(pid)
+    // 未設定（configured false）のプレースホルダではなくテンプレート既定値（有効・対応速度など）で開始する
+    const src = detailSourceFor(pid)
+    if (src) {
+      const f = ttsDetailForm(src)
+      setDetailForm(f)
+      setDetailBase(ttsDetailForm(src))
+    }
+    setDetailTest({ state: 'idle', message: '未確認' })
+    setDetailPreview({ state: 'idle', message: '', url: '', playing: false })
+    setDetailSaveMsg('')
+    setDetailSaveErr('')
+    if (!wide) {
+      setStep('detail')
+      requestFocus('detail')
+    } else {
+      requestFocus('detail')
+    }
+  }
+
+  const chooseProvider = (pid) => {
+    if (pid === selectedId) {
+      setAdding(false)
+      if (!wide) { setStep('detail'); requestFocus('detail') }
+      else requestFocus('detail')
+      return
+    }
+    if (detailIsDirty()) {
+      askLeave('switch', pid)
+      return
+    }
+    if (wide) {
+      selectProvider(pid)
+      requestFocus('detail')
+    } else {
+      goDetail(pid)
+    }
+  }
+
+  const pickTemplate = (pid) => {
+    const tpl = TTS_TEMPLATES_CLIENT[pid]
+    if (!tpl || tpl.coming_soon) return
+    if (detailIsDirty()) {
+      askLeave('template', pid)
+      return
+    }
+    applyTemplate(pid)
+  }
+
+  const discardPendingAndContinue = () => {
+    const pl = pendingLeave
+    if (!pl) return
+    setPendingLeave(null)
+    setAdding(false)
+    if (pl.type === 'switch') {
+      selectProvider(pl.pid)
+      if (!wide) setStep('detail')
+      requestFocus('detail')
+      return
+    }
+    if (pl.type === 'template') {
+      applyTemplate(pl.pid)
+      return
+    }
+    resetDetailForBase()
+    if (pl.type === 'back') {
+      setStep('list')
+      requestFocus('list')
+      return
+    }
+    if (pl.type === 'touse') {
+      setStep('use')
+      requestFocus('body')
+      return
+    }
+    // close
+    voiceSeqRef.current += 1
+    stopVoiceAudio()
+    onClose()
   }
 
   const backFromDetail = () => {
     if (detailIsDirty()) {
-      setLeaveConfirm(true)
+      askLeave('back')
       return
     }
-    setLeaveConfirm(false)
+    setPendingLeave(null)
     setStep('list')
+    requestFocus('list')
   }
 
-  const backFromList = () => setStep('use')
+  const backFromList = () => {
+    if (detailIsDirty()) {
+      askLeave('touse')
+      return
+    }
+    setPendingLeave(null)
+    setStep('use')
+    requestFocus('body')
+  }
 
   const topBack = () => {
     stopVoiceAudio()
     stopDetailAudio()
-    if (wide || step === 'use') {
+    if (wide) {
+      if (detailIsDirty() || voiceTouched) {
+        askLeave('close')
+        return
+      }
+      onClose()
+      return
+    }
+    if (step === 'use') {
+      if (detailIsDirty() || voiceTouched) {
+        askLeave('close')
+        return
+      }
       onClose()
       return
     }
@@ -2503,6 +2978,17 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
     const built = buildTtsMeta(voiceForm, p)
     if (built.error) return { error: built.error }
     return { provider: p, tts: built.value }
+  }
+
+  const markProviderRunning = (pid, running, startedByUs) => {
+    if (!pid) return
+    setProviders((list) => (Array.isArray(list) ? list.map((p) => {
+      if (!p || p.id !== pid) return p
+      const lc = { ...(p.lifecycle || {}), running: Boolean(running) }
+      if (startedByUs !== null && startedByUs !== undefined) lc.started_by_us = Boolean(startedByUs)
+      if (running && lc.has_start_command === undefined && Array.isArray(p.start_command)) lc.has_start_command = p.start_command.length > 0
+      return { ...p, running: Boolean(running), lifecycle: lc }
+    }) : list))
   }
 
   const runVoicePreview = () => {
@@ -2529,66 +3015,105 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
       setVoicePreview({ state: 'error', message: req.error, url: '', playing: false })
       return
     }
-    setVoicePreview({ state: 'loading', message: '試聴を合成中…', url: '', playing: false })
+    const seq = voiceSeqRef.current
+    setVoicePreview({ state: 'loading', message: ttsWaitOrFallback(req.provider, null, '試聴を合成中…'), url: '', playing: false })
     Promise.resolve()
-      .then(() => ctx.rest('/tts/preview', { method: 'POST', body: { provider: req.provider, tts: req.tts } }))
+      .then(() => ctx.rest('/tts/preview', {
+        method: 'POST', body: { provider: req.provider, tts: req.tts },
+        timeoutMs: ttsFetchTimeoutMs(req.provider), // 起動待ち start_timeout + 余裕
+      }))
       .then((r) => {
+        if (!mountedRef.current || seq !== voiceSeqRef.current) return // 入力変更後に遅れて返った応答は採用しない
         if (r && r.ok && r.audio_base64) {
+          markProviderRunning(req.provider && req.provider.id, true, null)
           setVoicePreview({ state: 'ready', message: '', url: `data:${r.mime || 'audio/wav'};base64,${r.audio_base64}`, playing: false })
         } else {
-          setVoicePreview({ state: 'error', message: String((r && r.message) || '試聴を合成できませんでした'), url: '', playing: false })
+          if (r && r.state === 'start_failed') markProviderRunning(req.provider && req.provider.id, false, null)
+          setVoicePreview({ state: 'error', message: ttsErrorWithDetail(r, '試聴を合成できませんでした'), url: '', playing: false })
         }
       })
       .catch((e) => {
+        if (!mountedRef.current || seq !== voiceSeqRef.current) return
         setVoicePreview({ state: 'error', message: '試聴を合成できませんでした: ' + describeError(e), url: '', playing: false })
       })
   }
 
   const applyVoice = () => {
     if (!canApply) {
-      setVoiceNotice('台本を開いてから「この台本で使う」を押してください')
+      setApplyInfo({ state: 'error', message: '台本を開いてから「この台本で使う」を押してください', meta: null })
       return
     }
     const req = makeVoiceRequest()
     if (req.error) {
-      setVoiceNotice(req.error)
+      setApplyInfo({ state: 'error', message: req.error, meta: null })
       return
     }
     const ok = onApply(req.tts)
     if (ok) {
-      setVoiceNotice(`「この台本で使う」を適用しました（${voiceChipLabel({ tts: req.tts })}）。保存ボタンまたはレンダーで台本に保存されます`)
+      setVoiceTouched(false)
+      setApplyInfo({ state: 'applied', message: '', meta: req.tts })
     } else {
-      setVoiceNotice('適用できませんでした（台本が開かれていません）')
+      setApplyInfo({ state: 'error', message: '適用できませんでした（台本が開かれていません）', meta: null })
     }
   }
 
-  // プロバイダ詳細: 接続テスト（保存前の入力でも可）
+  // プロバイダ詳細: 接続テスト（保存前の入力でも可。応答は現在の入力と一致する時だけ採用）
+  const savedProviderProbeSig = (id) => {
+    const saved = providerById(id)
+    return saved ? ttsProbeSignature(saved) : ''
+  }
+  const recordListProbe = (id, sig, state, message) => {
+    // 一覧に出すのは「保存済み設定」に対する結果だけ（未保存の入力への結果は詳細内だけに表示）
+    if (!id || savedProviderProbeSig(id) !== sig) return
+    setTestStatesById((m) => ({ ...m, [id]: { state, message, signature: sig } }))
+  }
+
   const runDetailTest = () => {
     const f = detailFormRef.current
     if (!f) return
-    setDetailTest({ state: 'loading', message: '接続を確認中…' })
+    const seq = detailSeqRef.current
+    const payload = ttsDetailPayload(f)
+    const sig = ttsProbeSignature(payload)
+    const uiProvider = providerById(f.id) || { id: f.id, kind: f.kind, lifecycle: {} }
+    const waitLabel = ttsWaitOrFallback(uiProvider, f, '接続を確認中…')
+    setDetailTest({ state: 'loading', message: waitLabel })
     Promise.resolve()
-      .then(() => ctx.rest('/tts/test', { method: 'POST', body: { provider: ttsDetailPayload(f) } }))
+      .then(() => ctx.rest('/tts/test', {
+        method: 'POST', body: { provider: payload },
+        timeoutMs: ttsFetchTimeoutMs(uiProvider, f),
+      }))
       .then((r) => {
+        if (!mountedRef.current || seq !== detailSeqRef.current) return // 入力変更後に遅れて返った応答は採用しない
         if (r && r.ok) {
-          setDetailTest({ state: 'ok', message: String(r.message || '接続OK・合成未確認') })
-          setTestStatesById((m) => ({ ...m, [f.id]: { state: 'ok', message: '接続OK' } }))
+          let msg = String(r.message || '接続OK・合成未確認')
+          if (r.started) msg += ` — サーバーを起動しました（${Number(r.waited_seconds || 0).toFixed(1)}秒）`
+          const probeState = r.state === 'reachable' ? 'reachable' : 'ok'
+          setDetailTest({
+            state: probeState, message: msg, serverState: r.state || 'ok', httpStatus: r.http_status || 0,
+          })
+          recordListProbe(f.id, sig, probeState, probeState === 'reachable' ? 'サーバーに到達・合成未確認' : '接続OK')
+          markProviderRunning(f.id, true, (r.started || r.start_attempted) ? Boolean(r.started_by_us) : null)
         } else {
-          const msg = String((r && r.message) || '接続できません。URLとサーバーの起動状態を確認してください')
-          setDetailTest({ state: 'error', message: msg })
-          setTestStatesById((m) => ({ ...m, [f.id]: { state: 'error', message: '接続エラー' } }))
+          const msg = ttsErrorWithDetail(r, '接続できません。URLとサーバーの起動状態を確認してください')
+          setDetailTest({
+            state: 'error', message: msg, serverState: (r && r.state) || 'server_error', httpStatus: (r && r.http_status) || 0,
+          })
+          recordListProbe(f.id, sig, 'error', '接続エラー')
+          if (r && (r.state === 'start_failed' || r.start_attempted)) markProviderRunning(f.id, false, false)
         }
       })
       .catch((e) => {
+        if (!mountedRef.current || seq !== detailSeqRef.current) return
         const msg = '接続できません。URLとサーバーの起動状態を確認してください（' + describeError(e) + '）'
-        setDetailTest({ state: 'error', message: msg })
-        setTestStatesById((m) => ({ ...m, [f.id]: { state: 'error', message: '接続エラー' } }))
+        setDetailTest({ state: 'error', message: msg, serverState: 'unreachable', httpStatus: 0 })
+        recordListProbe(f.id, sig, 'error', '接続エラー')
       })
   }
 
   const runDetailPreview = () => {
     const f = detailFormRef.current
     if (!f) return
+    const seq = detailSeqRef.current
     if (detailPreview.state === 'loading') return
     if (detailPreview.state === 'ready' || detailPreview.state === 'playing') {
       if (detailPreview.playing) {
@@ -2600,7 +3125,9 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
       try {
         a.currentTime = 0
         const pr = a.play()
-        if (pr && pr.catch) pr.catch(() => setDetailPreview((s) => ({ ...s, state: 'error', playing: false, message: '試聴を再生できませんでした' })))
+        if (pr && pr.catch) pr.catch(() => {
+          if (mountedRef.current && seq === detailSeqRef.current) setDetailPreview((s) => ({ ...s, state: 'error', playing: false, message: '試聴を再生できませんでした' }))
+        })
         setDetailPreview((s) => ({ ...s, state: 'playing', playing: true }))
       } catch (e) {
         setDetailPreview((s) => ({ ...s, state: 'error', playing: false, message: '試聴を再生できませんでした' }))
@@ -2609,49 +3136,111 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
     }
     const p = { ...ttsDetailPayload(f), kind: f.kind, coming_soon: f.coming_soon }
     const probeMeta = ttsDetailProbeMeta(f.kind, f, voicesState.providerId === f.id ? voicesState.voices : [])
-    setDetailPreview({ state: 'loading', message: '試聴を合成中…', url: '', playing: false })
+    const uiProvider = providerById(f.id) || { id: f.id, kind: f.kind, lifecycle: {} }
+    setDetailPreview({ state: 'loading', message: ttsWaitOrFallback(uiProvider, f, '試聴を合成中…'), url: '', playing: false })
     Promise.resolve()
-      .then(() => ctx.rest('/tts/preview', { method: 'POST', body: { provider: p, tts: probeMeta } }))
+      .then(() => ctx.rest('/tts/preview', {
+        method: 'POST', body: { provider: p, tts: probeMeta },
+        timeoutMs: ttsFetchTimeoutMs(uiProvider, f),
+      }))
       .then((r) => {
+        if (!mountedRef.current || seq !== detailSeqRef.current) return // 入力変更後に遅れて返った応答は採用しない
         if (r && r.ok && r.audio_base64) {
+          markProviderRunning(f.id, true, null)
           setDetailPreview({ state: 'ready', message: '', url: `data:${r.mime || 'audio/wav'};base64,${r.audio_base64}`, playing: false })
         } else {
-          setDetailPreview({ state: 'error', message: String((r && r.message) || '試聴を合成できませんでした'), url: '', playing: false })
+          if (r && r.state === 'start_failed') markProviderRunning(f.id, false, false)
+          setDetailPreview({ state: 'error', message: ttsErrorWithDetail(r, '試聴を合成できませんでした'), url: '', playing: false })
         }
       })
       .catch((e) => {
+        if (!mountedRef.current || seq !== detailSeqRef.current) return
         setDetailPreview({ state: 'error', message: '試聴を合成できませんでした: ' + describeError(e), url: '', playing: false })
       })
   }
 
   const saveDetail = () => {
     const f = detailFormRef.current
-    if (!f) return
+    if (!f || detailSaveBusy) return
+    const seq = detailSeqRef.current
+    const payload = ttsDetailPayload(f)
+    const submitted = ttsSortDeep(payload)
+    detailSeqRef.current += 1 // 保存開始後に編集されたら、その入力を保存結果で上書きしない
+    const saveSeq = detailSeqRef.current
+    setDetailSaveBusy(true)
     setDetailSaveErr('')
     setDetailSaveMsg('')
     Promise.resolve()
-      .then(() => ctx.rest('/tts/providers', { method: 'POST', body: { provider: ttsDetailPayload(f) } }))
+      .then(() => ctx.rest('/tts/providers', { method: 'POST', body: { provider: payload } }))
       .then((r) => {
+        if (!mountedRef.current) return
         if (r && r.ok && Array.isArray(r.providers)) {
           setProviders(r.providers)
           setProvidersRev(Number(r.revision || 0))
           setDetailSaveMsg(`設定を保存しました（設定リビジョン ${Number(r.revision || 0)}）`)
           const saved = r.providers.find((p) => p && p.id === f.id)
           if (saved) {
-            setDetailForm(ttsDetailForm(saved))
-            setDetailBase(ttsDetailForm(saved))
+            const savedForm = ttsDetailForm(saved)
+            setDetailBase(savedForm)
+            // 保存中にユーザーが編集していなければフォームも保存結果へ揃える（dirty は差分ベースで false になる）
+            if (saveSeq === detailSeqRef.current) {
+              setDetailForm(savedForm)
+            }
           }
         } else {
-          setDetailSaveErr(String((r && r.message) || (r && r.detail) || '設定を保存できませんでした'))
+          setDetailSaveErr(ttsErrorWithDetail(r, '設定を保存できませんでした'))
         }
       })
-      .catch((e) => setDetailSaveErr('設定を保存できませんでした: ' + describeError(e)))
+      .catch((e) => {
+        if (mountedRef.current) setDetailSaveErr('設定を保存できませんでした: ' + describeError(e))
+      })
+      .then(() => {
+        if (mountedRef.current) setDetailSaveBusy(false)
+      })
   }
 
   /* ---------- セクション: この台本で使う声 ---------- */
-  const providerOptions = providers.filter((p) => p && p.configured && !p.coming_soon)
+  // 新規選択できるのは有効な保存済みプロバイダだけ。既存台本の無効設定は現在値として見せ、修復案内を出す
+  const providerOptions = providers.filter((p) => p && p.configured && p.enabled && !p.coming_soon)
   const activeVoiceProvider = currentVoiceProvider
   const activeKind = activeVoiceProvider ? (activeVoiceProvider.kind || activeVoiceProvider.id) : ''
+  const currentVoiceInvalid = Boolean(voiceForm.providerId) && !providerOptions.some((p) => p.id === voiceForm.providerId)
+  const currentInvalidLabel = (() => {
+    if (!currentVoiceInvalid) return ''
+    const p = providerById(voiceForm.providerId)
+    if (p) return `${p.name || p.id}${!p.configured ? '（未設定）' : p.coming_soon ? '（今後対応予定）' : !p.enabled ? '（無効）' : '（利用不可）'}`
+    const tpl = TTS_TEMPLATES_CLIENT[voiceForm.providerId]
+    return `${(tpl && tpl.name) || TTS_PROVIDER_LABELS[voiceForm.providerId] || voiceForm.providerId}（利用不可）`
+  })()
+  const voiceInvalidNote = !providersLoading && currentVoiceInvalid
+    ? `この台本の声は「${currentInvalidLabel}」に設定されていますが、現在は選択・適用できません。下の「プロバイダを管理」で有効にして保存するか、プロバイダ選択で別の声を選び直してください。`
+    : ''
+  const providerSelectItems = providerOptions.map((p) => ({ id: p.id, name: p.name || p.id, disabled: false }))
+  if (currentVoiceInvalid) providerSelectItems.push({ id: voiceForm.providerId, name: currentInvalidLabel, disabled: true })
+
+  // 適用状態: 未適用 / 適用済みだが未保存 / 適用済み（保存済み） / エラー を区別
+  const currentMetaTts = meta && meta.tts && typeof meta.tts === 'object' ? meta.tts : null
+  const builtForStatus = makeVoiceRequest()
+  const formMatchesApplied = !builtForStatus.error && ttsMetaEqual(builtForStatus.tts, currentMetaTts)
+  let applyStatus
+  if (applyInfo.state === 'error') {
+    applyStatus = { kind: 'error', cls: 'is-error', role: 'alert', text: applyInfo.message, data: 'error' }
+  } else if (applyInfo.state === 'applied' || formMatchesApplied) {
+    const appliedMeta = applyInfo.state === 'applied' && applyInfo.meta ? applyInfo.meta : currentMetaTts
+    if (docDirty) {
+      applyStatus = {
+        kind: 'applied-unsaved', cls: 'is-pending', role: 'status', data: 'applied-unsaved',
+        text: `適用済み（未保存）: ${voiceChipLabel({ tts: appliedMeta })}。「保存」またはレンダーで台本に保存されます`,
+      }
+    } else {
+      applyStatus = {
+        kind: 'applied-saved', cls: 'is-ok', role: 'status', data: 'applied-saved',
+        text: `適用済み（保存済み）: ${voiceChipLabel({ tts: appliedMeta })}`,
+      }
+    }
+  } else {
+    applyStatus = { kind: 'not-applied', cls: 'is-idle', role: 'status', text: '未適用', data: 'not-applied' }
+  }
   const voiceMetMissing = !meta || (!(meta.tts && meta.tts.providerId) && !meta.voice)
   const voicePreviewLabel = voicePreview.state === 'loading'
     ? '試聴を合成中…'
@@ -2661,47 +3250,60 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
         ? '試聴を再生'
         : '試聴'
   const voicePreviewDisabled = voicePreview.state === 'loading'
-  const voiceStatusText = voicePreview.state === 'error' ? voicePreview.message : voicePreview.state === 'loading' ? '試聴を合成中…' : ''
+  const voiceStatusText = voicePreview.state === 'error' || voicePreview.state === 'loading' ? voicePreview.message : ''
 
   const voiceBodyChildren = [
     voiceMetMissing
       ? jsx('div', { className: 'ce-tts-note', role: 'note', children: '音声が未設定です。使用するプロバイダと声を選んで「この台本で使う」を押してください。' }, 'unset')
       : null,
-    (!voiceForm.providerId && !providerOptions.length)
-      ? jsx('div', { className: 'ce-tts-note', children: '音声プロバイダが未設定です。下の「プロバイダを管理」から追加してください。' }, 'noprov')
+    voiceInvalidNote
+      ? jsx('div', { className: 'ce-tts-note is-warn', role: 'alert', children: voiceInvalidNote }, 'invalid-note')
       : null,
-    jsxs('div', { className: 'ce-tts-form', children: [
-      jsxs('div', { className: 'ce-tts-field', children: [
-        jsx('span', { className: 'ce-lbl', children: 'プロバイダ' }, 'l'),
-        providerOptions.length
-          ? jsxs(Select, {
+    providerSelectItems.length
+      ? jsxs('div', { className: 'ce-tts-form', children: [
+          jsxs('div', { className: 'ce-tts-field', children: [
+            jsx('label', { className: 'ce-lbl', id: 'ce-tts-lbl-provider', htmlFor: 'ce-tts-f-provider', children: 'プロバイダ' }, 'l'),
+            jsxs(Select, {
               value: voiceForm.providerId || '',
-              onValueChange: (v) => updateVoice({ providerId: v, voice: '', voice_caption: '', ref_wav: '', instruct: '', style_caption: '' }),
+              onValueChange: (v) => {
+                if (v === voiceForm.providerId) return
+                updateVoice({ providerId: v, voice: '', voice_caption: '', ref_wav: '', instruct: '', style_caption: '', voice_mode: 'id' })
+              },
               children: [
-                jsx(SelectTrigger, { className: 'ce-sel ce-tts-sel', 'aria-label': 'この台本で使う音声プロバイダ', children: jsx(SelectValue, { placeholder: '音声プロバイダを選択' }) }, 't'),
+                jsx(SelectTrigger, {
+                  id: 'ce-tts-f-provider', className: 'ce-sel ce-tts-sel',
+                  'aria-labelledby': 'ce-tts-lbl-provider', 'aria-describedby': voiceInvalidNote ? 'ce-tts-invalid-note' : undefined,
+                  children: jsx(SelectValue, { placeholder: '音声プロバイダを選択' }),
+                }, 't'),
                 jsxs(SelectContent, {
-                  children: providerOptions.map((p) => jsx(SelectItem, {
-                    value: p.id,
-                    children: `${p.name}${p.enabled ? '' : '（無効）'}`,
+                  children: providerSelectItems.map((p) => jsx(SelectItem, {
+                    value: p.id, disabled: Boolean(p.disabled),
+                    children: p.name,
                   }, p.id)),
                 }, 'c'),
               ],
-            }, 'psel')
-          : jsx('span', { className: 'ce-tts-muted', children: '（保存済みプロバイダなし）' }, 'none'),
-      ] }, 'f-prov'),
+            }, 'psel'),
+            voiceInvalidNote
+              ? jsx('span', { className: 'ce-tts-hint is-warn', id: 'ce-tts-invalid-note', children: '利用不可の設定は現在値として表示しています。保存済みの有効なプロバイダだけ新規選択できます。' }, 'inv')
+              : null,
+          ] }, 'f-prov'),
+        ] }, 'invalid-form')
+      : jsx('div', { className: 'ce-tts-note', role: 'note', children: '音声プロバイダが未設定です。下の「プロバイダを管理」から追加してください。' }, 'noprov'),
+    (providerSelectItems.length
+      ? jsxs('div', { className: 'ce-tts-form', children: [
       activeKind === 'qwen3tts'
         ? jsxs('div', { className: 'ce-tts-row', children: [
             jsxs('div', { className: 'ce-tts-field', children: [
-              jsx('span', { className: 'ce-lbl', children: '話者名（speaker）' }, 'l'),
+              jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-speaker', children: '話者名（speaker）' }, 'l'),
               jsx(Input, {
-                className: 'ce-tts-input', value: voiceForm.voice, placeholder: '例: Ono_Anna',
+                id: 'ce-tts-f-speaker', className: 'ce-tts-input', value: voiceForm.voice, placeholder: '例: Ono_Anna',
                 'aria-label': '話者名（speaker）', onChange: (e) => updateVoice({ voice: e.target.value }),
               }, 'i'),
             ] }, 'f-speaker'),
             jsxs('div', { className: 'ce-tts-field', children: [
-              jsx('span', { className: 'ce-lbl', children: '読み上げ指示（instruct）' }, 'l'),
+              jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-instruct', children: '読み上げ指示（instruct）' }, 'l'),
               jsx(Input, {
-                className: 'ce-tts-input', value: voiceForm.instruct, placeholder: '例: 落ち着いて、やわらかく',
+                id: 'ce-tts-f-instruct', className: 'ce-tts-input', value: voiceForm.instruct, placeholder: '例: 落ち着いて、やわらかく',
                 'aria-label': '読み上げ指示（instruct）', onChange: (e) => updateVoice({ instruct: e.target.value }),
               }, 'i2'),
             ] }, 'f-instr'),
@@ -2710,12 +3312,12 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
       activeKind === 'irodori-openai'
         ? jsxs('div', { className: 'ce-tts-form', children: [
             jsxs('div', { className: 'ce-tts-field', children: [
-              jsx('span', { className: 'ce-lbl', children: '声の指定' }, 'l'),
+              jsx('label', { className: 'ce-lbl', id: 'ce-tts-lbl-mode', htmlFor: 'ce-tts-f-mode', children: '声の指定（択一）' }, 'l'),
               jsxs(Select, {
                 value: voiceForm.voice_mode || 'id',
                 onValueChange: (v) => updateVoice({ voice_mode: v }),
                 children: [
-                  jsx(SelectTrigger, { className: 'ce-sel ce-tts-sel', 'aria-label': '声の指定方法', children: jsx(SelectValue, {}) }, 't'),
+                  jsx(SelectTrigger, { id: 'ce-tts-f-mode', className: 'ce-sel ce-tts-sel', 'aria-labelledby': 'ce-tts-lbl-mode', 'aria-label': '声の指定方法', children: jsx(SelectValue, {}) }, 't'),
                   jsxs(SelectContent, { children: [
                     jsx(SelectItem, { value: 'id', children: '登録済み声ID' }, 'm-id'),
                     jsx(SelectItem, { value: 'caption', children: '声の特徴を文章で指定' }, 'm-cap'),
@@ -2727,17 +3329,17 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
             (voiceForm.voice_mode || 'id') === 'caption'
               ? jsxs('div', { className: 'ce-tts-row', children: [
                   jsxs('div', { className: 'ce-tts-field ce-tts-grow', children: [
-                    jsx('span', { className: 'ce-lbl', children: '声の特徴（文章で指定）' }, 'l'),
+                    jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-caption', children: '声の特徴（文章で指定）' }, 'l'),
                     jsx(Input, {
-                      className: 'ce-tts-input', value: voiceForm.voice_caption,
+                      id: 'ce-tts-f-caption', className: 'ce-tts-input', value: voiceForm.voice_caption,
                       placeholder: '例: 落ち着いた低めの女性', 'aria-label': '声の特徴',
                       onChange: (e) => updateVoice({ voice_caption: e.target.value }),
                     }, 'i'),
                   ] }, 'f-cap'),
                   jsxs('div', { className: 'ce-tts-field ce-tts-grow', children: [
-                    jsx('span', { className: 'ce-lbl', children: '話し方（任意）' }, 'l'),
+                    jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-style', children: '話し方（任意）' }, 'l'),
                     jsx(Input, {
-                      className: 'ce-tts-input', value: voiceForm.style_caption,
+                      id: 'ce-tts-f-style', className: 'ce-tts-input', value: voiceForm.style_caption,
                       placeholder: '例: ゆっくりめ、やわらかく', 'aria-label': '話し方（任意）',
                       onChange: (e) => updateVoice({ style_caption: e.target.value }),
                     }, 'i2'),
@@ -2746,26 +3348,19 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
               : (voiceForm.voice_mode || 'id') === 'ref'
                 ? jsxs('div', { className: 'ce-tts-row', children: [
                     jsxs('div', { className: 'ce-tts-field ce-tts-grow', children: [
-                      jsx('span', { className: 'ce-lbl', children: '参照音声（サーバーから見えるパス）' }, 'l'),
+                      jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-ref', children: '参照音声（サーバーから見えるパス）' }, 'l'),
                       jsx(Input, {
-                        className: 'ce-tts-input', value: voiceForm.ref_wav,
+                        id: 'ce-tts-f-ref', className: 'ce-tts-input', value: voiceForm.ref_wav,
                         placeholder: '例: /voices/ref.wav', 'aria-label': '参照音声のパス',
+                        'aria-describedby': 'ce-tts-h-ref',
                         onChange: (e) => updateVoice({ ref_wav: e.target.value }),
                       }, 'i'),
-                      jsx('span', { className: 'ce-tts-hint', children: '参照音声は「サーバーから見えるパス」で指定します。声IDを入れた場合は声IDが優先されます。' }, 'h'),
+                      jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-h-ref', children: '参照音声モードでは声IDを送らず、このパスのみで合成します（サーバーから見えるパス）。' }, 'h'),
                     ] }, 'f-ref'),
                     jsxs('div', { className: 'ce-tts-field ce-tts-grow', children: [
-                      jsx('span', { className: 'ce-lbl', children: '登録済み声ID（任意・優先）' }, 'l'),
+                      jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-refstyle', children: '話し方（任意）' }, 'l'),
                       jsx(Input, {
-                        className: 'ce-tts-input', value: voiceForm.voice,
-                        placeholder: '空欄なら none', 'aria-label': '登録済み声ID（任意）',
-                        onChange: (e) => updateVoice({ voice: e.target.value }),
-                      }, 'i2'),
-                    ] }, 'f-refid'),
-                    jsxs('div', { className: 'ce-tts-field ce-tts-grow', children: [
-                      jsx('span', { className: 'ce-lbl', children: '話し方（任意）' }, 'l'),
-                      jsx(Input, {
-                        className: 'ce-tts-input', value: voiceForm.style_caption,
+                        id: 'ce-tts-f-refstyle', className: 'ce-tts-input', value: voiceForm.style_caption,
                         placeholder: '例: 落ち着いて', 'aria-label': '話し方（任意）',
                         onChange: (e) => updateVoice({ style_caption: e.target.value }),
                       }, 'i3'),
@@ -2773,44 +3368,48 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
                   ] }, 'ref-fields')
                 : jsxs('div', { className: 'ce-tts-row', children: [
                     jsxs('div', { className: 'ce-tts-field ce-tts-grow', children: [
-                      jsx('span', { className: 'ce-lbl', children: '声ID' }, 'l'),
+                      jsx('label', { className: 'ce-lbl', id: 'ce-tts-lbl-voice', htmlFor: 'ce-tts-f-voice', children: '声ID' }, 'l'),
                       voicesState.supported && voicesState.voices.length
                         ? jsxs(Select, {
                             value: voiceForm.voice || '',
                             onValueChange: (v) => updateVoice({ voice: v }),
                             children: [
-                              jsx(SelectTrigger, { className: 'ce-sel ce-tts-sel', 'aria-label': '登録済み声ID', children: jsx(SelectValue, { placeholder: '声を選択' }) }, 't'),
+                              jsx(SelectTrigger, {
+                                id: 'ce-tts-f-voice', className: 'ce-sel ce-tts-sel',
+                                'aria-labelledby': 'ce-tts-lbl-voice', 'aria-describedby': 'ce-tts-h-voice',
+                                'aria-label': '登録済み声ID', children: jsx(SelectValue, { placeholder: '声を選択' }),
+                              }, 't'),
                               jsxs(SelectContent, {
                                 children: voicesState.voices.map((v) => jsx(SelectItem, { value: v.id, children: v.name || v.id }, v.id)),
                               }, 'c'),
                             ],
                           }, 'vsel')
                         : jsx(Input, {
-                            className: 'ce-tts-input', value: voiceForm.voice,
-                            placeholder: '例: calm-low-f', 'aria-label': '声ID',
+                            id: 'ce-tts-f-voice', className: 'ce-tts-input', value: voiceForm.voice,
+                            placeholder: '例: calm-low-f', 'aria-label': '声ID', 'aria-describedby': 'ce-tts-h-voice',
                             onChange: (e) => updateVoice({ voice: e.target.value }),
                           }, 'i'),
                       voicesState.loading
-                        ? jsx('span', { className: 'ce-tts-hint', children: '声一覧を読み込み中…' }, 'vl')
+                        ? jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-h-voice', children: '声一覧を読み込み中…' }, 'vl')
                         : voicesState.error
-                          ? jsx('span', { className: 'ce-tts-hint is-warn', children: voicesState.error }, 've')
+                          ? jsx('span', { className: 'ce-tts-hint is-warn', id: 'ce-tts-h-voice', children: voicesState.error }, 've')
                           : voicesState.supported && voicesState.voices.length
-                            ? jsx('span', { className: 'ce-tts-hint', children: `${voicesState.voices.length} 件の登録済み声` }, 'vn')
-                            : null,
+                            ? jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-h-voice', children: `${voicesState.voices.length} 件の登録済み声` }, 'vn')
+                            : jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-h-voice', children: '声IDを直接入力します' }, 'vz'),
                     ] }, 'f-id'),
                     jsxs('div', { className: 'ce-tts-field', children: [
-                      jsx('span', { className: 'ce-lbl', children: '話し方（任意）' }, 'l'),
+                      jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-style2', children: '話し方（任意）' }, 'l'),
                       jsx(Input, {
-                        className: 'ce-tts-input', value: voiceForm.style_caption,
+                        id: 'ce-tts-f-style2', className: 'ce-tts-input', value: voiceForm.style_caption,
                         placeholder: '例: 落ち着いて', 'aria-label': '話し方（任意）',
                         onChange: (e) => updateVoice({ style_caption: e.target.value }),
                       }, 'i2'),
                     ] }, 'f-style2'),
                   ] }, 'id-fields'),
             jsxs('div', { className: 'ce-tts-field ce-tts-field-speed', children: [
-              jsx('span', { className: 'ce-lbl', children: '速度（既定 1.0）' }, 'l'),
+              jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-speed', children: '速度（既定 1.0）' }, 'l'),
               jsx(Input, {
-                className: 'ce-tts-input', type: 'number', step: '0.05', min: '0.25', max: '4',
+                id: 'ce-tts-f-speed', className: 'ce-tts-input', type: 'number', step: '0.05', min: '0.25', max: '4',
                 value: voiceForm.speed, 'aria-label': '速度', placeholder: '1.0',
                 onChange: (e) => updateVoice({ speed: e.target.value }),
               }, 'i'),
@@ -2820,27 +3419,29 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
       activeKind === 'openai'
         ? jsxs('div', { className: 'ce-tts-row', children: [
             jsxs('div', { className: 'ce-tts-field ce-tts-grow', children: [
-              jsx('span', { className: 'ce-lbl', children: '声ID（voice）' }, 'l'),
+              jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-oid', children: '声ID（voice）' }, 'l'),
               jsx(Input, {
-                className: 'ce-tts-input', value: voiceForm.voice, placeholder: '例: alloy',
+                id: 'ce-tts-f-oid', className: 'ce-tts-input', value: voiceForm.voice, placeholder: '例: alloy',
                 'aria-label': '声ID（voice）', onChange: (e) => updateVoice({ voice: e.target.value }),
               }, 'i'),
             ] }, 'f-oid'),
-            jsxs('div', { className: 'ce-tts-field ce-tts-field-speed', children: [
-              jsx('span', { className: 'ce-lbl', children: '速度（対応する場合のみ）' }, 'l'),
-              jsx(Input, {
-                className: 'ce-tts-input', type: 'number', step: '0.05', min: '0.25', max: '4',
-                value: voiceForm.speed, 'aria-label': '速度', placeholder: '1.0',
-                onChange: (e) => updateVoice({ speed: e.target.value }),
-              }, 'i2'),
-            ] }, 'f-ospeed'),
+            activeVoiceProvider && activeVoiceProvider.supports_speed
+              ? jsxs('div', { className: 'ce-tts-field ce-tts-field-speed', children: [
+                  jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-f-ospeed', children: '速度（対応確認済み）' }, 'l'),
+                  jsx(Input, {
+                    id: 'ce-tts-f-ospeed', className: 'ce-tts-input', type: 'number', step: '0.05', min: '0.25', max: '4',
+                    value: voiceForm.speed, 'aria-label': '速度', placeholder: '1.0',
+                    onChange: (e) => updateVoice({ speed: e.target.value }),
+                  }, 'i2'),
+                ] }, 'f-ospeed')
+              : null,
           ] }, 'openai-fields')
         : null,
-    ] }, 'form'),
+    ] }, 'form') : null),
     jsxs('div', { className: 'ce-tts-actions', children: [
       jsx(Button, {
         size: 'sm', variant: 'secondary', disabled: voicePreviewDisabled,
-        onClick: runVoicePreview,
+        onClick: runVoicePreview, 'aria-describedby': 'ce-tts-voice-status',
         children: voicePreviewLabel,
       }, 'preview'),
       voicePreview.url
@@ -2851,49 +3452,58 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
         : null,
       jsx('span', { className: 'ce-grow' }, 'g'),
       jsx(Button, {
-        size: 'sm', variant: 'primary', disabled: !canApply && !voiceForm.providerId,
-        onClick: applyVoice,
+        size: 'sm', variant: 'primary', className: 'ce-tts-primary', disabled: !canApply && !voiceForm.providerId,
+        onClick: applyVoice, 'aria-describedby': 'ce-tts-voice-status',
         children: 'この台本で使う',
       }, 'apply'),
     ] }, 'actions'),
     voiceStatusText
-      ? jsx('div', { className: 'ce-tts-status' + (voicePreview.state === 'error' ? ' is-warn' : ''), role: 'status', children: voiceStatusText }, 'status')
+      ? jsx('div', { className: 'ce-tts-status' + (voicePreview.state === 'error' ? ' is-error' : ''), role: voicePreview.state === 'error' ? 'alert' : 'status', children: voiceStatusText }, 'status')
       : null,
     voicePreview.state === 'ready'
       ? jsx('div', { className: 'ce-tts-status', role: 'status', children: '試聴を再生できます' }, 'ready')
       : null,
-    voiceNotice
-      ? jsx('div', { className: 'ce-tts-status is-ok', role: 'status', children: voiceNotice }, 'notice')
-      : null,
+    jsx('div', {
+      className: 'ce-tts-status ' + applyStatus.cls, id: 'ce-tts-voice-status',
+      role: applyStatus.role, 'data-ce-tts-apply': applyStatus.data, children: applyStatus.text,
+    }, 'apply-status'),
   ]
 
   /* ---------- セクション: プロバイダ管理 ---------- */
   const providerListItems = providers.map((p) => {
     const isCurrent = Boolean(meta && meta.tts && meta.tts.providerId === p.id)
-    const ts = testStatesById[p.id]
+    const savedSig = ttsProbeSignature(p)
+    const rawTs = testStatesById[p.id]
+    const ts = rawTs && rawTs.signature === savedSig ? rawTs : null // 現在の保存済み設定と一致する結果だけ採用
     const statusBits = []
     if (p.coming_soon) statusBits.push('今後対応予定')
     else if (!p.configured) statusBits.push('未設定')
     else statusBits.push(p.enabled ? '有効' : '無効')
     if (p.configured && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/.test(String(p.base_url || ''))) statusBits.push('ローカル')
+    if (p.configured && !p.coming_soon) {
+      const li = ttsLifecycleInfo(p)
+      statusBits.push(li.configured ? `起動: ${li.label}` : '起動設定 未設定')
+    }
     if (ts) statusBits.push(ts.message)
-    const dotCls = p.coming_soon || !p.configured || !p.enabled ? ' is-off' : ts && ts.state === 'error' ? ' is-warn' : ' is-ok'
+    else if (p.configured && p.enabled && !p.coming_soon) statusBits.push('未確認')
+    const dotCls = p.coming_soon || !p.configured || !p.enabled ? ' is-off' : ts ? (ts.state === 'error' ? ' is-warn' : ts.state === 'reachable' ? ' is-neutral' : ' is-ok') : ' is-neutral'
     return jsxs(Button, {
       size: 'sm',
       variant: 'ghost',
       className: 'ce-tts-item' + (selectedId === p.id ? ' is-selected' : '') + (p.coming_soon ? ' is-off' : ''),
       disabled: Boolean(p.coming_soon),
       'data-provider': p.id,
+      'aria-pressed': selectedId === p.id,
       title: p.coming_soon ? 'VOICEVOX は今後対応予定です' : `プロバイダを編集: ${p.name}`,
       onClick: () => {
         if (p.coming_soon) return
-        if (wide) selectProvider(p.id)
-        else goDetail(p.id)
+        chooseProvider(p.id)
       },
       children: [
         jsx('span', { className: 'ce-tts-item-top', children: [
           isCurrent ? jsx(Codicon, { name: 'check', size: '0.85rem', className: 'ce-tts-check' }, 'chk') : null,
           jsx('span', { className: 'ce-tts-item-name', children: p.name || p.id }, 'nm'),
+          jsx('span', { className: 'ce-tts-kind', children: ttsKindLabel(p.kind || p.id) }, 'kind'),
         ] }, 'top'),
         jsxs('span', { className: 'ce-tts-item-status', children: [
           jsx('span', { className: 'ce-tts-dot' + dotCls, 'aria-hidden': 'true' }, 'dot'),
@@ -2911,20 +3521,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
       disabled: Boolean(tpl.coming_soon),
       className: 'ce-tts-template',
       'data-template': pid,
-      onClick: () => {
-        setAdding(true)
-        setSelectedId(pid)
-        const existing = providerById(pid)
-        const f = ttsDetailForm(existing || tpl)
-        setDetailForm(f)
-        setDetailBase(ttsDetailForm(existing || tpl))
-        setDetailTest({ state: 'idle', message: '未確認' })
-        setDetailPreview({ state: 'idle', message: '', url: '', playing: false })
-        setDetailSaveMsg('')
-        setDetailSaveErr('')
-        setAdding(false)
-        if (!wide) setStep('detail')
-      },
+      onClick: () => pickTemplate(pid),
       children: tpl.coming_soon ? `${tpl.name}（今後対応予定）` : tpl.name,
     }, pid)
   })
@@ -2932,6 +3529,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
   /* ---------- 詳細フォーム ---------- */
   const detailKind = detailForm ? detailForm.kind : ''
   const detailProvider = detailForm ? providerById(detailForm.id) : null
+  const detailLifecycleInfo = detailForm ? ttsLifecycleInfo(detailProvider || { id: detailForm.id, kind: detailForm.kind }, detailForm) : null
   const detailBodyChildren = !detailForm
     ? jsx('div', { className: 'ce-tts-note', children: 'プロバイダ一覧から設定する項目を選んでください。' }, 'placeholder')
     : [
@@ -2942,77 +3540,148 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
             : jsx('span', { className: 'ce-tts-badge is-off', children: '未設定' }, 'new'),
         ] }, 'dhead'),
         jsx('div', {
-          className: 'ce-tts-note',
+          className: 'ce-tts-note' + (!detailProvider || !detailProvider.configured ? ' is-onboarding' : ''),
           children: detailKind === 'irodori-openai'
-            ? 'Irodori-TTS-Server を起動 → ベースURLを入力 → 接続テスト → 試聴 → 設定を保存。Cutline はサーバーの起動やモデルの導入は行いません。'
+            ? 'Irodori-TTS-Server を起動 → ベースURLを入力 → 接続テスト → 試聴 → 設定を保存。Cutline は起動コマンド未設定ならサーバーを起動しません。下の「詳細設定」で起動コマンドを設定すると、使うときだけ起動します。'
             : detailKind === 'qwen3tts'
-              ? 'ローカルの Qwen3-TTS サーバーの URL（例: http://127.0.0.1:8140/v1/tts）を指定します。Cutline はサーバーを起動しません。'
+              ? 'ローカルの Qwen3-TTS サーバーの URL（例: http://127.0.0.1:8140/v1/tts）を指定します。下の「詳細設定」で起動コマンドを設定すると、使うときだけ起動します。'
               : detailKind === 'openai'
                 ? 'OpenAI 互換の /v1/audio/speech を提供するサーバーを指定します。'
                 : 'VOICEVOX は今後対応予定です。',
         }, 'guide'),
+        detailLifecycleInfo
+          ? jsx('div', {
+              className: 'ce-tts-status ce-tts-life-status' + (detailLifecycleInfo.state === 'running' ? ' is-ok' : detailLifecycleInfo.state === 'stopped' ? ' is-pending' : ' is-idle'),
+              'data-ce-tts-lifecycle': detailLifecycleInfo.state,
+              children: `起動状態: ${detailLifecycleInfo.label}`,
+            }, 'life-status')
+          : null,
         jsxs('div', { className: 'ce-tts-form', children: [
           jsxs('div', { className: 'ce-tts-field', children: [
-            jsx('span', { className: 'ce-lbl', children: '表示名' }, 'l'),
+            jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-d-name', children: '表示名' }, 'l'),
             jsx(Input, {
-              className: 'ce-tts-input', value: detailForm.name, 'aria-label': '表示名',
+              id: 'ce-tts-d-name', className: 'ce-tts-input', value: detailForm.name, 'aria-label': '表示名',
               onChange: (e) => updateDetail({ name: e.target.value }),
             }, 'name'),
           ] }, 'f-name'),
           jsxs('div', { className: 'ce-tts-field', children: [
-            jsx('span', { className: 'ce-lbl', children: 'ベースURL' }, 'l'),
+            jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-d-base', children: 'ベースURL' }, 'l'),
             jsx(Input, {
-              className: 'ce-tts-input', value: detailForm.base_url, 'aria-label': 'ベースURL',
+              id: 'ce-tts-d-base', className: 'ce-tts-input', value: detailForm.base_url, 'aria-label': 'ベースURL',
+              'aria-describedby': 'ce-tts-d-base-hint',
               placeholder: detailKind === 'irodori-openai' ? 'http://127.0.0.1:8088' : 'http://127.0.0.1:8140/v1/tts',
               onChange: (e) => updateDetail({ base_url: e.target.value }),
             }, 'base'),
-            jsx('span', { className: 'ce-tts-hint', children: '127.0.0.1 は Cutline のバックエンドが動くマシンを指します。' }, 'h'),
+            jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-base-hint', children: '127.0.0.1 は Cutline のバックエンドが動くマシンを指します。' }, 'h'),
           ] }, 'f-url'),
           detailKind !== 'qwen3tts'
             ? jsxs('div', { className: 'ce-tts-field', children: [
-                jsx('span', { className: 'ce-lbl', children: 'モデル（model）' }, 'l'),
+                jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-d-model', children: 'APIモデル名（model）' }, 'l'),
                 jsx(Input, {
-                  className: 'ce-tts-input', value: detailForm.model, 'aria-label': 'モデル（model）',
+                  id: 'ce-tts-d-model', className: 'ce-tts-input', value: detailForm.model, 'aria-label': 'APIモデル名（model）',
                   placeholder: detailKind === 'irodori-openai' ? 'irodori-tts' : 'tts-1',
                   onChange: (e) => updateDetail({ model: e.target.value }),
                 }, 'model'),
               ] }, 'f-model')
             : null,
+          detailKind === 'openai'
+            ? jsxs('label', { className: 'ce-tts-switchrow ce-tts-checkrow', children: [
+                jsx('input', {
+                  id: 'ce-tts-d-speed', type: 'checkbox', checked: Boolean(detailForm.supports_speed),
+                  onChange: (e) => updateDetail({ supports_speed: Boolean(e.target.checked) }),
+                }, 'chk'),
+                jsx('span', { children: '速度（speed）に対応している（対応が確認できた接続先のみ有効）' }, 'lbl'),
+              ] }, 'f-supports-speed')
+            : null,
           jsxs('div', { className: 'ce-tts-field', children: [
-            jsx('span', { className: 'ce-lbl', children: '認証用の環境変数名（任意）' }, 'l'),
+            jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-d-env', children: '認証用の環境変数名（任意）' }, 'l'),
             jsx(Input, {
-              className: 'ce-tts-input', value: detailForm.api_key_env, 'aria-label': '認証用の環境変数名（任意）',
+              id: 'ce-tts-d-env', className: 'ce-tts-input', value: detailForm.api_key_env, 'aria-label': '認証用の環境変数名（任意）',
+              'aria-describedby': 'ce-tts-d-env-hint',
               placeholder: '例: IRODORI_TTS_TOKEN', onChange: (e) => updateDetail({ api_key_env: e.target.value }),
             }, 'env'),
-            jsx('span', { className: 'ce-tts-hint', children: 'APIキー本体は入力しません。サーバー側の環境変数名だけを保存し、送信時に読み込みます。' }, 'h'),
+            jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-env-hint', children: 'APIキー本体は入力しません。サーバー側の環境変数名だけを保存し、送信時に読み込みます。' }, 'h'),
           ] }, 'f-env'),
-          jsxs('label', { className: 'ce-tts-switchrow', children: [
+          jsxs('label', { className: 'ce-tts-switchrow', htmlFor: 'ce-tts-d-enabled', children: [
             jsx(Switch, {
-              checked: Boolean(detailForm.enabled), 'aria-label': '有効',
+              id: 'ce-tts-d-enabled', checked: Boolean(detailForm.enabled), 'aria-label': '有効',
               onCheckedChange: (v) => updateDetail({ enabled: Boolean(v) }),
             }, 'sw'),
             jsx('span', { children: '有効（このプロバイダを台本の声で使えるようにする）' }, 'lbl'),
           ] }, 'f-enabled'),
         ] }, 'form'),
+        jsxs('details', { className: 'ce-tts-more', children: [
+          jsx('summary', { children: '詳細設定' }, 'sum'),
+          jsx('div', { className: 'ce-tts-note', children: '起動コマンドを設定すると、使うときだけ同じマシンの TTS サーバーを起動し、無通信が続くと自動で停止します' }, 'lc-note'),
+          jsxs('div', { className: 'ce-tts-form', children: [
+            jsxs('div', { className: 'ce-tts-field', children: [
+              jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-d-startcmd', children: '起動コマンド' }, 'l'),
+              jsx(Input, {
+                id: 'ce-tts-d-startcmd', className: 'ce-tts-input', value: detailForm.start_command,
+                'aria-label': '起動コマンド', 'aria-describedby': 'ce-tts-d-startcmd-hint',
+                placeholder: '例: ["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@192.0.2.10","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","E:\\agents\\start.ps1","-Wait","-TimeoutSeconds","240"]',
+                onChange: (e) => updateDetail({ start_command: e.target.value }),
+              }, 'startcmd'),
+              jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-startcmd-hint', children: '空なら無効。argv の JSON 配列または1行のコマンド文字列で指定します。先頭は ssh / powershell / pwsh / cmd / bash のみ（shell 経由では実行しません）。' }, 'h'),
+            ] }, 'f-startcmd'),
+            jsxs('div', { className: 'ce-tts-field', children: [
+              jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-d-stopcmd', children: '停止コマンド' }, 'l'),
+              jsx(Input, {
+                id: 'ce-tts-d-stopcmd', className: 'ce-tts-input', value: detailForm.stop_command,
+                'aria-label': '停止コマンド', 'aria-describedby': 'ce-tts-d-stopcmd-hint',
+                placeholder: '例: ["ssh","-o","BatchMode=yes","user@192.0.2.10","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","E:\\agents\\stop.ps1"]',
+                onChange: (e) => updateDetail({ stop_command: e.target.value }),
+              }, 'stopcmd'),
+              jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-stopcmd-hint', children: '自動停止で使う停止コマンド（argv の JSON 配列または1行のコマンド文字列）。空なら自動停止しません。' }, 'h2'),
+            ] }, 'f-stopcmd'),
+            jsxs('div', { className: 'ce-tts-row', children: [
+              jsxs('div', { className: 'ce-tts-field', children: [
+                jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-d-starttimeout', children: '起動待ち秒（1〜600）' }, 'l3'),
+                jsx(Input, {
+                  id: 'ce-tts-d-starttimeout', className: 'ce-tts-input', type: 'number', min: '1', max: '600', step: '1',
+                  value: detailForm.start_timeout_seconds, 'aria-label': '起動待ち秒', 'aria-describedby': 'ce-tts-d-life-hint',
+                  onChange: (e) => updateDetail({ start_timeout_seconds: e.target.value }),
+                }, 'st'),
+              ] }, 'f-starttimeout'),
+              jsxs('div', { className: 'ce-tts-field', children: [
+                jsx('label', { className: 'ce-lbl', htmlFor: 'ce-tts-d-idlestop', children: 'アイドル停止秒（0で自動停止なし・60〜7200）' }, 'l4'),
+                jsx(Input, {
+                  id: 'ce-tts-d-idlestop', className: 'ce-tts-input', type: 'number', min: '0', max: '7200', step: '60',
+                  value: detailForm.idle_stop_seconds, 'aria-label': 'アイドル停止秒', 'aria-describedby': 'ce-tts-d-life-hint',
+                  onChange: (e) => updateDetail({ idle_stop_seconds: e.target.value }),
+                }, 'is'),
+              ] }, 'f-idlestop'),
+            ] }, 'lc-times'),
+            jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-life-hint', children: '起動待ち秒は既定 300（起動コマンド実行後この秒数まで health を確認）。アイドル停止秒は既定 600 で、0 なら自動停止しません。自動停止は Cutline が起動したサーバーに対してのみ行います。' }, 'lh'),
+          ] }, 'lc-form'),
+        ] }, 'lifecycle-details'),
+        jsx('div', { className: 'ce-tts-hint ce-tts-sample-note', children: '詳細の試聴は、この台本の声ではなく疎通確認用のサンプル音声で合成します。' }, 'sample-note'),
         jsxs('div', { className: 'ce-tts-actions', children: [
-          jsx(Button, { size: 'sm', variant: 'secondary', onClick: runDetailTest, disabled: detailTest.state === 'loading', children: detailTest.state === 'loading' ? '接続確認中…' : '接続テスト' }, 'test'),
-          jsx(Button, { size: 'sm', variant: 'secondary', onClick: runDetailPreview, disabled: detailPreview.state === 'loading', children: detailPreview.state === 'loading' ? '試聴を合成中…' : detailPreview.state === 'playing' ? '停止' : detailPreview.state === 'ready' ? '試聴を再生' : '試聴' }, 'preview'),
+          jsx(Button, { size: 'sm', variant: 'secondary', onClick: runDetailTest, disabled: detailTest.state === 'loading', 'aria-describedby': 'ce-tts-d-test', children: detailTest.state === 'loading' ? '接続確認中…' : '接続テスト' }, 'test'),
+          jsx(Button, { size: 'sm', variant: 'secondary', onClick: runDetailPreview, disabled: detailPreview.state === 'loading', 'aria-describedby': 'ce-tts-d-preview', children: detailPreview.state === 'loading' ? 'サンプルを合成中…' : detailPreview.state === 'playing' ? '停止' : detailPreview.state === 'ready' ? 'サンプル音声を再生' : 'サンプル音声で試聴' }, 'preview'),
           detailAudioRef && detailPreview.url ? jsx('audio', { ref: detailAudioRef, src: detailPreview.url, 'data-ce-tts-audio': 'detail' }, 'audio') : null,
           detailPreview.playing ? jsx('span', { className: 'ce-tts-playing', role: 'status', children: '再生中' }, 'playing') : null,
           jsx('span', { className: 'ce-grow' }, 'g'),
-          jsx(Button, { size: 'sm', variant: 'primary', onClick: saveDetail, children: '設定を保存' }, 'save'),
+          jsx(Button, { size: 'sm', variant: 'primary', className: 'ce-tts-primary', onClick: saveDetail, disabled: detailSaveBusy, children: detailSaveBusy ? '保存中…' : '設定を保存' }, 'save'),
         ] }, 'dactions'),
-        jsx('div', { className: 'ce-tts-status' + (detailTest.state === 'error' ? ' is-warn' : detailTest.state === 'ok' ? ' is-ok' : ''), role: 'status', 'data-ce-tts-test': detailTest.state, children: detailTest.message }, 'dtest'),
+        jsx('div', {
+          className: 'ce-tts-status' + (detailTest.state === 'error' ? ' is-error' : detailTest.state === 'ok' ? ' is-ok' : detailTest.state === 'reachable' ? ' is-idle' : ''),
+          id: 'ce-tts-d-test', role: detailTest.state === 'error' ? 'alert' : 'status',
+          'data-ce-tts-test': detailTest.state, 'data-ce-tts-server-state': detailTest.serverState || '',
+          children: detailTest.message,
+        }, 'dtest'),
         detailPreview.state === 'error'
-          ? jsx('div', { className: 'ce-tts-status is-warn', role: 'status', children: detailPreview.message }, 'dpreverr')
-          : detailPreview.state === 'ready'
-            ? jsx('div', { className: 'ce-tts-status', role: 'status', children: '試聴を再生できます' }, 'dprevready')
-            : null,
-        detailSaveErr ? jsx('div', { className: 'ce-tts-status is-warn', role: 'alert', children: detailSaveErr }, 'derr') : null,
+          ? jsx('div', { className: 'ce-tts-status is-error', id: 'ce-tts-d-preview', role: 'alert', children: detailPreview.message }, 'dpreverr')
+          : detailPreview.state === 'loading'
+            ? jsx('div', { className: 'ce-tts-status', id: 'ce-tts-d-preview', role: 'status', children: detailPreview.message }, 'dprevloading')
+            : detailPreview.state === 'ready'
+              ? jsx('div', { className: 'ce-tts-status', id: 'ce-tts-d-preview', role: 'status', children: 'サンプル音声を再生できます（台本の声ではありません）' }, 'dprevready')
+              : jsx('div', { className: 'ce-tts-status is-idle', id: 'ce-tts-d-preview', role: 'status', children: 'サンプル未試聴' }, 'dprevidle'),
+        detailSaveErr ? jsx('div', { className: 'ce-tts-status is-error', role: 'alert', children: detailSaveErr }, 'derr') : null,
         detailSaveMsg ? jsx('div', { className: 'ce-tts-status is-ok', role: 'status', children: detailSaveMsg }, 'dok') : null,
       ]
 
-  const listPanel = jsxs('div', { className: 'ce-tts-listpane', children: [
+  const listPanel = jsxs('div', { ref: listPaneRef, className: 'ce-tts-listpane', children: [
     jsx('div', { className: 'ce-tts-subhead', children: 'プロバイダを管理' }, 'sh'),
     providersLoading
       ? jsx('div', { className: 'ce-tts-note', children: 'プロバイダ一覧を読み込み中…' }, 'loading')
@@ -3032,39 +3701,67 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
       : null,
   ] }, 'listpane')
 
-  const detailPanel = jsxs('div', { className: 'ce-tts-detailpane', children: Array.isArray(detailBodyChildren) ? detailBodyChildren : [detailBodyChildren] }, 'detailpane')
+  const detailPanel = jsxs('div', { ref: detailPaneRef, className: 'ce-tts-detailpane', children: Array.isArray(detailBodyChildren) ? detailBodyChildren : [detailBodyChildren] }, 'detailpane')
 
-  // narrow の戻る確認（未保存の入力がある時だけ）
-  const leaveConfirmNode = leaveConfirm
-    ? jsxs('div', { className: 'ce-tts-confirm', role: 'alertdialog', 'aria-label': '未保存の入力を破棄しますか' }, [
-        jsx('div', { children: '未保存の入力があります。破棄してプロバイダ一覧へ戻りますか？' }, 'msg'),
-        jsxs('div', { className: 'ce-tts-actions', children: [
-          jsx(Button, { size: 'xs', variant: 'secondary', onClick: () => setLeaveConfirm(false), children: '編集を続ける' }, 'keep'),
-          jsx(Button, {
-            size: 'xs', variant: 'primary',
-            onClick: () => {
-              setLeaveConfirm(false)
-              setAdding(false)
-              const saved = providerById(selectedId)
-              if (saved) {
-                setDetailForm(ttsDetailForm(saved))
-                setDetailBase(ttsDetailForm(saved))
-              }
-              setDetailTest({ state: 'idle', message: '未確認' })
-              setDetailPreview({ state: 'idle', message: '', url: '', playing: false })
-              setDetailSaveMsg('')
-              setDetailSaveErr('')
-              setStep('list')
-            },
-            children: '破棄して戻る',
-          }, 'discard'),
-        ] }, 'acts'),
-      ], 'leave-confirm')
+  // 破棄確認（初期値との差分がある時だけ。インラインだがフォーカスを管理し、背景へ Tab を逃がさない）
+  const leaveLabel = pendingLeave && pendingLeave.type === 'close'
+    ? '破棄して閉じる'
+    : pendingLeave && (pendingLeave.type === 'switch' || pendingLeave.type === 'template')
+      ? '破棄して切り替える'
+      : pendingLeave && pendingLeave.type === 'touse'
+        ? '破棄して戻る'
+        : '破棄して戻る'
+  const leaveWhere = pendingLeave && pendingLeave.type === 'close'
+    ? '音声設定を閉じますか？'
+    : pendingLeave && (pendingLeave.type === 'switch' || pendingLeave.type === 'template')
+      ? '選択を切り替えますか？'
+      : pendingLeave && pendingLeave.type === 'touse'
+        ? '「この台本で使う声」へ戻りますか？'
+        : 'プロバイダ一覧へ戻りますか？'
+  const leaveConfirmNode = pendingLeave
+    ? jsxs('div', {
+        ref: confirmRef, className: 'ce-tts-confirm', role: 'alertdialog', 'aria-modal': 'true',
+        'aria-labelledby': 'ce-tts-confirm-title', 'aria-describedby': 'ce-tts-confirm-desc',
+        onKeyDown: (e) => {
+          if (e.key === 'Escape') {
+            if (typeof e.stopPropagation === 'function') e.stopPropagation()
+            cancelLeave()
+            return
+          }
+          if (e.key !== 'Tab') return
+          const box = confirmRef.current
+          if (!box) return
+          const list = Array.from(box.querySelectorAll('button:not([disabled])'))
+          if (!list.length) return
+          const first = list[0]
+          const last = list[list.length - 1]
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault()
+            last.focus()
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault()
+            first.focus()
+          }
+        },
+        children: [
+          jsx('div', { id: 'ce-tts-confirm-title', className: 'ce-tts-confirm-title', children: '未保存の入力があります' }, 'title'),
+          jsx('div', { id: 'ce-tts-confirm-desc', children: `破棄して${leaveWhere}` }, 'msg'),
+          jsxs('div', { className: 'ce-tts-actions', children: [
+            jsx(Button, { ref: confirmKeepRef, size: 'xs', variant: 'secondary', onClick: cancelLeave, children: '編集を続ける' }, 'keep'),
+            jsx(Button, {
+              size: 'xs', variant: 'primary',
+              onClick: discardPendingAndContinue,
+              children: leaveLabel,
+            }, 'discard'),
+          ] }, 'acts'),
+        ],
+      }, 'leave-confirm')
     : null
 
   let bodyChildren
   if (wide) {
     bodyChildren = [
+      leaveConfirmNode,
       jsxs('section', { className: 'ce-tts-section', 'aria-label': 'この台本で使う声', children: [
         jsx('div', { className: 'ce-tts-subhead', children: 'この台本で使う声' }, 'sh'),
         ...voiceBodyChildren,
@@ -3076,29 +3773,68 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, onClose, onApply }) 
     ]
   } else if (step === 'use') {
     bodyChildren = [
+      leaveConfirmNode,
       jsxs('section', { className: 'ce-tts-section', 'aria-label': 'この台本で使う声', children: [
         jsx('div', { className: 'ce-tts-subhead', children: 'この台本で使う声' }, 'sh'),
         ...voiceBodyChildren,
         jsx(Button, {
           size: 'sm', variant: 'secondary', className: 'ce-tts-next',
-          onClick: () => setStep('list'), children: 'プロバイダを管理 →',
+          onClick: () => { setStep('list'); requestFocus('list') }, children: 'プロバイダを管理 →',
         }, 'next'),
       ] }, 'sec-use'),
     ]
   } else if (step === 'list') {
     bodyChildren = [
+      leaveConfirmNode,
       jsx('div', { className: 'ce-tts-stepbar', children: jsx(Button, { size: 'xs', variant: 'ghost', onClick: backFromList, children: '← この台本で使う声' }, 'back') }, 'bar'),
       listPanel,
     ]
   } else {
     bodyChildren = [
-      jsx('div', { className: 'ce-tts-stepbar', children: jsx(Button, { size: 'xs', variant: 'ghost', onClick: backFromDetail, children: '← プロバイダ一覧' }, 'back') }, 'bar'),
       leaveConfirmNode,
+      jsx('div', { className: 'ce-tts-stepbar', children: jsx(Button, { size: 'xs', variant: 'ghost', onClick: backFromDetail, children: '← プロバイダ一覧' }, 'back') }, 'bar'),
       detailPanel,
     ]
   }
 
-  return jsxs('div', { className: 'ce-tts', role: 'region', 'aria-label': '音声（TTS）設定', children: [
+  const onPanelKeyDown = (e) => {
+    if (e.key === 'Escape' && !pendingLeave) {
+      // モーダルビューも Esc で閉じる（未保存があれば topBack が破棄確認を出す）
+      if (typeof e.stopPropagation === 'function') e.stopPropagation()
+      topBack()
+      return
+    }
+    if (e.key !== 'Tab') return
+    const root = panelRef.current
+    if (!root) return
+    if (pendingLeave) {
+      const box = confirmRef.current
+      if (box && document.activeElement && !box.contains(document.activeElement)) {
+        e.preventDefault()
+        focusTarget('confirm')
+      }
+      return
+    }
+    const list = panelFocusables()
+    if (!list.length) return
+    const first = list[0]
+    const last = list[list.length - 1]
+    const active = document.activeElement
+    if (!active || !root.contains(active)) {
+      e.preventDefault()
+      first.focus()
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault()
+      last.focus()
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault()
+      first.focus()
+    }
+  }
+  return jsxs('div', {
+    ref: panelRef, className: 'ce-tts' + (compact ? ' is-compact' : ''), role: 'region',
+    'aria-label': '音声（TTS）設定', onKeyDown: onPanelKeyDown,
+    children: [
     jsxs('div', { className: 'ce-tts-head', children: [
       jsx(Button, { size: 'xs', variant: 'ghost', onClick: topBack, children: '← 戻る' }, 'back'),
       jsx('b', { className: 'ce-tts-title', children: '音声（TTS）' }, 'title'),
@@ -5629,7 +6365,15 @@ function EditorPage({ ctx }) {
             {
               className: 'ce-modal',
               role: 'dialog',
+              'aria-modal': 'true',
               'aria-label': '新規台本を作成',
+              onKeyDown: (e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (!newScript.busy) setNewScript(null)
+                }
+              },
               children: [
                 jsxs(
                   'div',
@@ -5784,8 +6528,11 @@ function EditorPage({ ctx }) {
               children: [
                 jsx(DialogContent, {
                   className: 'ce-picker-dialog',
+                  bodyClassName: 'ce-picker-dialog-body',
+                  overlayClassName: 'ce-picker-overlay-dim',
                   children: [
                     jsx(DialogHeader, {
+                      className: 'ce-picker-dialog-head',
                       children: [
                         jsx(DialogTitle, { children: '元動画を選ぶ' }, 'dt'),
                         jsx(DialogDescription, {
@@ -5805,13 +6552,14 @@ function EditorPage({ ctx }) {
         ? jsx(
             'div',
             {
-              className: 'ce-tts-overlay',
+              className: 'ce-tts-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': '音声（TTS）設定',
               children: jsx(TtsPanel, {
                 ctx,
                 meta: (doc && doc.meta) || {},
                 docKey: st.docKey,
                 rootSizeW: rootSize.w,
                 canApply: Boolean(doc),
+                docDirty: Boolean(st && st.dirty),
                 onClose: () => setTtsView(false),
                 onApply: (ttsMeta) => {
                   const cur = sharedDocStore.get().doc

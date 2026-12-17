@@ -49,8 +49,10 @@ class DummyState:
     def __init__(self):
         self.requests: list[dict] = []
         self.voice_list = [
-            {"id": "calm-low-f", "name": "落ち着いた低めの女性"},
-            {"id": "bright-m", "name": "明るい男性"},
+            # 実 Irodori-TTS-Server の GET /v1/audio/voices（data[] 形式）
+            {"id": "none", "object": "voice", "ref_wav": None, "ref_wavs": None, "no_ref": True},
+            {"id": "calm-low-f", "object": "voice", "name": "落ち着いた低めの女性"},
+            {"id": "bright-m", "object": "voice", "name": "明るい男性"},
         ]
 
 
@@ -61,12 +63,18 @@ def start_dummy(state: DummyState):
         def log_message(self, *a):  # noqa: D401
             pass
 
-        def _send(self, code: int, body: bytes, ctype: str = "application/json"):
+        def _send(self, code: int, body: bytes, ctype: str = "application/json", extra_headers: dict | None = None):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # クライアント側がタイムアウトで閉じた後の遅延応答（slow ルート）でサーバースレッドが落ちないようにする
+                pass
 
         def _route(self, method: str):
             parsed = urlparse(self.path)
@@ -86,6 +94,24 @@ def start_dummy(state: DummyState):
             })
             if "slow" in path:
                 time.sleep(1.2)
+            if "redirect" in path and "redirect-target" not in path:
+                target = f"http://127.0.0.1:{self.server.server_address[1]}/redirect-target"
+                self._send(302, b"", "text/plain", {"Location": target})
+                return
+            if "redirect-target" in path:
+                self._send(200, json.dumps({"ok": True, "target": True}).encode())
+                return
+            if "caption400" in path and method == "POST":
+                self._send(400, json.dumps({
+                    "error": {
+                        "message": "This MeanFlow model was distilled without voice captions; use a speaker reference or no speaker condition",
+                        "type": "invalid_request_error",
+                    }
+                }).encode())
+                return
+            if "/health" in path and "/nohealth/" in path:
+                self._send(404, json.dumps({"detail": "Not Found"}).encode())
+                return
             if "unauth" in path:
                 self._send(401, json.dumps({"error": "unauthorized"}).encode())
                 return
@@ -93,8 +119,19 @@ def start_dummy(state: DummyState):
                 self._send(503, json.dumps({"error": "unavailable"}).encode())
                 return
             if method == "GET":
+                if path.endswith("/v1/audio/voices") or path.endswith("/audio/voices"):
+                    # 実サーバ形式: {"object":"list","data":[{id,object,no_ref,...}]}
+                    self._send(200, json.dumps({"object": "list", "data": state.voice_list}).encode())
+                    return
                 if path.endswith("/v1/voices") or path.endswith("/voices"):
-                    self._send(200, json.dumps({"voices": state.voice_list}).encode())
+                    self._send(200, json.dumps({"object": "list", "data": state.voice_list}).encode())
+                    return
+                if path.endswith("/v1/tts"):
+                    # 実際の Qwen3-TTS は POST 専用 → 405 を返す
+                    self._send(405, json.dumps({"detail": "Method Not Allowed"}).encode())
+                    return
+                if "/noapi" in path:
+                    self._send(404, json.dumps({"detail": "Not Found"}).encode())
                     return
                 self._send(200, json.dumps({"ok": True}).encode())
                 return
@@ -168,6 +205,13 @@ def main() -> int:
               and "super-secret-token-value-xyz" not in json.dumps(saved),
               pub)
         check("store: api_key_env_set reflected without value", pub.get("api_key_env_set") is True)
+        check("store: irodori supports_speed true", pub.get("supports_speed") is True, pub)
+        saved_openai = tts.save_providers({"provider": {"id": "openai", "base_url": base + "/v1", "model": "tts-1"}})
+        oa = [p for p in saved_openai["providers"] if p["id"] == "openai"][0]
+        check("store: openai supports_speed defaults false unless explicit", oa.get("supports_speed") is False, oa)
+        oa2 = tts.save_providers({"provider": {"id": "openai", "base_url": base + "/v1", "model": "tts-1", "supports_speed": True}})
+        check("store: openai supports_speed true persisted",
+              [p for p in oa2["providers"] if p["id"] == "openai"][0].get("supports_speed") is True)
         listed = tts.list_providers()
         check("store: fixed provider list order + templates",
               [p["id"] for p in listed["providers"]] == ["irodori-openai", "qwen3tts", "openai", "voicevox"], [p["id"] for p in listed["providers"]])
@@ -211,7 +255,7 @@ def main() -> int:
         j = r.json()
         check("api: test unsaved provider -> ok / 接続OK・合成未確認",
               r.status_code == 200 and j.get("ok") is True and j.get("message") == "接続OK・合成未確認", j)
-        check("api: test does not synthesize (GET only)", len(state.requests) == 1 and state.requests[0]["method"] == "GET", state.requests)
+        check("api: test does not synthesize (GET only; irodori hits /health)", len(state.requests) == 1 and state.requests[0]["method"] == "GET" and state.requests[0]["path"] == "/health", state.requests)
 
         r = client.post("/api/tts/test", json={"provider": {"id": "irodori-openai", "base_url": base + "/unauth"}})
         j = r.json()
@@ -237,16 +281,96 @@ def main() -> int:
               j.get("ok") is False and j.get("state") == "unreachable"
               and j.get("message") == "接続できません。URLとサーバーの起動状態を確認してください", j)
 
-        # voices
+        # メタデータIP/ホスト拒否（loopback/private は許可したまま）
+        for bad_url in [
+            "http://169.254.169.254/latest",
+            "http://169.254.170.2/v2/credentials",
+            "http://100.100.100.200/latest/meta-data",
+            "http://[fd00:ec2::254]/latest",
+            "http://metadata.google.internal/computeMetadata",
+            "http://2852039166/latest",
+            "http://0xa9fea9fe/latest",
+        ]:
+            before = len(state.requests)
+            r = client.post("/api/tts/test", json={"provider": {"id": "irodori-openai", "base_url": bad_url}})
+            j = r.json()
+            check("api: metadata url rejected without network: " + bad_url,
+                  j.get("ok") is False and j.get("state") == "invalid_config"
+                  and "メタデータ" in j.get("message", "") and len(state.requests) == before, j)
+        for ok_url in ["http://127.0.0.1:8088", "http://192.168.1.20:8088", "http://10.0.0.5:8088"]:
+            check("url policy: loopback/private allowed: " + ok_url, tts._clean_base_url(ok_url) == ok_url.rstrip("/"))
+        # リダイレクトは自動追従しない
+        reset_req()
+        r = client.post("/api/tts/test", json={"provider": {"id": "irodori-openai", "base_url": base + "/redirect"}})
+        j = r.json()
+        check("api: redirect not followed on test (invalid_config + explicit message)",
+              j.get("ok") is False and j.get("state") == "invalid_config"
+              and "リダイレクト" in j.get("message", "") and j.get("http_status") == 302
+              and all("redirect-target" not in x["path"] for x in state.requests)
+              and len(state.requests) == 1, (j, state.requests))
+        reset_req()
+        j = client.post("/api/tts/preview?format=json", json={
+            "provider": {"id": "irodori-openai", "base_url": base + "/redirect"},
+            "tts": {"voice_mode": "id", "voice": "x"},
+        }).json()
+        check("api: redirect not followed on preview",
+              j.get("ok") is False and j.get("state") == "invalid_config"
+              and "リダイレクト" in j.get("message", "")
+              and all("redirect-target" not in x["path"] for x in state.requests), (j, state.requests))
+
+        # kind-specific probe: qwen3tts POST-only URL (GET 405) must not be treated as failure
+        reset_req()
+        r = client.post("/api/tts/test", json={"provider": {"id": "qwen3tts", "base_url": base + "/v1/tts"}})
+        j = r.json()
+        check("api: test qwen3tts POST-only URL GET 405 -> サーバーに到達・合成未確認",
+              j.get("ok") is True and j.get("state") == "reachable" and j.get("http_status") == 405
+              and j.get("message") == "サーバーに到達・合成未確認",
+              j)
+        check("api: qwen3tts probe hits configured URL directly (kind-specific)",
+              len(state.requests) == 1 and state.requests[0]["method"] == "GET" and state.requests[0]["path"] == "/v1/tts",
+              state.requests)
+        # irodori/openai probe uses /v1/models first; 404 on models+base -> reachable message
+        reset_req()
+        r = client.post("/api/tts/test", json={"provider": {"id": "irodori-openai", "base_url": base + "/noapi"}})
+        j = r.json()
+        check("api: test irodori 404 on models+base -> サーバーに到達・合成未確認",
+              j.get("ok") is True and j.get("state") == "reachable"
+              and j.get("message") == "サーバーに到達・合成未確認", j)
+        check("api: irodori probe tries /health then /v1/models (never base root)",
+              [x["path"] for x in state.requests] == ["/noapi/health", "/noapi/v1/models"],
+              [x["path"] for x in state.requests])
+        # /health が404でも /v1/models が200なら接続OK（フォールバック）
+        reset_req()
+        r = client.post("/api/tts/test", json={"provider": {"id": "irodori-openai", "base_url": base + "/nohealth"}})
+        j = r.json()
+        check("api: irodori /health 404 -> falls back to /v1/models and succeeds",
+              j.get("ok") is True and j.get("state") == "ok" and j.get("message") == "接続OK・合成未確認"
+              and [x["path"] for x in state.requests] == ["/nohealth/health", "/nohealth/v1/models"],
+              (j, [x["path"] for x in state.requests]))
+        reset_req()
+        r = client.post("/api/tts/test", json={"provider": {"id": "openai", "base_url": base + "/v1", "model": "tts-1"}})
+        j = r.json()
+        check("api: test openai base ending /v1 probes /v1/models",
+              j.get("ok") is True and j.get("state") == "ok" and j.get("message") == "接続OK・合成未確認"
+              and len(state.requests) == 1 and state.requests[0]["path"] == "/v1/models",
+              (j, state.requests))
+
+        # voices（実サーバは GET /v1/audio/voices → object=list / data[]）
+        reset_req()
         r = client.get("/api/tts/voices", params={"providerId": "irodori-openai"})
         j = r.json()
-        check("api: voices for irodori", r.status_code == 200 and j.get("supported") is True and [v["id"] for v in j.get("voices", [])] == ["calm-low-f", "bright-m"], j)
+        check("api: voices for irodori parses data[] and includes none label",
+              r.status_code == 200 and j.get("supported") is True
+              and [v["id"] for v in j.get("voices", [])] == ["none", "calm-low-f", "bright-m"]
+              and j["voices"][0].get("name") == "指定なし（none）", j)
+        check("api: voices hits /v1/audio/voices (not legacy /v1/voices)",
+              [x["path"] for x in state.requests] == ["/v1/audio/voices"], [x["path"] for x in state.requests])
         r = client.get("/api/tts/voices", params={"providerId": "qwen3tts"})
         j = r.json()
         check("api: voices unsupported for qwen3tts", j.get("supported") is False and j.get("voices") == [], j)
         # unsaved voice lookup via query overrides
         r = client.get("/api/tts/voices", params={"providerId": "irodori-openai", "base_url": base})
-        check("api: voices with unsaved base_url", r.json().get("supported") is True and len(r.json().get("voices", [])) == 2, r.json())
+        check("api: voices with unsaved base_url", r.json().get("supported") is True and len(r.json().get("voices", [])) == 3, r.json())
 
         # preview: qwen3tts (saved config)
         qwen_cfg = {"id": "qwen3tts", "base_url": base + "/v1/tts"}
@@ -254,7 +378,7 @@ def main() -> int:
         reset_req()
         r = client.post("/api/tts/preview", json={"provider": qwen_cfg, "tts": {"voice": "Ono_Anna", "instruct": "落ち着いて"}})
         check("api: preview qwen returns wav binary", r.status_code == 200 and r.headers.get("content-type", "").startswith("audio/wav") and r.content[:4] == b"RIFF", r.status_code)
-        req_tts = [x for x in state.requests if x["path"].endswith("/v1/tts")]
+        req_tts = [x for x in state.requests if x["path"].endswith("/v1/tts") and x["method"] == "POST"]
         check("api: qwen preview sends legacy-compatible body + fixed phrase",
               len(req_tts) == 1 and req_tts[0]["body"]["text"] == tts.PREVIEW_TEXT
               and req_tts[0]["body"]["speaker"] == "Ono_Anna" and req_tts[0]["body"]["instruct"] == "落ち着いて"
@@ -296,16 +420,39 @@ def main() -> int:
         speech = [x for x in state.requests if x["path"].endswith("/v1/audio/speech")]
         check("api: irodori id mode sends voice id without voice_caption",
               speech and speech[0]["body"].get("voice") == "calm-low-f" and "voice_caption" not in speech[0]["body"].get("irodori", {}), speech[0]["body"] if speech else None)
+        # voice:"none" は id モードの正当値（no speaker condition）
+        reset_req()
+        r = client.post("/api/tts/preview?format=json", json={
+            "provider": {"id": "irodori-openai", "base_url": base},
+            "tts": {"voice_mode": "id", "voice": "none", "style_caption": "ゆっくり、聞き取りやすく"},
+        })
+        speech = [x for x in state.requests if x["path"].endswith("/v1/audio/speech")]
+        check("api: irodori id mode voice none allowed (no speaker condition)",
+              r.json().get("ok") is True and speech and speech[0]["body"].get("voice") == "none"
+              and speech[0]["body"].get("irodori", {}).get("style_caption") == "ゆっくり、聞き取りやすく"
+              and "voice_caption" not in speech[0]["body"].get("irodori", {}), r.json())
+        # MeanFlow 音声キャプション非対応の 400 は detail（error.message）を保持する
+        reset_req()
+        r = client.post("/api/tts/preview?format=json", json={
+            "provider": {"id": "irodori-openai", "base_url": base + "/caption400"},
+            "tts": {"voice_mode": "caption", "voice": "none", "voice_caption": "落ち着いた低めの女性"},
+        })
+        j = r.json()
+        check("api: voice_caption 400 keeps server error.message in detail (MeanFlow)",
+              j.get("ok") is False and j.get("state") == "server_error" and j.get("http_status") == 400
+              and "サーバーエラー (HTTP 400)" in j.get("message", "")
+              and "MeanFlow model was distilled without voice captions" in j.get("detail", ""), j)
         # ref mode body
         reset_req()
         r = client.post("/api/tts/preview?format=json", json={
             "provider": {"id": "irodori-openai", "base_url": base},
-            "tts": {"voice_mode": "ref", "voice": "calm-low-f", "ref_wav": "/srv/voices/ref.wav"},
+            "tts": {"voice_mode": "ref", "voice": "none", "ref_wav": "/srv/voices/ref.wav"},
         })
         speech = [x for x in state.requests if x["path"].endswith("/v1/audio/speech")]
-        check("api: irodori ref mode sends voice id first + ref_wav",
-              r.json().get("ok") is True and speech and speech[0]["body"].get("voice") == "calm-low-f"
-              and speech[0]["body"].get("irodori", {}).get("ref_wav") == "/srv/voices/ref.wav", r.json())
+        check("api: irodori ref mode sends voice none + ref_wav only (択一)",
+              r.json().get("ok") is True and speech and speech[0]["body"].get("voice") == "none"
+              and speech[0]["body"].get("irodori", {}).get("ref_wav") == "/srv/voices/ref.wav"
+              and "voice_caption" not in speech[0]["body"].get("irodori", {}), r.json())
         # ref_wav traversal rejected
         r = client.post("/api/tts/preview?format=json", json={
             "provider": {"id": "irodori-openai", "base_url": base},
@@ -367,6 +514,15 @@ def main() -> int:
               and disk["meta"]["tts"].get("voice_mode") == "caption" and disk["meta"]["tts"].get("voice") == "none", disk["meta"].get("tts"))
         r = client.get("/api/project", params={"script_path": str(script_path), "project_dir": legacy_meta["project_dir"], "source_video": legacy_meta["source_video"]})
         check("meta: /api/project returns meta.tts", r.status_code == 200 and r.json()["script"]["meta"].get("tts", {}).get("providerId") == "irodori-openai", r.text[:120])
+        none_meta = tts.sanitize_tts_meta({"providerId": "irodori-openai", "voice_mode": "id", "voice": "none"})
+        check("sanitize: id mode voice none allowed (no speaker condition)", none_meta.get("voice") == "none" and none_meta.get("voice_mode") == "id", none_meta)
+        legacy_ref = tts.sanitize_tts_meta({"providerId": "irodori-openai", "voice_mode": "ref", "voice": "calm-low-f", "ref_wav": "/srv/ref.wav"})
+        check("sanitize: irodori ref mode forces voice none (択一; legacy voice id dropped)",
+              legacy_ref.get("voice") == "none" and legacy_ref.get("ref_wav") == "/srv/ref.wav", legacy_ref)
+        legacy_body = tts._openai_body({"kind": "irodori-openai", "base_url": base, "model": "irodori-tts"}, legacy_ref, "こんにちは", "irodori-openai")
+        check("build body: legacy ref meta sends voice none + ref_wav only",
+              legacy_body.get("voice") == "none" and legacy_body.get("irodori", {}).get("ref_wav") == "/srv/ref.wav"
+              and "voice_caption" not in legacy_body.get("irodori", {}), legacy_body)
         r = client.post("/api/save", json={
             "script_path": str(script_path), "project_dir": legacy_meta["project_dir"], "source_video": legacy_meta["source_video"],
             "meta": {**legacy_meta, "tts": {"providerId": "irodori-openai", "voice_mode": "ref", "ref_wav": "/x/../secret.wav"}},
@@ -394,7 +550,7 @@ def main() -> int:
         check("resolve: disabled provider raises explicit error", "無効" in disabled_err, disabled_err)
         # missing provider config -> error
         try:
-            tts.resolve_for_script({**legacy_meta, "tts": {"providerId": "openai", "voice_mode": "id", "voice": "alloy"}})
+            tts.resolve_for_script({**legacy_meta, "tts": {"providerId": "openai", "voice_mode": "id", "voice": "alloy"}}, store_file=data_dir / "empty-tts.json")
             missing_err = ""
         except tts.TtsConfigError as exc:
             missing_err = str(exc)
@@ -403,6 +559,264 @@ def main() -> int:
         tts.save_providers({"provider": {**irodori_cfg, "enabled": True, "model": "irodori-tts"}})
     finally:
         pass
+
+    # ---------------- lifecycle: オンデマンド起動・自動停止 ----------------
+    try:
+        import shlex
+        import signal
+
+        def free_port() -> int:
+            sk = socket.socket()
+            sk.bind(("127.0.0.1", 0))
+            p = sk.getsockname()[1]
+            sk.close()
+            return p
+
+        ctl = data_dir / "lifecycle_ctl.py"
+        ctl_script = """
+import http.server, json, os, signal, socketserver, subprocess, sys, time, wave, io
+mode = sys.argv[1]; port = int(sys.argv[2]); sd = sys.argv[3]
+def flag(n): return os.path.join(sd, n)
+if mode == '_serve':
+    with open(flag('started'), 'w') as f: f.write(str(os.getpid()))
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def _send(self, code, body, ctype='application/json'):
+            self.send_response(code); self.send_header('Content-Type', ctype); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_GET(self):
+            if '/health' in self.path or '/v1/models' in self.path:
+                self._send(200, json.dumps({'ok': True}).encode())
+            else: self._send(404, b'{}')
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length') or 0); self.rfile.read(n)
+            if '/v1/audio/speech' in self.path:
+                buf = io.BytesIO(); w = wave.open(buf, 'wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b'\\x00\\x00' * 1600); w.close()
+                self._send(200, buf.getvalue(), 'audio/wav')
+            else: self._send(404, b'{}')
+    socketserver.TCPServer.allow_reuse_address = True
+    srv = socketserver.TCPServer(('127.0.0.1', port), H)
+    srv.serve_forever()
+elif mode == 'start':
+    with open(flag('start_called'), 'w') as f: f.write('1')
+    subprocess.Popen([sys.executable, __file__, '_serve', str(port), sd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    time.sleep(0.05)
+elif mode == 'stop':
+    with open(flag('stop_called'), 'w') as f: f.write('1')
+    p = flag('started')
+    if os.path.exists(p):
+        try: os.kill(int(open(p).read().strip()), signal.SIGTERM)
+        except Exception: pass
+    time.sleep(0.1)
+"""
+        ctl.write_text(ctl_script.lstrip(), encoding="utf-8")
+        lf_port = free_port()
+        lf_base = f"http://127.0.0.1:{lf_port}"
+        pyq = shlex.quote(sys.executable)
+        ctlq = shlex.quote(str(ctl))
+        sdq = shlex.quote(str(data_dir))
+        start_cmd = ["bash", "-c", f"{pyq} {ctlq} start {lf_port} {sdq}"]
+        stop_cmd = ["bash", "-c", f"{pyq} {ctlq} stop {lf_port} {sdq}"]
+        lf_cfg = {
+            "id": "irodori-openai", "kind": "irodori-openai", "name": "Irodori Lifecycle",
+            "base_url": lf_base, "model": "irodori-tts", "enabled": True,
+            "start_command": start_cmd, "stop_command": stop_cmd,
+            "start_timeout_seconds": 5, "idle_stop_seconds": 60,
+        }
+        old_poll = tts._POLL_INTERVAL
+        old_clock = tts._clock
+        old_sleep = tts._sleep
+        tts._POLL_INTERVAL = 0.05
+        tts.reset_lifecycle_state()
+        try:
+            # (d) コマンド検証: shell 禁止・危険な先頭トークン拒否・文字列/Windowsパス・既定値
+            def bad_cmd(cmd) -> bool:
+                try:
+                    tts.sanitize_provider({"id": "irodori-openai", "base_url": "http://127.0.0.1:8088",
+                                           "model": "irodori-tts", "start_command": cmd})
+                    return False
+                except ValueError:
+                    return True
+
+            bad_cases = [
+                "python -c 1", ["python", "-c", "1"], ["sh", "-c", "true"], ["rm", "-rf", "/tmp"],
+                ["/bin/rm", "x"], {"a": 1}, [1, 2], ["bash", ""], "bash -c 'unterminated",
+                ["bash", "-c", "echo \x07"], ["bash"] * 41, ["bash", "x" * 2001],
+            ]
+            check("lifecycle: dangerous/non-whitelisted commands rejected", all(bad_cmd(c) for c in bad_cases),
+                  [c for c in bad_cases if not bad_cmd(c)])
+            ok_cmds = [
+                ["ssh", "-V"], ["powershell", "-NoProfile"], ["pwsh", "-NoProfile"],
+                ["cmd", "/c", "echo hi"], ["bash", "-c", "true"], "bash -c 'true'",
+                "powershell -NoProfile -File E:\\agents\\Irodori-TTS-Server\\start.ps1",
+            ]
+            parsed_ok = True
+            win_parsed = ""
+            for oc in ok_cmds:
+                try:
+                    pr = tts.sanitize_provider({"id": "irodori-openai", "base_url": "http://127.0.0.1:8088",
+                                                "model": "irodori-tts", "start_command": oc})
+                    if not isinstance(pr.get("start_command"), list) or not pr["start_command"]:
+                        parsed_ok = False
+                    if isinstance(oc, str) and oc.startswith("powershell"):
+                        win_parsed = pr["start_command"][-1]
+                except ValueError:
+                    parsed_ok = False
+            check("lifecycle: whitelisted commands + string parse (Windows path kept)", parsed_ok and win_parsed == "E:\\agents\\Irodori-TTS-Server\\start.ps1", (parsed_ok, win_parsed))
+            # defaults + ranges
+            base_prov = tts.sanitize_provider({"id": "irodori-openai", "base_url": "http://127.0.0.1:8088", "model": "irodori-tts"})
+            check("lifecycle: defaults start_timeout=300 / idle_stop=600 / commands empty",
+                  base_prov["start_timeout_seconds"] == 300 and base_prov["idle_stop_seconds"] == 600
+                  and base_prov["start_command"] == [] and base_prov["stop_command"] == [], base_prov)
+            idle0 = tts.sanitize_provider({"id": "irodori-openai", "base_url": "http://127.0.0.1:8088", "model": "irodori-tts", "idle_stop_seconds": 0})
+            check("lifecycle: idle_stop_seconds=0 allowed (no auto stop)", idle0["idle_stop_seconds"] == 0)
+
+            def bad_field(key, val) -> bool:
+                try:
+                    tts.sanitize_provider({"id": "irodori-openai", "base_url": "http://127.0.0.1:8088", "model": "irodori-tts", key: val})
+                    return False
+                except ValueError:
+                    return True
+
+            check("lifecycle: timeout/idle range validation",
+                  bad_field("start_timeout_seconds", 0) and bad_field("start_timeout_seconds", 601)
+                  and bad_field("idle_stop_seconds", 30) and bad_field("idle_stop_seconds", 7201)
+                  and bad_field("start_timeout_seconds", "abc"), "range validation")
+            # _run_command は shell=False（argv のみ）
+            captured = {}
+            orig_run = tts.subprocess.run
+
+            def fake_run(*args, **kwargs):
+                captured.update({"args": args, "kwargs": kwargs})
+                class R:
+                    returncode = 0
+                    stdout = "ok"
+                    stderr = ""
+                return R()
+
+            tts.subprocess.run = fake_run
+            try:
+                rc, _o, _e = tts._run_command(["bash", "-c", "echo hi"], timeout=20)
+            finally:
+                tts.subprocess.run = orig_run
+            check("lifecycle: _run_command uses argv list + shell=False",
+                  rc == 0 and captured.get("kwargs", {}).get("shell") is False
+                  and captured.get("args", (None,))[0] == ["bash", "-c", "echo hi"], captured.get("kwargs"))
+
+            # (e) 未設定なら従来どおり（起動コマンド実行なし）
+            closed_lf = free_port()
+            j = client.post("/api/tts/test", json={"provider": {"id": "openai", "base_url": f"http://127.0.0.1:{closed_lf}", "model": "tts-1"}}).json()
+            check("lifecycle: unset start_command keeps legacy unreachable + flags false",
+                  j.get("ok") is False and j.get("state") == "unreachable"
+                  and j.get("message") == "接続できません。URLとサーバーの起動状態を確認してください"
+                  and j.get("started") is False and j.get("start_attempted") is False
+                  and j.get("has_start_command") is False, j)
+
+            # (a) health NG -> start -> ready -> 接続テスト成功 -> 合成成功
+            r = client.post("/api/tts/test", json={"provider": lf_cfg})
+            j = r.json()
+            check("lifecycle: test starts stopped server and reports started/waited",
+                  r.status_code == 200 and j.get("ok") is True and j.get("started") is True
+                  and j.get("start_attempted") is True and j.get("state") == "ok"
+                  and j.get("running") is True and j.get("started_by_us") is True
+                  and float(j.get("waited_seconds", 0)) >= 0.0,
+                  j)
+            check("lifecycle: start_command actually ran (flag + health)",
+                  (data_dir / "start_called").is_file() and (data_dir / "started").is_file(), "flags")
+            r = client.post("/api/tts/preview?format=json", json={
+                "provider": lf_cfg, "tts": {"voice_mode": "id", "voice": "none", "style_caption": "ゆっくり"},
+            })
+            jp = r.json()
+            check("lifecycle: synthesis succeeds after auto-start (WAV RIFF)",
+                  jp.get("ok") is True and base64.b64decode(jp.get("audio_base64", "")).startswith(b"RIFF"), list(jp.keys()))
+            # GET/POST providers expose lifecycle + running
+            saved_lc = tts.save_providers({"provider": lf_cfg})
+            pub_lc = [p for p in saved_lc["providers"] if p["id"] == "irodori-openai"][0]
+            check("lifecycle: public provider exposes lifecycle + commands + running",
+                  pub_lc.get("lifecycle", {}).get("has_start_command") is True
+                  and pub_lc.get("lifecycle", {}).get("has_stop_command") is True
+                  and pub_lc.get("lifecycle", {}).get("idle_stop_seconds") == 60
+                  and pub_lc.get("lifecycle", {}).get("started_by_us") is True
+                  and pub_lc.get("lifecycle", {}).get("running") is True
+                  and pub_lc.get("running") is True
+                  and pub_lc.get("start_command") == start_cmd and pub_lc.get("stop_command") == stop_cmd
+                  and pub_lc.get("start_timeout_seconds") == 5, pub_lc.get("lifecycle"))
+            # 事前停止状態で起動待ち失敗（start_timeout 1秒 + 終了コード + ログ非漏洩）
+            closed_lf2 = free_port()
+            bad_lf = {
+                "id": "openai", "kind": "openai", "base_url": f"http://127.0.0.1:{closed_lf2}", "model": "tts-1",
+                "start_command": ["bash", "-c", "echo SECRET_TOKEN; exit 7"], "start_timeout_seconds": 1,
+                "idle_stop_seconds": 0,
+            }
+            jb = client.post("/api/tts/test", json={"provider": bad_lf}).json()
+            check("lifecycle: start_failed message (timeout + exit code, no command content leaked)",
+                  jb.get("ok") is False and jb.get("state") == "start_failed" and jb.get("started") is False
+                  and jb.get("start_attempted") is True
+                  and "起動コマンドを実行しましたが起動しませんでした" in jb.get("message", "")
+                  and "起動待ち 1 秒" in jb.get("message", "") and "終了コード 7" in jb.get("message", "")
+                  and "SECRET_TOKEN" not in json.dumps(jb), jb)
+
+            # (c) idle_stop_seconds 経過 + 短い tick の monitor で stop_command 実行 → 状態リセット
+            fake_now = {"t": time.time() + 61.0}
+            tts._clock = lambda: fake_now["t"]
+            tts._sleep = lambda sec: time.sleep(min(max(float(sec), 0.01), 0.05))
+            ev = tts.start_lifecycle_monitor(0.05)
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                if (data_dir / "stop_called").is_file():
+                    break
+                time.sleep(0.05)
+            tts.stop_lifecycle_monitor()
+            st_after = tts._state_snapshot("irodori-openai")
+            # port closed check (wait a moment for SIGTERM)
+            port_closed = False
+            for _ in range(20):
+                try:
+                    sk = socket.create_connection(("127.0.0.1", lf_port), timeout=0.2)
+                    sk.close()
+                    time.sleep(0.05)
+                except OSError:
+                    port_closed = True
+                    break
+            saved_after = tts.list_providers()
+            pub_after = [p for p in saved_after["providers"] if p["id"] == "irodori-openai"][0]
+            check("lifecycle: idle stop executes stop_command via short monitor tick and resets state",
+                  (data_dir / "stop_called").is_file() and port_closed
+                  and st_after.get("started_by_us") is False and st_after.get("last_used") is None
+                  and st_after.get("running") is False,
+                  (st_after, (data_dir / "stop_called").is_file(), port_closed))
+            check("lifecycle: provider list reflects stopped/running false after auto stop",
+                  pub_after.get("lifecycle", {}).get("running") is False
+                  and pub_after.get("lifecycle", {}).get("started_by_us") is False, pub_after.get("lifecycle"))
+        finally:
+            tts.stop_lifecycle_monitor()
+            tts._POLL_INTERVAL = old_poll
+            tts._clock = old_clock
+            tts._sleep = old_sleep
+            # 後続のレンダーテスト用に irodori を元のダミーサーバー設定へ戻す
+            try:
+                tts.save_providers({"provider": {
+                    "id": "irodori-openai", "base_url": base, "model": "irodori-tts",
+                    "enabled": True, "start_command": [], "stop_command": [],
+                    "start_timeout_seconds": 300, "idle_stop_seconds": 600,
+                }})
+                tts.reset_lifecycle_state()
+            except Exception:
+                pass
+            # ダミーサーバーの後始末（残っていれば停止）
+            try:
+                if (data_dir / "started").is_file():
+                    pid = int((data_dir / "started").read_text().strip())
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        tb = traceback.format_exc()
+        print(tb, file=sys.stderr)
+        check("lifecycle probe crashed", False, tb[-800:])
 
     # ---------------- make_longform: adapters / cache key / mix-only invalidation ----------------
     try:

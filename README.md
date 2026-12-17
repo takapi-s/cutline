@@ -91,7 +91,9 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
   `/` `\` `..` 制御文字は拒否）、`lines: []`・`revision: 0`・`meta.source_video`（現在の動画を引き継ぐ）・
   `meta.project_dir`（未指定なら `<PROJECTS_DIR>/<slug>-render`）・既定 `meta.audio` を記録。同名が既にあれば
   **409 `{error:"exists", script_path}`** を表示。作成後は台本一覧を再取得して新台本を選択し、動画は現在のものを
-  引き継ぐ（キャンセル時は元の選択のまま）。
+  引き継ぐ（キャンセル時は元の選択のまま）。モーダルは不透明サーフェス（`--ui-chat-bubble-opaque-background`）と
+  濃いスクリム（黒 58%）の上に表示し、入力欄・ラベル・補足のコントラストを確保。Esc はフォーカス位置によらず閉じ、
+  Enter で作成、開いたら入力欄にフォーカスする。
 - デスクトップ UI（`pickInitialSelection` / `selectionForScript`）:
   - 初期選択の優先順位は「**台本が決まれば動画と `project_dir` はその台本の `meta` が最優先**」:
     1) 台本 = `lastProject.script_path`（scripts に存在すれば）→ 無ければ最新台本 `scripts[0]`。
@@ -295,7 +297,13 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
 - パネル実効幅 **760px 未満**（右パネル ~300px を含む）: パネル内を一時的にピッカー表示へ切替（インライン）。
   上から [← 戻る]＋検索（`SearchField`）＋絞り込み → 16:9 プレビュー → 一覧（`ScrollArea`、行高 60px 固定の疑似仮想化）
   → 確定フッター。高さが足りない時はプレビューを「プレビューをたたむ」で畳める。
-- **760px 以上**: `Dialog`（幅上限 960px）。左に検索＋一覧、右にプレビュー＋詳細、確定フッター固定。
+- **760px 以上**: `Dialog`（幅上限 960px、高さ `min(600px,84vh)`）。左に検索＋一覧、右にプレビュー＋詳細、確定フッター固定。
+  ホスト `DialogContent` には `className="ce-picker-dialog"`（外側 shell）に加えて
+  `bodyClassName="ce-picker-dialog-body"`（内側 body を grid + overflow-y:auto から flex 縦積み・padding 0・overflow hidden に上書き）と
+  `overlayClassName="ce-picker-overlay-dim"`（濃いスクリム）を渡す。Dialog はポータルに出るため、
+  ピッカー内のボタンは `.ce-picker button` で自前の背景・枠・文字色を担保する（ホストの ghost/xs が素のテキストに見えない）。
+  不透明サーフェスはホストの `--ui-chat-bubble-opaque-background`（フォールバック `--dt-card`/`--background`）を使う
+  （`--ui-bg-*` は半透明前提のため動画の上では読めない）。
 - 一覧行: サムネイル 64×36（16:9）＋名前（最大 2 行）＋フォルダ名・更新日（取得済みなら尺）。更新日新順。
   「すべて／最近使った動画」切替（最近使った＝実際に開いたプロジェクトから `recentVideos` に記録）。
 - サムネイル: 1 枚目は `at=5` 秒（短尺 <=10 秒は尺の中央）。可視行＋前後行だけ遅延取得（同時 2 件まで）。
@@ -309,7 +317,23 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
   採用は別ボタン）。Esc で閉じて起点へ。ピッカー内のキーはエディタの再生・削除ショートカットへ伝播させない。
   疑似仮想化してもフォーカス対象行は DOM に保持する。
 - 空/エラー表示: 未選択「元動画を選ぶ」／読込中「動画一覧を読み込み中…」／失敗「動画一覧を読み込めませんでした」＋`再試行`／
-  空「動画が見つかりません」／検索 0 件「検索条件に合う動画がありません」＋`検索をクリア`。
+  空「動画が見つかりません」／検索 0 件「検索条件に合う動画がありません」＋`検索をクリア`（`最近使った動画` で 0 件のときは
+  `すべての動画を表示` も出す）。検索は名前・パスの **NFKC 正規化＋trim＋小文字化**で照合し（`ケイン` などの日本語も可、
+  半角カナ/全角英数も正規化）、検索欄の下に「名前・パスで検索（例: ケイン）。全角/半角は区別しません」のヒントを出す。
+  0 件メッセージは `.ce-vnotice` として十分な高さを持たせ、インライン/ダイアログどちらでも潰れず見えるようにする。
+
+### 実ブラウザでの UI 回帰検証
+
+`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、90 checks。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
+`DialogContent` 相当の shell/body 構造・半透明 `--ui-bg-*` を再現した環境で、計算後の CSS 値とレイアウトを検証する
+（`pytest tests/test_plugin_desktop.py::test_ui_browser_probe` から実行）。確認項目: 新規台本モーダルのカード不透明
+（背景 alpha=1）・濃いスクリム（alpha>=0.4）・コントラスト・入力欄高さ・Esc・フォーカス、Dialog の 2 カラム
+（左一覧/右プレビューの並び・一覧の高さ・行高・フッター位置・ボタンの可視色・`ce-pksplit` でリサイザー `.ce-vsplit` と非衝突）、
+検索 0 件メッセージ/`検索をクリア`/日本語 `ケイン` 検索、狭幅 320px インラインの横スクロールなし・プレビュー/一覧の高さ・
+0 件表示、**音声（TTS）ビュー**の不透明オーバーレイ（alpha=1）・見出し/補足/セクションのコントラスト（>=4.5）・フルページの一覧240px＋詳細2カラム・
+入力欄/ボタンの可視色（`ce-tts-primary`）・狭幅 300px でのステップ切替と横スクロールなし、ライト/ダーク両テーマの不透明・コントラスト（>=4.5）・
+a11y 関連付け（label htmlFor/id・aria-labelledby/describedby）・Tab フォーカストラップ・キーボードのみでの完走（300px／フルページ）・
+300px の長い URL/名前/エラー折り返し、lifecycle 詳細設定と「サーバーを起動中…（最大◯秒）」待機表示の 300px 横溢れなし。
 
 ### サムネイル API（`GET /api/thumb`・ゲートウェイ中継 `GET /api/plugins/cutline/thumb`）
 
@@ -330,13 +354,15 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 
 | 種類（固定 ID） | 既定 base_url / model | 声の指定 | 備考 |
 |---|---|---|---|
-| **Irodori-TTS（OpenAI互換）** `irodori-openai` | `http://127.0.0.1:8088` / `irodori-tts` | ①登録済み声ID ②**声の特徴を文章で指定**（`voice:"none"` + `irodori.voice_caption`）③参照音声（`irodori.ref_wav`。声IDがあれば声ID優先）＋「話し方（任意）」（`irodori.style_caption`）・`speed`（既定 1.0） | `POST {base}/v1/audio/speech` body `{model, input, voice, response_format:"wav", speed?, irodori:{voice_caption?, style_caption?, ref_wav?}}`。レスポンス wav は 24kHz mono PCM16 に変換して既存 `voice.wav` 組立へ |
+| **Irodori-TTS（OpenAI互換）** `irodori-openai` | `http://127.0.0.1:8088` / `irodori-tts` | ①登録済み声ID（`none` は「指定なし（none）」= no speaker condition の正当値） ②**声の特徴を文章で指定**（`voice:"none"` + `irodori.voice_caption`）③参照音声（`irodori.ref_wav` のみ・`voice:"none"`固定。旧データの声IDは保存時に無視）＋「話し方（任意）」（`irodori.style_caption`）・`speed`（既定 1.0） | `POST {base}/v1/audio/speech` body `{model, input, voice, response_format:"wav", speed?, irodori:{voice_caption?, style_caption?, ref_wav?}}`。レスポンス wav は 24kHz mono PCM16 に変換して既存 `voice.wav` 組立へ。**Irodori-TTS-Server の実ルート**: `GET /health`, `GET /v1/models`, `POST /v1/audio/speech`, `GET /v1/audio/voices`（`{"object":"list","data":[{"id":"none",...}]}`）、`POST /v1/audio/speech/duration` |
 | **Qwen3-TTS（ローカル）** `qwen3tts` | `http://127.0.0.1:8140/v1/tts` | 話者名（speaker）・読み上げ指示（instruct） | 既存リクエストボディ互換 `{text, language:"Japanese", speaker, non_streaming_mode:true, instruct?}` → `{audio: base64}`。速度・Irodori 固有欄は出さない |
 | **OpenAI互換カスタム** `openai` | `http://127.0.0.1:8000/v1` / `tts-1` | 声ID（voice）・対応する場合のみ speed | `{model, input, voice, response_format:"wav", speed?}`。`irodori` 欄なし |
 | **VOICEVOX** `voicevox` | ― | ― | **今後対応予定**（一覧に表示・選択/保存不可） |
 
 - 共通項目: 表示名 / ベースURL / 認証用の**環境変数名**（任意。API キー本体は入力・保存・応答・ログに出さない。送信時に `os.environ[name]` から `Authorization: Bearer` を付ける）。`127.0.0.1` は「Cutline のバックエンドが動くマシン」。
-- Irodori の初回案内: **サーバーを起動 → URL を入力 → 接続テスト → 試聴 → 設定を保存**。Cutline はサーバー起動やモデル導入を行わない。
+- Irodori の初回案内: **サーバーを起動 → URL を入力 → 接続テスト → 試聴 → 設定を保存**（未設定時は大きめの案内、設定済みでは補足に縮小）。Cutline はモデル導入を行わず、起動コマンド未設定ならサーバーも起動しない。下記「オンデマンド起動・自動停止（lifecycle）」を設定した場合だけ、使うときだけ起動し無通信で自動停止する。
+- **Irodori-TTS-Server v5-Small-MF（MeanFlow 蒸留版）の制約**: `voice_caption` は非対応で HTTP 400（`"This MeanFlow model was distilled without voice captions; use a speaker reference or no speaker condition"`）。Cutline はこの `error.message` を状態表示にそのまま表示する。`style_caption`（話し方）は MF でも利用可。声の特徴キャプションを使うには非 MeanFlow の `Irodori-TTS-v5-Small` 等、または PDD 蒸留版（対応ランタイム）が必要。声を指定しない `voice:"none"`（id モード）と参照音声（`ref_wav`）は MF で利用可。
+- OpenAI 互換の速度（`speed`）はプロバイダ設定 `supports_speed` が true の接続先だけ UI に表示し、リクエストにも含める（詳細フォームのチェックで明示。未確認の接続先には送らない）。
 - Irodori-TTS-Server の起動例（別プロセス。ここはモデル環境ごとに読み替え）:
   ```bash
   # 例: Irodori-TTS-Server を 8088 で起動（OpenAI 互換 /v1/audio/speech を提供）
@@ -344,7 +370,22 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
   # 認証を付ける場合は環境変数にトークンを置き、UI の「認証用の環境変数名」にその名前だけを書く
   export IRODORI_TTS_TOKEN='...'
   ```
-- 保存先: `<DATA_DIR>/tts.json`（`CUTLINE_DATA_DIR` 配下、既定 `~/.hermes/cutline`）。`{schema, revision, providers:{id:{id,kind,name,base_url,model,api_key_env,enabled,updated_at}}}`。保存のたび `revision` が上がる。URL は http/https のみ・ユーザー名/パスワード埋め込み拒否、環境変数名は `[A-Za-z_][A-Za-z0-9_]*`、参照音声は制御文字・`..` を拒否し絶対パス必須（`CUTLINE_TTS_REF_ROOTS` を設定すると許可ルート検証も行う）。タイムアウト必須。
+### オンデマンド起動・自動停止（lifecycle）
+
+- プロバイダ設定に追加できる項目: `start_command` / `stop_command`（**argv の文字列リスト**、または1行のコマンド文字列。UI では JSON 配列の1行入力。空なら無効）、`start_timeout_seconds`（既定 300、1〜600）、`idle_stop_seconds`（既定 600。0 で自動停止なし、60〜7200）。
+- **shell=True 禁止・argv 実行のみ**。先頭トークンは `ssh` / `powershell` / `pwsh` / `cmd` / `bash`（`.exe` 可）に限定し、空要素・制御文字・40個超・2000文字超を拒否する。コマンド内容はログに残さない。秘密はコマンド引数に書かず、`ssh` の鍵認証等を使う。未設定なら従来どおり（コマンドを実行しない）。
+- `ensure_ready(provider, purpose)` を `/api/tts/test`・`/api/tts/preview`・レンダー合成の開始前に実行する: 種類別 health 確認が OK → `last_used` 更新。NG かつ `start_command` あり → 起動コマンド実行（20秒上限）→ `start_timeout_seconds` まで 2秒間隔で health をポーリング。成功で `started: true` / `start_attempted: true` / `waited_seconds` / `started_by_us: true` / `running: true` を返し、失敗は `state: "start_failed"`・「起動コマンドを実行しましたが起動しませんでした（起動待ち N 秒）」＋終了コード等（コマンド内容は出さない）。コマンド未設定で NG は現行どおり「接続できません…」。
+- **自動停止**: `app.py` の lifespan でデーモンスレッドを開始（30秒間隔 tick、`stop_lifecycle_monitor` で終了）。`started_by_us` かつ `idle_stop_seconds` 経過かつ `stop_command` ありのときだけ `stop_command` を実行（20秒上限）し、状態（`running` / `started_by_us` / `last_used` 等）をリセットする。`last_used` は成功・失敗を問わずプロバイダごとにスレッド安全に記録する。テストは `lifecycle_tick(now=...)`・`start_lifecycle_monitor(短い間隔)`・`_clock` 差し替えで検証できる。
+- `GET /api/tts/providers` / `POST /api/tts/providers` の各プロバイダに `start_command` / `stop_command` / `start_timeout_seconds` / `idle_stop_seconds`、`running`（health キャッシュ、短 timeout）、`lifecycle:{configured,has_start_command,has_stop_command,start_timeout_seconds,idle_stop_seconds,running,started_by_us,last_used}` を追加。`POST /api/tts/test` の結果にも `started` / `start_attempted` / `waited_seconds` / `started_by_us` / `running` / `has_start_command` を追加。
+- ゲートウェイ中継（`dashboard/plugin_api.py`）は起動待ちを待てるよう `/tts/test`・`/tts/preview` の httpx timeout を `start_timeout_seconds + 45` 秒（`TIMEOUT` より大きい方）にし、plugin.js の fetch/`ctx.rest` も `start_timeout_seconds + 45` 秒（`timeoutMs`）に設定する（最低でも start_timeout + 30 秒）。
+- UI: 一覧/詳細に「**起動中**」「**停止中（必要時に起動）**」「**未設定**」を表示（停止中でも `接続テスト`/`試聴` は押せる）。詳細の **詳細設定**（`<details>`）内に 起動コマンド / 停止コマンド / 起動待ち秒（1〜600）/ アイドル停止秒（0で自動停止なし・60〜7200）と説明「起動コマンドを設定すると、使うときだけ同じマシンの TTS サーバーを起動し、無通信が続くと自動で停止します」を置く。試聴・接続テスト押下から応答待ちの間、停止中で起動設定があるプロバイダは **「サーバーを起動中…（最大◯秒）」** を表示し、300px でも横スクロールしない。
+- Windows×GPU 実機構築例（検証構成: RTX 3070 Ti 8GB）: `C:\path\to\Irodori-TTS-Server` で `uv sync --extra cu128`（torch 2.10.0+cu128 CUDA OK）。環境変数 `IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v5-Small-MF`、`IRODORI_MODEL_PRECISION=bf16`、`IRODORI_CODEC_PRECISION=bf16`、ホスト `0.0.0.0:8088`。Windows タスクスケジューラ `IrodoriTTS` 経由の `start.ps1`（`-Wait -TimeoutSeconds 240`）／`stop.ps1`（8088 の listen プロセスを停止）を用意する。初回（コールド）は約 200 秒、ウォームは約 25 秒。`ssh` は `ssh config` の別名（別鍵で失敗）ではなく **IP 直指定**を使い、鍵認証でパスワードなし実行にする。停止時は C（sshd）ではなく サーバー側の `stop.ps1` を実行する。Cutline の起動/停止コマンドはバックエンドが動くマシン上で実行される（別マシンなら鍵認証 ssh 経由）。例（JSON argv、`start_timeout_seconds: 300`）:
+  `["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\Irodori-TTS-Server\\start.ps1","-Wait","-TimeoutSeconds","240"]`
+  `["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\Irodori-TTS-Server\\stop.ps1"]`
+  この例では `idle_stop_seconds: 600` 程度、コールド起動を待つため `start_timeout_seconds` は 300 を推奨。
+- テスト: `tts_probe.py` がダミー起動/停止スクリプトとローカル HTTP スタブで (a) health NG→起動→ready→合成成功、(b) start_timeout 失敗文言（終了コード・秘密非漏洩）、(c) 短い tick の自動停止と状態リセット、(d) shell 禁止・argv/先頭トークン/範囲検証、(e) 未設定は従来動作、を検証する。
+
+- 保存先: `<DATA_DIR>/tts.json`（`CUTLINE_DATA_DIR` 配下、既定 `~/.hermes/cutline`）。`{schema, revision, providers:{id:{id,kind,name,base_url,model,api_key_env,enabled,supports_speed,start_command,stop_command,start_timeout_seconds,idle_stop_seconds,updated_at}}}`。保存のたび `revision` が上がる。URL は http/https のみ・ユーザー名/パスワード埋め込み拒否・クラウドメタデータIP/ホスト（`169.254.0.0/16` 等のリンクローカル、`100.100.100.200`、`fd00:ec2::254`、`metadata.google.internal` 等、10進/16進IPv4表記も正規化）を拒否（loopback/private は許可）、HTTP リダイレクトは自動追従しない（`_NoRedirectHandler`。3xx は最終URLを直接指定するよう明示エラー）、環境変数名は `[A-Za-z_][A-Za-z0-9_]*`、参照音声は制御文字・`..` を拒否し絶対パス必須（`CUTLINE_TTS_REF_ROOTS` を設定すると許可ルート検証も行う）。タイムアウト必須。
 
 ### `meta.tts`（台本 JSON に保存）
 
@@ -353,7 +394,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
   "providerId": "irodori-openai",
   "model": "irodori-tts",
   "voice_mode": "caption",            // "id" | "caption" | "ref"
-  "voice": "none",                    // id: 登録済み声ID / caption: "none" / ref: 声IDまたは "none"
+  "voice": "none",                    // id: 登録済み声ID（"none" 可） / caption: "none" / ref: "none" 固定
   "voice_caption": "落ち着いた低めの女性",  // caption のとき必須
   "style_caption": "少しゆっくり",          // 話し方（任意）
   "speed": 1.0,
@@ -370,8 +411,8 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 
 - `GET /api/tts/providers` → `{ok, schema, revision, providers:[{id,kind,name,base_url,model,api_key_env,api_key_env_set,enabled,configured,coming_soon,updated_at}]}`（秘密値なし）
 - `POST /api/tts/providers` body `{provider:{id,kind,name,base_url,model,api_key_env,enabled}}` または `{providers:[...]}` → 保存・`revision` +1（VOICEVOX は 400）
-- `POST /api/tts/test` body `{provider:{...}}`（**未保存の入力でも可**・合成はしない GET のみ）→ `{ok, state, http_status?, message}`。文言: 成功「接続OK・合成未確認」／401・403「認証に失敗しました。環境変数名とサーバー側のキーを確認してください」／到達不可「接続できません。URLとサーバーの起動状態を確認してください」／タイムアウト「接続がタイムアウトしました」／5xx「サーバーエラー (HTTP 503)」など
-- `GET /api/tts/voices?providerId=...`（対応プロバイダのみ。Irodori は `GET /v1/voices`。`base_url`/`model`/`api_key_env` のクエリ上書きで未保存設定も可）→ `{ok, supported, voices:[{id,name}], ...}`
+- `POST /api/tts/test` body `{provider:{...}}`（**未保存の入力でも可**・合成はしない GET のみ）→ `{ok, state, http_status?, message}`。確認先は種類別: Irodori は `{base}/health` → `{base}/v1/models`（`base` が `/v1` 終端なら `/health` は origin、models は `{base}/models`。**base ルート自体には GET しない**）、OpenAI 互換カスタムは `{base}/v1/models` → `base`、Qwen3-TTS は設定 URL 自体（POST 専用で GET 405 でも到達と判定）。文言: 2xx「接続OK・合成未確認」／POST 専用等で 404/405 のみ確認できた場合「サーバーに到達・合成未確認」（state `reachable`・一覧は中立ドット）／401・403「認証に失敗しました。環境変数名とサーバー側のキーを確認してください」／到達不可「接続できません。URLとサーバーの起動状態を確認してください」／タイムアウト「接続がタイムアウトしました」／5xx「サーバーエラー (HTTP 503)」など。UI は `state` を保持して文言とエラー表示を分ける
+- `GET /api/tts/voices?providerId=...`（対応プロバイダのみ。Irodori は実サーバの `GET /v1/audio/voices` を読み、`{"object":"list","data":[{id,...}]}` の `data[]` から `id` と任意の表示名を拾う。`id:"none"` は「指定なし（none）」と表示し選択肢に含める。旧 `/v1/voices` はフォールバックしない。`base_url`/`model`/`api_key_env` のクエリ上書きで未保存設定も可）→ `{ok, supported, voices:[{id,name}], ...}`
 - `POST /api/tts/preview` body `{provider:{...}, tts:{...}}`（**未保存の入力でも可**）→ 短い固定例文（台本文は送らない）を合成。既定は WAV バイナリ（`audio/wav`）、`?format=json` は `{ok, mime, audio_base64, bytes}`、失敗時は `{ok:false,state,message}`（JSON 中継は 200 で返す）。既存の行音声・字幕・台本は**上書きしない**。
 - ゲートウェイ `dashboard/plugin_api.py` が `/tts/providers`（GET/POST）`/tts/test` `/tts/voices` `/tts/preview`（既定 JSON、`?format=audio` で WAV バイナリ）を中継する。
 
@@ -383,12 +424,17 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 ### UI（デスクトップ）
 
 - 台本ヘッダーに **声チップ** `[🔊 声: Irodori-TTS / 落ち着いた低めの女性 ▾]`（未設定は `声: 未設定`、旧台本は `声: Qwen3-TTS（ローカル） / <meta.voice>`）→ クリックで **音声（TTS）ビュー**。
-- ビュー上部「**この台本で使う声**」: プロバイダ select → 種類別フォーム（Irodori: 声の指定＝登録済み声ID／文章で指定／参照音声＋話し方＋速度。Qwen: 話者名・読み上げ指示。OpenAI: 声ID・速度）→ `試聴` `この台本で使う`。
-  - `試聴`: 試聴を合成中… → 試聴を再生 → 再生中 [停止]。入力変更で古いテスト結果は「未確認」に戻る。`この台本で使う` は `meta.tts` を台本下書きに反映（台本への保存は通常の保存操作）。
-- 下部「**プロバイダを管理**」: 一覧（✓ 使用中・有効/無効・ローカル・未設定・接続OK/接続エラー/今後対応予定のドット＋文言）→ `＋ 音声プロバイダを追加`（テンプレート選択）→ 詳細フォーム（表示名 / ベースURL / モデル / 認証用環境変数名 / 有効スイッチ / `接続テスト` `試聴` `設定を保存`）。
-  - **保存と適用は別操作**: `設定を保存` は `tts.json` のプロバイダ設定、`この台本で使う` は台本の `meta.tts`。`接続テスト` と `試聴` は**保存前の入力のまま**実行できる。
-  - フルページは幅 **760px 以上で一覧 240px ＋ 詳細の 2 カラム**、未満は 1 カラム。狭幅（ペイン ~300px）はモーダルを重ねず「この台本で使う声 → プロバイダ一覧 → 詳細」を 1 カラムで切替（未保存入力がある時だけ戻るで確認）。
-- キーボードのみで一覧→詳細→接続テスト/試聴→適用が可能（ネイティブの button/input と `title`/`aria-label`）。
+  ビューは動画の上に全面オーバーレイするため、背景は半透明の `--ui-bg-primary` ではなく不透明な `--ce-surface`
+  （`--ui-chat-bubble-opaque-background` / `--dt-card` / `--background`）を使い、入力欄・セレクト・ボタン（`ce-tts-primary` はアクセント色＋濃色文字）も
+  自前 CSS で可視色を担保する。狭幅 300px でも 1 カラム・横スクロールなし（`ui_browser_probe` でフルページ／300px・ライト/ダークの計算値と可読コントラスト、キーボード完走を検証）。
+- ビュー上部「**この台本で使う声**」: プロバイダ select（**有効かつ保存済みのプロバイダだけ新規選択可**。既存台本が無効/未設定プロバイダを指す場合は現在値として残し、修復案内と詳細への導線を出す）→ 種類別フォーム（Irodori: 声の指定＝登録済み声ID／文章で指定／参照音声は**択一**で、参照時はパス欄のみ＋話し方＋速度。Qwen: 話者名・読み上げ指示。OpenAI: 声ID・`supports_speed` が true の時だけ速度）→ `試聴` `この台本で使う`。
+  - `試聴`: 試聴を合成中… → 試聴を再生 → 再生中 [停止]。入力変更で古い結果は「未確認」に戻り、遅れて返った応答は現在の入力と一致しない限り採用しない。
+  - 適用状態は `未適用` / `適用済み（未保存）` / `適用済み（保存済み）` / エラー（`is-error`・`role=alert`）を別表示。`この台本で使う` は `meta.tts` を台本下書きに反映（台本への保存は通常の保存操作）。
+- 下部「**プロバイダを管理**」: 一覧（✓ 使用中・種類ラベル・有効/無効・ローカル・未設定・接続OK/接続エラー/今後対応予定。未テストは中立ドット＋未確認。テスト結果は**現在の保存済み設定のシグネチャと一致する時だけ**採用）→ `＋ 音声プロバイダを追加`（テンプレート選択）→ 詳細フォーム（表示名 / ベースURL / APIモデル名 / 認証用環境変数名 / 有効スイッチ / OpenAI は速度対応チェック / `接続テスト` `サンプル音声で試聴` `設定を保存`）。
+  - **保存と適用は別操作**: `設定を保存` は `tts.json` のプロバイダ設定、`この台本で使う` は台本の `meta.tts`。`接続テスト` と `試聴` は**保存前の入力のまま**実行できる。詳細の試聴は台本の声ではなく疎通確認用の**サンプル音声**（Irodori は固定キャプション、未取得の声IDを決め打ちしない）。API エラー時は `message` に加えてサーバーの `detail`（`error.message` 等）も `role=alert` の状態表示に含める（MeanFlow の `voice_caption` 400 など）。
+  - 保存直後の成功表示だけでは未保存扱いにしない。破棄確認は**初期値との差分がある時だけ**、幅切替・プロバイダ切替・テンプレート選択・閉じる経路すべてで出す。フォーカスは確認内へ移り Tab を循環させ、残す/破棄後に適切な要素へ戻す。
+  - フルページは幅 **760px 以上で一覧 240px ＋ 詳細の 2 カラム**、未満は 1 カラム。狭幅（ペイン ~300px）はモーダルを重ねず「この台本で使う声 → プロバイダ一覧 → 詳細」を 1 カラムで切替（未保存入力がある時だけ戻る/切替/閉じるで確認）。
+- **パネル実効幅**でレイアウトを決める（ウィンドウ幅の `@media` ではない）: 300px では入力・ボタンを縦積み（`.ce-tts.is-compact`）、長い URL・名前・エラーを折り返して横スクロールなし。ラベルは `label htmlFor`/`id`、Select は `aria-labelledby`、補足は `aria-describedby`。TTS はモーダル（`role=dialog`・`aria-modal`）で背景へ Tab が抜けず、開く/詳細へ/戻る/閉じる（Esc を含む。未保存があれば破棄確認）でフォーカス移動し、閉じると声チップへ戻る。キーボードだけで 声チップ→詳細→サンプル試聴→適用→戻る が完走可能。
 
 ### 環境変数（TTS 関連・任意）
 
@@ -402,8 +448,9 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 
 ### 未確認事項
 
-- **実 Irodori-TTS-Server / PDD 蒸留チェックポイントでの実合成は未検証**（モデルカード上、PDD チェックポイントは標準ランタイムに PDD 用処理が要る）。テストはローカルのダミー HTTP サーバー（qwen3tts 互換 `/v1/tts`・irodori/openai 互換 `/v1/audio/speech`）で検証しており、実サーバー固有のレスポンス差異・声一覧 API 形状は実機で確認が必要。
-- 実機 OMEN での音声試聴（`<audio>` の data URL 再生）・Irodori サーバーの実応答速度は未確認。
+- 実機検証した Irodori-TTS-Server v5-Small-MF では `POST /v1/audio/speech`（`voice:"none"`, `style_caption` あり）と Cutline `/api/tts/preview` が成功することを確認済み。`voice_caption` は MeanFlow 版では 400 になるため非 MF / PDD 版が必要。Cutline の自動テストはローカルのダミー HTTP サーバー（`/v1/audio/voices` の `data[]`、`/health`、`/v1/audio/speech` の MeanFlow 400 等）で検証しており、PDD 蒸留チェックポイントでの実合成は未確認。
+- 実機 Windows での音声試聴（`<audio>` の data URL 再生）・Irodori サーバーの実応答速度は未確認。
+- 実機 Windows の SSH 起動/停止コマンド（`start.ps1`/`stop.ps1`・タスクスケジューラ `IrodoriTTS`）は実機で確認済みだが、Cutline の自動テストはダミーコマンド（bash + ローカル HTTP スタブ）のみで検証している。実機 ssh 経由の自動起動・自動停止は未検証。
 
 ## 人と AI の同時編集（revision・楽観ロック・行ロック・履歴・外部変更の反映）
 

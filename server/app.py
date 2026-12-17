@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -137,7 +137,17 @@ def _atomic_write(path: Path, text: str) -> None:
         except OSError:
             pass
 
-app = FastAPI(title="Commentary Editor")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # TTS プロバイダの自動停止（アイドル 30 秒 tick）。デーモンスレッドで動く。
+    tts_registry.start_lifecycle_monitor(30.0)
+    try:
+        yield
+    finally:
+        tts_registry.stop_lifecycle_monitor()
+
+
+app = FastAPI(title="Commentary Editor", lifespan=_lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
 

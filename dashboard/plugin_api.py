@@ -294,12 +294,23 @@ def _upstream_error(status: int, detail: Any) -> JSONResponse:
     )
 
 
-async def _proxy_json(method: str, path: str, params: dict | None = None, body: dict | None = None) -> JSONResponse:
+def _tts_wait_timeout(body: dict | None) -> float:
+    """TTS の起動待ち（start_timeout + コマンド実行20秒 + 余裕）を待てる httpx timeout。"""
+    provider = body.get("provider") if isinstance(body, dict) and isinstance(body.get("provider"), dict) else {}
+    try:
+        start_t = float(provider.get("start_timeout_seconds", 300))
+    except (TypeError, ValueError):
+        start_t = 300.0
+    start_t = max(0.0, min(start_t, 600.0))
+    return max(float(TIMEOUT), start_t + 45.0)
+
+
+async def _proxy_json(method: str, path: str, params: dict | None = None, body: dict | None = None, *, timeout: float | None = None) -> JSONResponse:
     if (err := await _ready()) is not None:
         return err
     url = f"{EDITOR_BASE}{path}"
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=TIMEOUT if timeout is None else timeout) as client:
             resp = await client.request(method, url, params=params, json=body)
     except httpx.HTTPError as exc:
         return _down(exc)
@@ -505,7 +516,7 @@ async def tts_test(request: Request) -> JSONResponse:
         body = await request.json()
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=400, content={"error": "bad_request", "detail": str(exc)[:200]})
-    return await _proxy_json("POST", "/api/tts/test", body=body)
+    return await _proxy_json("POST", "/api/tts/test", body=body, timeout=_tts_wait_timeout(body))
 
 
 @router.get("/tts/voices")
@@ -535,7 +546,7 @@ async def tts_preview(request: Request, format: str = Query("json")) -> Any:
         if (err := await _ready()) is not None:
             return err
         try:
-            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=_tts_wait_timeout(body)) as client:
                 resp = await client.post(f"{EDITOR_BASE}/api/tts/preview", json=body)
         except httpx.HTTPError as exc:
             return _down(exc)
@@ -546,7 +557,7 @@ async def tts_preview(request: Request, format: str = Query("json")) -> Any:
                 payload = resp.text[:300]
             return _upstream_error(resp.status_code, payload)
         return Response(content=resp.content, media_type=resp.headers.get("content-type", "audio/wav"))
-    return await _proxy_json("POST", "/api/tts/preview", params={"format": "json"}, body=body)
+    return await _proxy_json("POST", "/api/tts/preview", params={"format": "json"}, body=body, timeout=_tts_wait_timeout(body))
 
 
 # ---------------------------------------------------------------- binary proxy

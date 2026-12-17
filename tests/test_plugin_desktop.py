@@ -78,7 +78,9 @@ def test_css_uses_theme_variables_only():
     css = _css(_src())
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b", css), "hex color in CSS"
     assert not re.search(r"\b(rgba?|hsla?|oklch)\(", css), "color function in CSS"
-    stripped = re.sub(r"var\(--[a-z0-9-]+(?:,[^)]+)?\)", "", css)
+    # 濃いスクリム・影のための color-mix(in srgb, black NN%, transparent) だけは黒の名前を許す
+    stripped = re.sub(r"color-mix\(in srgb, black \d+%, transparent\)", "", css)
+    stripped = re.sub(r"var\(--[a-z0-9-]+(?:,[^)]+)?\)", "", stripped)
     named = re.findall(
         r"(?<![-\w])(white|black|red|blue|green|gray|grey|yellow|orange|purple|pink|silver|navy|teal)(?![-\w])",
         stripped,
@@ -86,6 +88,16 @@ def test_css_uses_theme_variables_only():
     assert not named, named
     # テーマ変数を使っている
     assert "var(--ui-accent)" in css and "var(--ui-text-secondary)" in css
+    # ホストに存在しない --card / 半透明前提の --ui-bg-primary・--ui-chat-bubble-background を面に使わない
+    assert not re.search(r"var\(--card(?:\s*[,)])", css), "host has no --card token"
+    assert "--ui-bg-primary" not in css
+    assert "var(--ui-chat-bubble-background" not in css
+    for sel in (".ce-modal{", ".ce-picker-dialog{", ".ce-picker-dialog-body{", ".ce-tts-overlay{", ".ce-tts{"):
+        idx = css.find(sel)
+        assert idx >= 0, sel
+        rule = css[idx:css.find("}", idx)]
+        assert "var(--ui-bg-" not in rule, sel + " surface must not use translucent --ui-bg-*"
+    assert "var(--ui-chat-bubble-opaque-background" in css and "var(--dt-card" in css
 
 
 def test_no_hardcoded_colors_outside_css():
@@ -169,6 +181,20 @@ def test_plugin_id_matches_folder_and_manifest():
     src = _src()
     assert re.search(r"const ID = 'cutline'", src)
     assert PLUGIN.parent.parent.name == "cutline"
+
+
+def test_ui_browser_probe():
+    """Playwright Chromium で実 CSS の計算値・レイアウトを検証（モーダル不透明/スクリム、Dialog 2カラム、0件表示、狭幅 320px）。"""
+    node = NODE
+    if node is None:
+        pytest.skip("node が見つかりません")
+    probe = ROOT / "tests" / "helpers" / "ui_browser_probe.mjs"
+    r = subprocess.run([node, str(probe)], capture_output=True, text=True, timeout=240, cwd=str(ROOT))
+    assert r.returncode == 0, f"ui browser probe failed\nstdout={r.stdout[-3000:]}\nstderr={r.stderr[-2000:]}"
+    data = json.loads(r.stdout.strip().splitlines()[-1])
+    assert data.get("ok") is True, data
+    if not data.get("skipped"):
+        assert data.get("total", 0) >= 90 and data.get("passed") == data.get("total"), data
 
 
 def test_pure_functions_and_metadata_via_node_probe():
