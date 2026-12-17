@@ -115,7 +115,7 @@ async function main() {
     if (typeof desc !== 'string') {
       try { desc = JSON.stringify(desc) } catch (e) { desc = String(desc) }
     }
-    results.push([name, Boolean(ok), String(desc).slice(0, 400)])
+    results.push([name, Boolean(ok), String(desc).slice(0, 1400)])
   }
 
   const reactEntry = resolveFromPkg(reactDir).resolve('react')
@@ -152,6 +152,7 @@ export function usePortalShell() { return false }
 export function useValue(atom) { return atom && typeof atom.get === 'function' ? atom.get() : undefined }
 
 const queryCache = new Map()
+window.__ceClearQueryCache = () => { queryCache.clear() }
 export function useQuery(opts) {
   const key = JSON.stringify(opts.queryKey)
   const [state, setState] = React.useState(() => queryCache.get(key) || { data: undefined, error: undefined })
@@ -333,6 +334,9 @@ let currentDurations = [4]
 let currentLineAudio = [true]
 let currentLineState = 'ready'
 let browserSynthStatus = { running: false, queued: 0, done: 0, total: 0, currentIndex: null, errors: {}, startedAt: null, finishedAt: null, providerId: '' }
+let mirrorSaves = false
+let mirroredLines = null
+let lastSaveBody = null
 let projectFetchCount = 0
 let ttsProviders = [
   { id: 'irodori-openai', kind: 'irodori-openai', name: 'Irodori-TTS', base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', api_key_env: '', enabled: true, supports_speed: true, configured: true, coming_soon: false },
@@ -356,11 +360,25 @@ function applyBrowserRuntime(pid, patch) {
 const blankDoc = (scriptPath, projectDir) => {
   const src = media[0]
   const dur0 = Number(currentDurations[0]) > 0 ? Number(currentDurations[0]) : 4
+  const baseLines = Array.isArray(mirroredLines) && mirroredLines.length
+    ? mirroredLines.map((l) => ({ ...l }))
+    : [{ id: 'L0001', at: 0.2, text: 'テスト行', dur: dur0, locked: false }]
+  const outLines = baseLines.map((l, i) => {
+    const d = Number(currentDurations[i])
+    return {
+      id: l.id || ('L' + String(i + 1).padStart(4, '0')),
+      at: Number(l.at) || 0,
+      text: l.text || '',
+      dur: Number.isFinite(d) && d > 0 ? d : (Number(l.dur) > 0 ? Number(l.dur) : (i === 0 ? dur0 : 4)),
+      locked: Boolean(l.locked),
+      audio_state: currentLineState,
+    }
+  })
   return {
     script_path: scriptPath || scripts[0].path,
     project_dir: projectDir || '/data/projects/demo-render',
     revision: 1,
-    script: { meta: { audio: {} }, lines: [{ id: 'L0001', at: 0.2, text: 'テスト行', dur: dur0, locked: false, audio_state: currentLineState }] },
+    script: { meta: { audio: {} }, lines: outLines },
     durations: currentDurations.slice(),
     line_audio: currentLineAudio.slice(),
     peaks: [[0.2, 0.7, 0.3, 0.8, 0.1, 0.6, 0.4, 0.9]],
@@ -389,6 +407,8 @@ function fakeRest(pathname, opts) {
   if (p.startsWith('/audio_files')) return Promise.resolve({ files: [{ path: '/data/music/bgm.mp3', name: 'bgm.mp3' }] })
   if (p.startsWith('/save')) {
     const b = (opts && opts.body) || {}
+    lastSaveBody = b
+    if (mirrorSaves && Array.isArray(b.lines)) mirroredLines = b.lines.map((l) => ({ ...l }))
     return Promise.resolve({ ok: true, saved: b.script_path, lines: (b.lines || []).length, revision: 2, changed: 1, by: 'human', at: '2026-12-16T00:00:00Z' })
   }
   if (p.startsWith('/new_script')) {
@@ -488,6 +508,15 @@ window.__ceTestSetLineDurations = (arr) => {
   return currentDurations.slice()
 }
 window.__ceTestProjectFetchCount = () => projectFetchCount
+window.__ceTestSetMirror = (on) => {
+  mirrorSaves = Boolean(on)
+  if (!mirrorSaves) { mirroredLines = null; lastSaveBody = null }
+  return true
+}
+window.__ceTestLastSave = () => lastSaveBody ? {
+  lineCount: (lastSaveBody.lines || []).length,
+  lines: (lastSaveBody.lines || []).map((l) => ({ id: l.id, text: l.text, at: l.at, locked: l.locked })),
+} : null
 window.__ceTestSetSynth = (opts = {}) => {
   if (Array.isArray(opts.durations)) currentDurations = opts.durations.map(Number).filter((n) => Number.isFinite(n) && n > 0)
   if (Array.isArray(opts.lineAudio)) currentLineAudio = opts.lineAudio.map(Boolean)
@@ -508,6 +537,7 @@ window.__ceRemount = (opts = {}) => {
   fresh.style.overflow = 'hidden'
   fresh.style.border = '1px solid #333'
   if (old && old.parentNode) old.parentNode.replaceChild(fresh, old)
+  try { if (window.__ceClearQueryCache) window.__ceClearQueryCache() } catch (e) {}
   ceRoot = createRoot(fresh)
   ceRoot.render(page.render())
   window.__ceBooted = true
@@ -1802,6 +1832,18 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
         check('browser synth badge 300px: badge stays small and row text keeps readable width without x-scroll',
           b300.exists && b300.state === 'ready' && b300.rect && b300.rect.w <= 36 && b300.txtW >= 90 && b300.rowW <= b300.rootW + 1 && b300.workScrollW <= b300.workW + 1,
           b300)
+        const ins300 = await page.evaluate(() => {
+          const b = document.querySelector('.ce-linerow .ce-lins-insert')
+          if (!b) return null
+          const r = b.getBoundingClientRect()
+          const cs = getComputedStyle(b)
+          const row = b.closest('.ce-linerow')
+          return { w: r.width, h: r.height, opacity: Number(cs.opacity || 0), display: cs.display, text: b.textContent, title: b.title, aria: b.getAttribute('aria-label'), textW: row ? row.querySelector('.ce-ltxt').getBoundingClientRect().width : 0 }
+        })
+        check('browser insert 300px: row + button stays visible/tappable at right without crowding text',
+          Boolean(ins300) && ins300.w >= 20 && ins300.h >= 20 && ins300.opacity >= 0.5 && ins300.text === '＋'
+          && ins300.title === 'この行の下に挿入' && String(ins300.aria || '').includes('の下に挿入') && ins300.textW >= 90,
+          ins300)
         await page.evaluate(() => { const r = document.getElementById('ce-root'); if (r) { r.style.width = '1240px'; r.style.height = '800px' } })
         await page.waitForTimeout(360)
       }
@@ -2092,6 +2134,140 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
       && hB.id === 'h-b' && Math.abs(hB.size.w - 420) < 1 && Math.abs(hB.size.h - 180) < 1
       && hA2.id === 'h-a' && Math.abs(hA2.size.w - 200) < 1 && Math.abs(hA2.size.h - 100) < 1,
       { hA, hB, hA2 })
+
+    /* ---- 行の挿入/追加: ＋→選択・テキスト編集→保存→自動生成バッジ 未生成→生成中→生成済み・フッター ---- */
+    {
+      await page.evaluate(() => window.__ceTestSetMirror(true))
+      const tabListBtn = page.locator('.ce-tabs button', { hasText: '行一覧' })
+      await tabListBtn.first().click()
+      await page.waitForTimeout(180)
+      const rowInfo = await page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('.ce-linerow'))
+        const first = rows[0]
+        const ins = first ? first.querySelector('.ce-lins-insert') : null
+        const add = document.querySelector('.ce-addrow')
+        const r = ins ? ins.getBoundingClientRect() : null
+        const cs = ins ? getComputedStyle(ins) : null
+        return {
+          rows: rows.length,
+          insExists: Boolean(ins), insText: ins ? ins.textContent : '', insTitle: ins ? ins.title : '',
+          insAria: ins ? ins.getAttribute('aria-label') : '', insW: r ? r.width : 0, insH: r ? r.height : 0,
+          insOpacity: cs ? Number(cs.opacity || 0) : 0,
+          addExists: Boolean(add), addText: add ? add.textContent : '', addTitle: add ? add.title : '', addAria: add ? add.getAttribute('aria-label') : '',
+        }
+      })
+      check('browser insert: row has visible ＋ button (title/aria) and footer ＋ 行を追加 button',
+        rowInfo.rows >= 1 && rowInfo.insExists && rowInfo.insText === '＋' && rowInfo.insTitle === 'この行の下に挿入'
+        && String(rowInfo.insAria).includes('行1 の下に挿入') && rowInfo.insW >= 20 && rowInfo.insH >= 20 && rowInfo.insOpacity >= 0.5
+        && rowInfo.addExists && String(rowInfo.addText).includes('＋ 行を追加') && String(rowInfo.addTitle).includes('最終行')
+        && String(rowInfo.addAria).includes('行を追加'), rowInfo)
+      await page.locator('.ce-linerow .ce-lins-insert').first().click()
+      await page.waitForTimeout(220)
+      const afterIns = await page.evaluate(() => {
+        const ta = document.querySelector('.ce-tabpane textarea')
+        const active = document.activeElement
+        const selTab = Array.from(document.querySelectorAll('.ce-tabs button')).find((b) => b.textContent.includes('字幕'))
+        return {
+          subtitleOn: Boolean(selTab && selTab.getAttribute('aria-selected') === 'true'),
+          taExists: Boolean(ta), taValue: ta ? ta.value : '',
+          focused: Boolean(ta && active === ta),
+          selStart: ta ? ta.selectionStart : -1,
+          selEnd: ta ? ta.selectionEnd : -1,
+          clips: document.querySelectorAll('.ce-clip').length,
+          selClips: document.querySelectorAll('.ce-clip.is-sel').length,
+        }
+      })
+      check('browser insert: clicking ＋ inserts a row, selects it, switches to 字幕 and focuses/selects placeholder text',
+        afterIns.subtitleOn && afterIns.taExists && afterIns.taValue === '新しい行' && afterIns.focused
+        && afterIns.selStart === 0 && afterIns.selEnd === afterIns.taValue.length && afterIns.clips === rowInfo.rows + 1 && afterIns.selClips === 1,
+        afterIns)
+      await page.keyboard.type('追加した行')
+      await page.waitForTimeout(160)
+      check('browser insert: typing immediately replaces the selected placeholder text',
+        await page.evaluate(() => { const ta = document.querySelector('.ce-tabpane textarea'); return Boolean(ta && ta.value === '追加した行') }))
+      await tabListBtn.first().click()
+      await page.waitForTimeout(180)
+      const afterType = await page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('.ce-linerow'))
+        const sel = rows.findIndex((r) => r.classList.contains('is-sel'))
+        const b = sel >= 0 ? rows[sel].querySelector('.ce-laud') : null
+        return {
+          rows: rows.length, sel,
+          selText: sel >= 0 ? rows[sel].textContent : '',
+          badgeState: b ? (b.dataset.ceAudioState || '') : '',
+          badgeText: b ? b.textContent : '',
+        }
+      })
+      check('browser insert: inserted row appears selected in the list with a missing-audio badge before generation',
+        afterType.rows === rowInfo.rows + 1 && afterType.sel === 1 && afterType.selText.includes('追加した行')
+        && afterType.badgeState === 'missing' && afterType.badgeText.includes('未'), afterType)
+      await page.waitForFunction(() => {
+        const s = window.__ceTestLastSave()
+        return Boolean(s && s.lineCount >= 2)
+      }, null, { timeout: 6000 }).catch(() => {})
+      const saved = await page.evaluate(() => window.__ceTestLastSave())
+      const savedNew = saved && saved.lines ? saved.lines.find((l) => l.text === '追加した行') : null
+      check('browser insert: autosave sends inserted row with unique Lxxxx id, unlocked, at sorted after previous row',
+        Boolean(saved) && saved.lineCount === rowInfo.rows + 1 && Boolean(savedNew)
+        && /^L\d{4}$/.test(String(savedNew.id)) && savedNew.locked === false
+        && savedNew.at > 0.2 && saved.lines.every((l, i, a) => i === 0 || Number(l.at) >= Number(a[i - 1].at)),
+        saved)
+      // 保存後の自動生成ワーカー（モック）: 未生成→生成中→生成済み をポーリングでライブ更新
+      await page.evaluate(() => window.__ceTestSetSynth({
+        lineState: 'generating', lineAudio: [true, false],
+        status: { running: true, queued: 1, done: 0, total: 1, currentIndex: 1, errors: {}, startedAt: 555, providerId: 'irodori-openai' },
+      }))
+      await page.waitForFunction(() => {
+        const rows = Array.from(document.querySelectorAll('.ce-linerow'))
+        const b = rows[1] && rows[1].querySelector('.ce-laud')
+        const p = document.querySelector('.ce-synth-progress')
+        return Boolean(b && b.dataset.ceAudioState === 'generating' && p && p.textContent.includes('音声生成中 0/1'))
+      }, null, { timeout: 6000 }).catch(() => {})
+      const genNow = await page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('.ce-linerow'))
+        const b = rows[1] && rows[1].querySelector('.ce-laud')
+        return { state: b ? b.dataset.ceAudioState : '', text: b ? b.textContent : '', progress: (document.querySelector('.ce-synth-progress') || {}).textContent || '' }
+      })
+      check('browser insert: after save the new row transitions missing→generating with progress 音声生成中 0/1',
+        genNow.state === 'generating' && genNow.text === '…' && genNow.progress.includes('音声生成中 0/1'), genNow)
+      await page.evaluate(() => window.__ceTestSetSynth({
+        lineState: 'ready', lineAudio: [true, true], durations: [4, 4],
+        status: { running: false, queued: 0, done: 1, total: 1, currentIndex: null, errors: {}, startedAt: 555, providerId: 'irodori-openai' },
+      }))
+      await page.waitForFunction(() => {
+        const rows = Array.from(document.querySelectorAll('.ce-linerow'))
+        const b = rows[1] && rows[1].querySelector('.ce-laud')
+        return Boolean(b && b.dataset.ceAudioState === 'ready' && !document.querySelector('.ce-synth-progress'))
+      }, null, { timeout: 6000 }).catch(() => {})
+      const readyNow = await page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('.ce-linerow'))
+        const b = rows[1] && rows[1].querySelector('.ce-laud')
+        return { rows: rows.length, state: b ? b.dataset.ceAudioState : '', text: b ? b.textContent : '', aria: b ? b.getAttribute('aria-label') : '', rowText: rows[1] ? rows[1].textContent : '' }
+      })
+      check('browser insert: generation completion updates badge generating→♪ ready and keeps edited row text',
+        readyNow.rows === rowInfo.rows + 1 && readyNow.state === 'ready' && readyNow.text === '♪'
+        && readyNow.aria === '音声: 生成済み' && readyNow.rowText.includes('追加した行'), readyNow)
+      // フッターの「＋ 行を追加」は最終行の後ろに追加
+      await tabListBtn.first().click()
+      await page.waitForTimeout(120)
+      await page.locator('.ce-addrow').click()
+      await page.waitForTimeout(220)
+      const footAdd = await page.evaluate(() => {
+        const ta = document.querySelector('.ce-tabpane textarea')
+        const selTab = Array.from(document.querySelectorAll('.ce-tabs button')).find((b) => b.textContent.includes('字幕'))
+        return { subtitleOn: Boolean(selTab && selTab.getAttribute('aria-selected') === 'true'), taValue: ta ? ta.value : '', focused: Boolean(ta && document.activeElement === ta), clips: document.querySelectorAll('.ce-clip').length }
+      })
+      await tabListBtn.first().click()
+      await page.waitForTimeout(180)
+      const footRows = await page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('.ce-linerow'))
+        return { rows: rows.length, lastSel: rows.length > 0 && rows[rows.length - 1].classList.contains('is-sel'), lastText: rows.length > 0 ? rows[rows.length - 1].textContent : '' }
+      })
+      check('browser insert: footer ＋ 行を追加 appends after last row, selects it and focuses placeholder text',
+        footAdd.subtitleOn && footAdd.taValue === '新しい行' && footAdd.focused && footAdd.clips === rowInfo.rows + 2
+        && footRows.rows === rowInfo.rows + 2 && footRows.lastSel && footRows.lastText.includes('新しい行'), { footAdd, footRows })
+      await page.evaluate(() => window.__ceTestSetMirror(false))
+    }
 
     await page.screenshot({ path: path.join(tmp, 'ui.png'), fullPage: false }).catch(() => {})
     if (pageErrors.length) check('browser: no uncaught page errors', false, pageErrors.slice(0, 3).join(' | '))

@@ -150,6 +150,8 @@ class SynthManager:
             for i, line in enumerate(lines):
                 if i < 0 or i > 20000:
                     continue
+                if not str((line or {}).get("text") or "").strip():
+                    continue  # 空テキストの行は合成しない（新規行の仮テキスト等は対象）
                 name = lac.line_wav_name(cfg, line, i, speaker=speaker, instruct=instruct)
                 target = lines_dir / name
                 if target.is_file() and not force:

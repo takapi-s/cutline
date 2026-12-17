@@ -1088,6 +1088,37 @@ if (FAKE.length === 2 && FAKE[0] > 0) {
   await pointer(qa('.ce-clip')[0], 'pointerdown')
   await pointer(qa('.ce-clip')[0], 'pointerup')
   assert.ok(textIn(rootEl).includes('行 1'), 'selection works in narrow layout')
+  // 狭幅でも行挿入ボタンが常時押せる（＋ / aria / title）・フッターの行追加ボタン
+  await click(buttonIn(rootEl, '行一覧'))
+  await flush(30)
+  const nInsert = rootEl.querySelector('.ce-linerow .ce-lins-insert')
+  assert.ok(nInsert, 'narrow: row insert button exists')
+  assert.equal(nInsert.textContent, '＋')
+  assert.equal(nInsert.getAttribute('title'), 'この行の下に挿入')
+  assert.ok(String(nInsert.getAttribute('aria-label') || '').includes('行1 の下に挿入'))
+  const nAdd = rootEl.querySelector('.ce-addrow')
+  assert.ok(nAdd && nAdd.textContent.includes('＋ 行を追加'), 'narrow: footer add row button exists')
+  const nRowsBefore = rootEl.querySelectorAll('.ce-clip').length
+  await click(nInsert)
+  await flush(80)
+  assert.equal(rootEl.querySelectorAll('.ce-clip').length, nRowsBefore + 1, 'narrow: insert adds a line')
+  const nTa = rootEl.querySelector('.ce-tabpane textarea')
+  assert.ok(nTa && nTa.value === '新しい行', 'narrow: new line text field is focused/visible with placeholder text')
+  assert.equal(win.document.activeElement, nTa, 'narrow: inserted line textarea is focused')
+  assert.equal(nTa.selectionStart, 0)
+  assert.equal(nTa.selectionEnd, nTa.value.length)
+  await click(buttonIn(rootEl, '行一覧'))
+  await flush(30)
+  assert.equal(rootEl.querySelectorAll('.ce-linerow').length, nRowsBefore + 1, 'narrow: new row appears in list')
+  const narrowCss = document.head.querySelector('style').textContent
+  assert.ok(narrowCss.includes('.ce-linerow .ce-lins-insert{flex:none;'), 'narrow: insert button has fixed-width flex CSS')
+  assert.ok(narrowCss.includes('.ce-linerow:hover .ce-lins-insert,.ce-linerow.is-sel .ce-lins-insert,.ce-linerow:focus-within .ce-lins-insert{opacity:1}'), 'narrow: insert button visible on hover/selected/focus')
+  // 挿入した行を Ctrl+Z で戻し、既存のクリップ数検証（2行）を維持する
+  await act(async () => {
+    win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  await flush(60)
+  assert.equal(rootEl.querySelectorAll('.ce-clip').length, nRowsBefore, 'narrow: Ctrl+Z restores the original row count')
   console.error = origError
   const badN = errors.filter((e) => !/not wrapped in act|Warning: An update to|Not implemented: HTMLMediaElement/.test(e))
   if (badN.length) {
@@ -2689,6 +2720,115 @@ async function waitLoaded() {
   assert.equal(cssText.includes('.ce-tts-overlay{position:absolute;inset:0;z-index:44;display:flex;min-height:0;min-width:0;background:var(--ui-bg-primary)'), false, 'TTS overlay must not use the semi-transparent --ui-bg-primary')
   assert.ok(cssText.includes('.ce-tts-grid.is-wide{display:grid;grid-template-columns:240px minmax(0,1fr)'), 'wide 240px + detail grid CSS')
   assert.ok(cssText.includes('.ce-tts-input,.ce-tts .stub-input,.ce-tts-sel{width:100%;min-width:0;max-width:100%'), 'inputs max-width 100% CSS')
+}
+
+/* ---- 行の挿入/追加 UI（行一覧の＋・フッターの＋行を追加・字幕タブの＋下に行を挿入） ---- */
+{
+  await click(buttonIn(rootEl, '行一覧'))
+  await flush(40)
+  const insSearch = rootEl.querySelector('input.ce-search')
+  if (insSearch && insSearch.value) { await setInput(insSearch, ''); await flush(30) }
+  const insBefore = rootEl.querySelectorAll('.ce-linerow').length
+  assert.ok(insBefore >= 2, 'insert test starts with rows: ' + insBefore)
+  const row0el = rootEl.querySelectorAll('.ce-linerow')[0]
+  const insBtn = row0el.querySelector('.ce-lins-insert')
+  assert.ok(insBtn, 'row insert button exists')
+  assert.equal(insBtn.textContent, '＋')
+  assert.equal(insBtn.getAttribute('title'), 'この行の下に挿入')
+  assert.equal(insBtn.getAttribute('aria-label'), '行1 の下に挿入')
+  assert.ok(insBtn.getAttribute('data-ce-insert-after') !== null, 'insert button carries row index')
+  const rowAtBefore = parseFloat(String(row0el.querySelector('.ce-lat').textContent || '0'))
+  const addBtn = rootEl.querySelector('.ce-addrow')
+  assert.ok(addBtn && addBtn.textContent.includes('＋ 行を追加'), 'footer add row button exists')
+  await click(insBtn)
+  await flush(90)
+  assert.equal(rootEl.querySelectorAll('.ce-clip').length, insBefore + 1, 'row insert adds one line')
+  assert.equal(rootEl.querySelectorAll('.ce-clip.is-sel').length, 1, 'inserted clip is selected')
+  const insTa = rootEl.querySelector('.ce-tabpane textarea')
+  assert.ok(insTa, 'subtitle tab textarea is visible right after insert')
+  assert.equal(insTa.value, '新しい行')
+  assert.equal(win.document.activeElement, insTa, 'inserted line textarea receives focus')
+  assert.equal(insTa.selectionStart, 0, 'textarea select-all start')
+  assert.equal(insTa.selectionEnd, insTa.value.length, 'textarea select-all end')
+  // そのまま打てば置き換わる（選択状態で setInput 相当）
+  await setTextarea(insTa, '挿入した行')
+  await flush(30)
+  assert.ok(textIn(rootEl).includes('未保存'), 'inserted/edited line marks doc dirty')
+  await click(buttonIn(rootEl, '行一覧'))
+  await flush(40)
+  const insRows = rootEl.querySelectorAll('.ce-linerow')
+  assert.equal(insRows.length, insBefore + 1, 'inserted row appears in the line list')
+  const selI = Array.from(insRows).findIndex((r) => r.classList.contains('is-sel'))
+  assert.ok(selI >= 0, 'inserted row is selected in the list')
+  assert.ok(insRows[selI].textContent.includes('挿入した行'), 'inserted row shows edited text')
+  assert.ok(insRows[selI].querySelector('.ce-laud.is-missing'), 'inserted row shows missing audio badge')
+  const savesBefore = savedPayloads.length
+  await flush(1450)
+  assert.equal(savedPayloads.length, savesBefore + 1, 'inserted line autosaves through existing /save path')
+  const insPl = savedPayloads[savedPayloads.length - 1]
+  assert.equal(insPl.lines.length, insBefore + 1, 'saved payload includes inserted line')
+  const newL = insPl.lines.find((l) => l.text === '挿入した行')
+  assert.ok(newL, 'saved inserted line present')
+  assert.ok(/^L\d{4}$/.test(String(newL.id || '')), 'inserted line got unique Lxxxx id: ' + newL.id)
+  assert.equal(newL.locked, false, 'inserted line is unlocked')
+  assert.ok(Number(newL.at) > rowAtBefore, 'inserted at is after the selected row: ' + newL.at + ' > ' + rowAtBefore)
+  for (let i = 1; i < insPl.lines.length; i++) {
+    assert.ok(Number(insPl.lines[i].at || 0) >= Number(insPl.lines[i - 1].at || 0), 'saved lines stay sorted by at')
+  }
+  // Undo: テキスト編集と挿入を戻す（Ctrl+Z を doc が元に戻るまで）
+  for (let k = 0; k < 3 && rootEl.querySelectorAll('.ce-clip').length !== insBefore; k++) {
+    await act(async () => {
+      win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true }))
+    })
+    await flush(40)
+  }
+  assert.equal(rootEl.querySelectorAll('.ce-clip').length, insBefore, 'Ctrl+Z undoes insertion back to original line count')
+  assert.equal(rootEl.querySelectorAll('.ce-linerow').length, insBefore, 'row list count restored after undo')
+  await flush(1300)
+  const undoPl = savedPayloads[savedPayloads.length - 1]
+  assert.equal(undoPl.lines.length, insBefore, 'undo is persisted via autosave')
+  assert.equal(undoPl.lines.some((l) => String(l.id) === String(newL.id)), false, 'undo removed the inserted line on server too')
+
+  // フッターの「＋ 行を追加」は最終行の後ろに追加（0件でも可）し、Ctrl+Z 1回で戻る
+  await click(buttonIn(rootEl, '行一覧'))
+  await flush(30)
+  await click(rootEl.querySelector('.ce-addrow'))
+  await flush(90)
+  assert.equal(rootEl.querySelectorAll('.ce-clip').length, insBefore + 1, 'footer add appends one line')
+  const addTa = rootEl.querySelector('.ce-tabpane textarea')
+  assert.ok(addTa && addTa.value === '新しい行', 'footer add focuses placeholder text')
+  await click(buttonIn(rootEl, '行一覧'))
+  await flush(40)
+  const addRows = rootEl.querySelectorAll('.ce-linerow')
+  assert.ok(addRows.length === insBefore + 1 && addRows[addRows.length - 1].classList.contains('is-sel'), 'appended footer row is selected (last)')
+  await act(async () => {
+    win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  await flush(60)
+  assert.equal(rootEl.querySelectorAll('.ce-clip').length, insBefore, 'Ctrl+Z after footer add removes it in one step')
+  await flush(1300)
+
+  // 字幕タブの「＋ 下に行を挿入」ボタン（選択行の下）
+  assert.ok(rootEl.querySelector('.ce-linerow'), 'rows present before choosing a selected row')
+  await click(rootEl.querySelector('.ce-linerow'))
+  await flush(30)
+  await click(buttonIn(rootEl, '字幕'))
+  await flush(30)
+  const subInsBtn = rootEl.querySelector('.ce-ins-sub')
+  assert.ok(subInsBtn && String(subInsBtn.textContent || '').includes('＋ 下に行を挿入'), 'subtitle tab has insert-below button')
+  assert.equal(subInsBtn.getAttribute('title'), '選択行の下に新しい行を挿入')
+  assert.equal(subInsBtn.getAttribute('aria-label'), '選択行の下に行を挿入')
+  await click(subInsBtn)
+  await flush(90)
+  assert.equal(rootEl.querySelectorAll('.ce-clip').length, insBefore + 1, 'subtitle insert button adds one line')
+  const subTa = rootEl.querySelector('.ce-tabpane textarea')
+  assert.ok(subTa && subTa.value === '新しい行' && win.document.activeElement === subTa, 'subtitle insert focuses the new text field')
+  await act(async () => {
+    win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  await flush(60)
+  assert.equal(rootEl.querySelectorAll('.ce-clip').length, insBefore, 'Ctrl+Z removes subtitle-inserted row')
+  await flush(1300)
 }
 
 const finalClips = clipEls().length

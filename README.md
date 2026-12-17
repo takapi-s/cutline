@@ -325,7 +325,7 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
 
 ### 実ブラウザでの UI 回帰検証
 
-`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、144 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
+`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、153 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
 `DialogContent` 相当の shell/body 構造・半透明 `--ui-bg-*` を再現した環境で、計算後の CSS 値とレイアウトを検証する
 （`pytest tests/test_plugin_desktop.py::test_ui_browser_probe` から実行）。確認項目: 新規台本モーダルのカード不透明
 （背景 alpha=1）・濃いスクリム（alpha>=0.4）・コントラスト・入力欄高さ・Esc・フォーカス、Dialog の 2 カラム
@@ -419,6 +419,13 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 - `GET /api/tts/voices?providerId=...`（対応プロバイダのみ。Irodori は実サーバの `GET /v1/audio/voices` を読み、`{"object":"list","data":[{id,...}]}` の `data[]` から `id` と任意の表示名を拾う。`id:"none"` は「指定なし（none）」と表示し選択肢に含める。旧 `/v1/voices` はフォールバックしない。`base_url`/`model`/`api_key_env` のクエリ上書きで未保存設定も可）→ `{ok, supported, voices:[{id,name}], ...}`
 - `POST /api/tts/preview` body `{provider:{...}, tts:{...}}`（**未保存の入力でも可**）→ 短い固定例文（台本文は送らない）を合成。既定は WAV バイナリ（`audio/wav`）、`?format=json` は `{ok, mime, audio_base64, bytes}`、失敗時は `{ok:false,state,message}`（JSON 中継は 200 で返す）。既存の行音声・字幕・台本は**上書きしない**。
 - ゲートウェイ `dashboard/plugin_api.py` が `/tts/providers`（GET/POST）`/tts/test` `/tts/voices` `/tts/preview`（既定 JSON、`?format=audio` で WAV バイナリ）を中継する。
+
+### 行の挿入 / 追加（行一覧・字幕タブ）
+- 行一覧の各行右端（音声バッジの左）に `＋` ボタン（`title="この行の下に挿入"`、`aria-label="行N の下に挿入"`、`data-ce-insert-after`）。クリックでその行の直後に新しい行を挿入（ロック中の行の下にも可、新行は unlocked）。
+- 行一覧のフッターに「＋ 行を追加」（`data-ce-add-row`、最終行の後ろに追加。行0件のときは `at=0`）。字幕タブの操作行下に「＋ 下に行を挿入」（選択行の下、`data-ce-insert-sub`）。
+- 新行の初期値: `text="新しい行"`、`id=Lxxxx`（既存の最大番号+1）、`at` は現在行の終わり（`/api/project durations` → 行.dur → 文字数推定）〜次の行の `at` の中点を 0.1s 丸め。余白が 0.6s 未満なら `row.at + 0.1` を下限に `次の行の at - 0.1` へ clamp。最終行の後ろは `row.at + dur + 1.0`。動画長で clamp。挿入後の行順は `at` 昇順（同値は ID 順）。
+- 挿入は共有ドキュメントストアの `mutate` に乗せて既存 autosave（`/api/save`）で保存する（未保存編集があっても同一 doc として保存され、base_revision 競合は既存のバナー/マージ/再読込の流れに乗る）。`Ctrl+Z`（`future` 含む Redo）で挿入前に戻れ、Undo 後の状態も autosave される。
+- 挿入後は新行を選択して行一覧/タイムラインをスクロールし、字幕タブへ切り替えてテキスト欄をフォーカス＋全選択（そのまま入力すると仮テキストを置換）。新行は未生成バッジ `♩未` で表示され、保存後は `CUTLINE_AUTO_SYNTH` の自動生成ワーカーが走って `…` → `♪` にライブ更新される。空テキストの行はワーカーが合成をスキップする。
 
 ### 行音声の自動生成（`server/synth_worker.py`・`/api/synth_*`）
 

@@ -205,6 +205,19 @@ body.ce-split-dragging{user-select:none!important}
 .ce-linerow .ce-lat:hover{text-decoration:underline;color:var(--ui-text-primary);background:var(--ui-row-hover-background)}
 .ce-linerow .ce-lat:focus-visible{outline:1px solid var(--ui-accent);outline-offset:1px}
 .ce-linerow .ce-ltxt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ce-linerow .ce-lins-insert{flex:none;align-self:center;appearance:none;-webkit-appearance:none;border:0;background:transparent;color:var(--ui-text-secondary);width:22px;height:22px;padding:0;border-radius:4px;font:inherit;font-size:14px;line-height:20px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;opacity:.7}
+.ce-linerow:hover .ce-lins-insert,.ce-linerow.is-sel .ce-lins-insert,.ce-linerow:focus-within .ce-lins-insert{opacity:1}
+.ce-linerow .ce-lins-insert:hover{color:var(--ui-accent);background:var(--ui-row-hover-background)}
+.ce-linerow.is-sel .ce-lins-insert{color:var(--ui-accent)}
+.ce-linerow .ce-lins-insert:focus-visible{outline:1px solid var(--ui-accent);outline-offset:1px}
+.ce-listfoot{flex:none;display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-top:6px;min-width:0}
+.ce-listfoot-note{font-size:10px;color:var(--ui-text-quaternary);margin-right:auto;white-space:nowrap}
+.ce-addrow{appearance:none;-webkit-appearance:none;border:1px solid var(--ui-stroke-secondary);background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:11px;line-height:1.2;padding:4px 8px;border-radius:5px;cursor:pointer;white-space:nowrap;flex:none}
+.ce-addrow:hover:not(:disabled){color:var(--ui-accent);border-color:var(--ui-accent)}
+.ce-addrow:disabled{opacity:.45;cursor:default}
+.ce-addrow:focus-visible{outline:1px solid var(--ui-accent);outline-offset:1px}
+.ce-insrow{display:flex;margin-top:6px}
+.ce-insrow>button{flex:1 1 auto}
 .ce-hsplit{flex:none;height:8px;cursor:row-resize;position:relative;touch-action:none}
 .ce-hsplit::after{content:'';position:absolute;left:50%;top:3px;height:2px;width:44px;margin-left:-22px;border-radius:2px;background:var(--ui-stroke-secondary)}
 .ce-hsplit:hover::after{background:var(--ui-accent)}
@@ -649,6 +662,70 @@ function lineSyncDuration(line, index, durations) {
   const text = String((line && line.text) || '')
   const chars = Array.from(text).length
   return Math.max(0.8, chars * 0.347)
+}
+
+/* 新規行の挿入位置（現在行の終わり〜次の行の at の中点／余白なしは直前へ clamp／最終行の後ろは +1.0s）。
+   0.1s 丸め、動画長で clamp。lines が空なら at=0。 */
+function insertAfterAt(lines, index, durations, videoDuration) {
+  const list = Array.isArray(lines) ? lines : []
+  if (!list.length) return 0
+  const round1 = (v) => Math.round((Number(v) || 0) * 10) / 10
+  let idx = Number(index)
+  if (!Number.isFinite(idx)) idx = list.length - 1
+  idx = Math.max(0, Math.min(list.length - 1, Math.floor(idx)))
+  const row = list[idx] || {}
+  const rowAt = Number(row.at) || 0
+  const dur = Number(lineSyncDuration(row, idx, Array.isArray(durations) ? durations : [])) || 0
+  const next = list[idx + 1] || null
+  let at
+  if (next) {
+    const nextAt = Number(next.at) || 0
+    const end = rowAt + dur
+    const mid = (end + nextAt) / 2
+    if (nextAt - end >= 0.6) {
+      at = mid
+    } else {
+      const lo = rowAt + 0.1
+      const hi = Math.max(lo, nextAt - 0.1)
+      at = Math.min(hi, Math.max(lo, mid))
+    }
+  } else {
+    at = rowAt + dur + 1.0
+  }
+  at = round1(at)
+  const maxDur = Number(videoDuration)
+  if (Number.isFinite(maxDur) && maxDur > 0) at = Math.min(maxDur, at)
+  return Math.max(0, round1(at))
+}
+
+function nextLineId(lines) {
+  const used = new Set((Array.isArray(lines) ? lines : []).map((l) => String((l && l.id) || '')))
+  let n = 1
+  used.forEach((id) => {
+    const m = /^L(\d+)$/.exec(id)
+    if (m) n = Math.max(n, Number(m[1]) + 1)
+  })
+  let id = 'L' + String(n).padStart(4, '0')
+  while (used.has(id)) {
+    n += 1
+    id = 'L' + String(n).padStart(4, '0')
+  }
+  return id
+}
+
+function sortInsertedLines(lines, added) {
+  return (Array.isArray(lines) ? lines : [])
+    .concat(Array.isArray(added) ? added : [added])
+    .map((line, i) => ({ line, i }))
+    .sort((a, b) => {
+      const da = Number(a.line && a.line.at) || 0
+      const db = Number(b.line && b.line.at) || 0
+      if (da !== db) return da - db
+      const ia = String((a.line && a.line.id) || '')
+      const ib = String((b.line && b.line.id) || '')
+      return ia.localeCompare(ib) || a.i - b.i
+    })
+    .map((x) => x.line)
 }
 
 /** t が行 i の区間 [at, at+dur) に入る最初の行 index。無ければ -1。 */
@@ -1472,6 +1549,9 @@ export const __internals = {
   activeIndexAt,
   lineSyncDuration,
   lineSyncIndexAt,
+  insertAfterAt,
+  nextLineId,
+  sortInsertedLines,
   formatRulerLabel,
   formatTime,
   fitBox,
@@ -4369,6 +4449,8 @@ function EditorPage({ ctx }) {
   const [dragInfo, setDragInfo] = useState(null)
   const [statusMsg, setStatusMsg] = useState('読み込み待ち')
   const [synthLive, setSynthLive] = useState(null)
+  const [focusNewLineNonce, setFocusNewLineNonce] = useState(0)
+  const focusNewLineTargetRef = useRef('')
   const synthPrevRef = useRef({ running: false, done: 0, total: 0, currentIndex: null, startedAt: null })
   const forceReloadRef = useRef(false)
 
@@ -4849,6 +4931,59 @@ function EditorPage({ ctx }) {
     }
   }, [pollKey])
 
+  /* ---------- 挿入した新行: 行一覧/タイムラインをスクロールし、字幕タブのテキスト欄をフォーカス＋全選択 ---------- */
+  useEffect(() => {
+    if (!focusNewLineNonce) return
+    const targetId = focusNewLineTargetRef.current
+    if (!targetId) return
+    if (tab !== 'sub') return
+    const cur = sharedDocStore.get()
+    const d0 = cur.doc || docRef.current
+    if (!d0) return
+    const idx = (d0.lines || []).findIndex((l) => String((l && l.id) || '') === String(targetId))
+    if (idx < 0) return
+    focusNewLineTargetRef.current = ''
+    const root = rootRef.current
+    if (root) {
+      const rows = root.querySelectorAll ? root.querySelectorAll('.ce-linerow') : []
+      const row = rows && rows[idx]
+      if (row) {
+        try {
+          if (typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' })
+          else if (row.parentElement && typeof row.parentElement.scrollTop === 'number' && typeof row.offsetTop === 'number') {
+            const list = row.parentElement
+            const top = row.offsetTop
+            const bottom = top + (row.offsetHeight || 0)
+            if (top < list.scrollTop) list.scrollTop = Math.max(0, top - 8)
+            else if (bottom > list.scrollTop + (list.clientHeight || 0)) list.scrollTop = Math.max(0, bottom - (list.clientHeight || 0) + 8)
+          }
+        } catch (e) {
+          /* noop */
+        }
+      }
+      const tl = tlScrollRef.current
+      const tlContent = tlContentRef.current
+      const clips = tlContent && tlContent.querySelectorAll ? tlContent.querySelectorAll('.ce-clip') : []
+      const clip = clips && clips[idx]
+      if (tl && clip) {
+        const left = Number(clip.offsetLeft) || 0
+        const w = Number(clip.offsetWidth) || 0
+        const viewW = Number(tl.clientWidth) || 0
+        if (left < tl.scrollLeft) tl.scrollLeft = Math.max(0, left - 12)
+        else if (viewW > 0 && left + w > tl.scrollLeft + viewW) tl.scrollLeft = Math.max(0, left - viewW / 2 + w / 2)
+      }
+      const ta = root.querySelector ? root.querySelector('.ce-tabpane textarea') : null
+      if (ta && typeof ta.focus === 'function') {
+        try {
+          ta.focus()
+          if (typeof ta.select === 'function') ta.select()
+        } catch (e) {
+          /* noop */
+        }
+      }
+    }
+  }, [focusNewLineNonce, tab, selected])
+
   /* ---------- 変更履歴（履歴タブが開いているときだけ取得。保存で revision が進むと取り直す） ---------- */
   const historyQ = useQuery({
     queryKey: ['ce', 'history', st.docKey, st.revision, tab === 'hist' ? 1 : 0],
@@ -4925,6 +5060,35 @@ function EditorPage({ ctx }) {
 
   function redo() {
     if (sharedDocStore.redo()) scheduleAutosave()
+  }
+
+  function insertLineAfter(index) {
+    const d = sharedDocStore.get().doc || docRef.current
+    if (!d) return
+    const curLines = Array.isArray(d.lines) ? d.lines : []
+    const rowIdx = index === null || index === undefined
+      ? (curLines.length ? curLines.length - 1 : -1)
+      : Math.max(0, Math.min(curLines.length - 1, Number(index)))
+    const durations = (projectQ.data && Array.isArray(projectQ.data.durations))
+      ? projectQ.data.durations
+      : (Array.isArray(syncDurationsRef.current) ? syncDurationsRef.current : [])
+    const at = insertAfterAt(curLines, rowIdx, durations, d.video && d.video.duration)
+    const id = nextLineId(curLines)
+    const newLine = { id, at, text: '新しい行', locked: false }
+    let newIndex = -1
+    mutate((prev) => {
+      const lines = Array.isArray(prev.lines) ? prev.lines : []
+      if (lines.some((l) => String((l && l.id) || '') === id)) return prev
+      const next = sortInsertedLines(lines, newLine)
+      newIndex = next.findIndex((l) => String((l && l.id) || '') === id)
+      return { ...prev, lines: next }
+    })
+    if (newIndex < 0) return
+    setTab('sub')
+    setSelected(newIndex)
+    setOverrideIdx(newIndex)
+    focusNewLineTargetRef.current = id
+    setFocusNewLineNonce((n) => n + 1)
   }
 
   function updateLine(index, patch) {
@@ -6069,7 +6233,7 @@ function EditorPage({ ctx }) {
     const ready = lineAudioReadyAt(i)
     if (ready === true) return 'ready'
     if (ready === false) return 'missing'
-    return null
+    return doc ? 'missing' : null
   }
   const missingAudioCount = doc && Array.isArray(projectLineAudio)
     ? doc.lines.reduce((n, _l, i) => n + (lineAudioStateAt(i) === 'missing' ? 1 : 0), 0)
@@ -6183,6 +6347,18 @@ function EditorPage({ ctx }) {
             children: Number(line.at || 0).toFixed(2) + 's',
           }, 'a'),
           jsx('span', { className: 'ce-ltxt', children: line.text }, 't'),
+          jsx('button', {
+            type: 'button',
+            className: 'ce-lins-insert',
+            title: 'この行の下に挿入',
+            'aria-label': `行${i + 1} の下に挿入`,
+            'data-ce-insert-after': i,
+            onClick: (e) => {
+              e.stopPropagation()
+              insertLineAfter(i)
+            },
+            children: '＋',
+          }, 'ins'),
           audioState === null
             ? null
             : jsx('span', {
@@ -6802,6 +6978,28 @@ function EditorPage({ ctx }) {
       },
       'actions'
     ),
+    jsx(
+      'div',
+      {
+        className: 'ce-insrow',
+        children: jsx(
+          Button,
+          {
+            variant: 'secondary',
+            size: 'xs',
+            className: 'ce-ins-sub',
+            disabled: !selLine,
+            title: '選択行の下に新しい行を挿入',
+            'aria-label': '選択行の下に行を挿入',
+            'data-ce-insert-sub': '1',
+            onClick: () => insertLineAfter(selected),
+            children: '＋ 下に行を挿入',
+          },
+          'insert'
+        ),
+      },
+      'insrow'
+    ),
   ]
 
   const audioChildren = [
@@ -7379,6 +7577,22 @@ function EditorPage({ ctx }) {
                                             onChange: (e) => setSearch(e.target.value),
                                           }, 'q'),
                                           jsx('div', { className: 'ce-linelist', children: filteredRows }, 'list'),
+                                          jsxs('div', {
+                                            className: 'ce-listfoot',
+                                            children: [
+                                              jsx('span', { className: 'ce-listfoot-note', children: `${lines.length}行` }, 'n'),
+                                              jsx('button', {
+                                                type: 'button',
+                                                className: 'ce-addrow',
+                                                disabled: !doc,
+                                                title: '最終行の後ろに行を追加',
+                                                'aria-label': '行を追加（最終行の後ろ）',
+                                                'data-ce-add-row': '1',
+                                                onClick: () => insertLineAfter(null),
+                                                children: '＋ 行を追加',
+                                              }, 'add'),
+                                            ],
+                                          }, 'foot'),
                                         ],
                                       },
                                       'pane-list'

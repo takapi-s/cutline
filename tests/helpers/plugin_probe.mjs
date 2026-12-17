@@ -134,6 +134,27 @@ assert.equal(T.lineSyncDuration({ at: 0, dur: 4.16 }, 0, []), 4.16, 'falls back 
 assert.equal(T.lineSyncDuration({ at: 9, text: '行2です' }, 1, [4.16, 3.12]), 3.12, 'falls back to /api/project durations')
 assert.ok(Math.abs(T.lineSyncDuration({ at: 0, text: 'あいうえお' }, 0, []) - 1.735) < 1e-6, 'text length fallback 0.347s/char')
 assert.equal(T.lineSyncDuration({ at: 0, text: '' }, 0, []), 0.8, 'minimum 0.8s fallback')
+assert.equal(T.insertAfterAt([], 0, [], 10), 0, 'insert at for empty doc is 0')
+assert.equal(T.insertAfterAt([{ id: 'L0001', at: 0, text: 'a' }], 0, [2], 10), 3, 'last row: at + dur + 1.0s')
+assert.equal(T.insertAfterAt([{ id: 'L0001', at: 0, text: 'a' }], 0, [2], 2.5), 2.5, 'clamped to video duration')
+assert.equal(T.insertAfterAt([{ id: 'L0001', at: 0, text: 'a' }, { id: 'L0002', at: 5, text: 'b' }], 0, [2, 1], 10), 3.5, 'middle row: midpoint of end(2) and next at(5), 0.1s rounding')
+assert.equal(T.insertAfterAt([{ id: 'L0001', at: 0, text: 'a' }, { id: 'L0002', at: 5, text: 'b' }], 0, [], 10), 2.9, 'middle row falls back to estimate(0.8) -> midpoint of 0.8 and 5 = 2.9')
+assert.equal(T.insertAfterAt([{ id: 'L0001', at: 0, dur: 9, text: 'a' }, { id: 'L0002', at: 5, text: 'b' }], 0, [2, 1], 10), 3.5, 'measured durations win over stale line.dur for insert at')
+assert.equal(T.insertAfterAt([{ id: 'L0001', at: 0, text: 'a' }, { id: 'L0002', at: 2.4, text: 'b' }], 0, [2, 1], 10), 2.2, 'no gap(<0.6s): midpoint clamped below next at (nextAt-0.1)')
+assert.equal(T.insertAfterAt([{ id: 'L0001', at: 0, text: 'a' }, { id: 'L0002', at: 1.5, text: 'b' }], 0, [2, 1], 10), 1.4, 'overlap: inserted just before next line (nextAt-0.1)')
+assert.equal(T.nextLineId([{ id: 'L0001' }, { id: 'L0009' }]), 'L0010', 'next line id increments max numeric')
+assert.equal(T.nextLineId([{ id: 'L0001' }, { id: 'L0002' }, { id: 'X1' }]), 'L0003', 'non numeric ids ignored')
+assert.equal(T.nextLineId([]), 'L0001', 'empty lines start at L0001')
+const sortedIns = T.sortInsertedLines(
+  [{ id: 'L0003', at: 5, text: 'c' }, { id: 'L0001', at: 2, text: 'a' }],
+  { id: 'L0002', at: 3, text: 'b' }
+)
+assert.deepEqual(sortedIns.map((l) => l.id), ['L0001', 'L0002', 'L0003'], 'insert sorted by at ascending')
+const sortedTie = T.sortInsertedLines(
+  [{ id: 'L0005', at: 1, text: 'e' }, { id: 'L0002', at: 1, text: 'b' }],
+  { id: 'L0009', at: 1, text: 'i' }
+)
+assert.deepEqual(sortedTie.map((l) => l.id), ['L0002', 'L0005', 'L0009'], 'same at sorted by id')
 
 
 // ---- ラベル

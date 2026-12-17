@@ -381,6 +381,35 @@ def main() -> int:
             check("force=true regenerates all 3 lines", r.status_code == 200 and len(speech) == 3 and status.get("done") == 3 and status.get("errors") == {},
                   {"speech": len(speech), "status": status})
 
+            # 空テキストの行はワーカーが合成しない（リクエストを出さず完了し、サーバーも落ちない）
+            with dstate.lock:
+                dstate.requests.clear()
+            lines_rev8 = [dict(lines_rev7[0]), dict(lines_rev7[1]), dict(lines_rev7[2]), {"id": "L9999", "at": 20.0, "text": ""}]
+            r = client.post("/api/save", json={
+                "script_path": str(sp), "project_dir": str(proj), "source_video": str(video),
+                "meta": {"tts": tts_meta, "audio": {}, "source_video": str(video), "project_dir": str(proj)},
+                "lines": lines_rev8, "base_revision": 7, "by": "human",
+            })
+            deadline = time.time() + 4.0
+            status = {}
+            while time.time() < deadline:
+                status = client.get("/api/synth_status", params={"project_dir": str(proj)}).json()
+                if not status.get("running"):
+                    # 自動キック直後はまだ running を観測できないことがあるため少し待って再確認
+                    time.sleep(0.15)
+                    status = client.get("/api/synth_status", params={"project_dir": str(proj)}).json()
+                    if not status.get("running"):
+                        break
+                time.sleep(0.05)
+            with dstate.lock:
+                speech = [x for x in dstate.requests if x["path"].endswith("/v1/audio/speech")]
+            jp = client.get("/api/project", params={"script_path": str(sp), "project_dir": str(proj), "source_video": str(video)}).json()
+            check("empty text line is skipped by synth worker (no speech call, no error, project stays healthy)",
+                  r.status_code == 200 and r.json().get("ok") is True and len(speech) == 0
+                  and status.get("running") is False and status.get("errors") == {}
+                  and jp["line_audio"] == [True, True, True, False],
+                  {"speech": len(speech), "status": status, "line_audio": jp["line_audio"]})
+
         finally:
             try:
                 srv.shutdown()
