@@ -174,7 +174,7 @@ bash tests/e2e/clean_install.sh ../cutline       # private から public を引�
   `CUTLINE_MEDIA_ROOTS`（`DATA_DIR`）、`CUTLINE_AUDIO_ROOTS`（`<DATA_DIR>/bgm`・`<DATA_DIR>/music`）、
   `CUTLINE_MEDIA_BASE`（`http://127.0.0.1:<EDITOR_PORT>`）を既定値として導出し、`EDITOR_HOST=127.0.0.1`・
   `EDITOR_PORT=<EDITOR_BASE のポート>` を設定する。既に明示されている `CUTLINE_*` 環境変数は上書きしない。
-- エディタ自体は単体でも起動できる: `python server/app.py`（`EDITOR_HOST`/`EDITOR_PORT`、既定 127.0.0.1:8770）。
+- エディタ自体は単体でも起動できる: `python server/app.py`（`EDITOR_HOST`/`EDITOR_PORT`、既定 127.0.0.1:8770）。既定は loopback (127.0.0.1) のみ listen し、LAN/Tailscale へ公開する場合だけ `EDITOR_HOST=0.0.0.0` 等を明示する。`CUTLINE_MEDIA_BASE` の自動起動時既定も `http://127.0.0.1:<EDITOR_PORT>` で、外部 URL は env または `<DATA_DIR>/media_base` で明示上書きする。
   既存の systemd unit 等が 8770 で動いている場合はそのまま使われる（二重起動しない）。
 
 ## 環境変数（すべて任意）

@@ -238,6 +238,189 @@ print(json.dumps({
     assert (data_dir / "scripts").is_dir() and (tmp_path / "out-projects").is_dir()
 
 
+def test_editor_bind_defaults_to_loopback_and_only_explicit_host_overrides(tmp_path):
+    """editor 単体起動の既定は 127.0.0.1:8770、EDITOR_HOST 明示時のみ他 IF を bind する。
+
+    __main__ の uvicorn.run 呼び出しだけを fake uvicorn で捕捉し、実ポートは開かない。
+    """
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi が import できる Python が見つかりません")
+    fake = tmp_path / "fake_uvicorn"
+    fake.mkdir()
+    (fake / "uvicorn.py").write_text(
+        "import json\n"
+        "def run(app, host=None, port=None, **kw):\n"
+        "    print(json.dumps({'host': host, 'port': port, 'title': getattr(app, 'title', '')}))\n",
+        encoding="utf-8",
+    )
+    data_dir = tmp_path / "data"
+    code = r"""
+import json, runpy, sys
+from pathlib import Path
+server = Path(sys.argv[1])
+sys.path.insert(0, str(server))
+runpy.run_path(str(server / "app.py"), run_name="__main__")
+"""
+    base_env = os.environ.copy()
+    for k in (
+        "EDITOR_HOST", "EDITOR_PORT", "CUTLINE_PROJECTS_DIR", "CUTLINE_PROJECT_ROOTS",
+        "CUTLINE_MEDIA_ROOTS", "CUTLINE_AUDIO_ROOTS", "CUTLINE_MEDIA_BASE",
+    ):
+        base_env.pop(k, None)
+    base_env["CUTLINE_DATA_DIR"] = str(data_dir)
+    base_env["PYTHONPATH"] = str(fake)
+
+    r1 = subprocess.run([py, "-c", code, str(PKG / "server")], capture_output=True, text=True,
+                        timeout=60, env=base_env)
+    assert r1.returncode == 0, r1.stderr
+    out1 = json.loads(r1.stdout.strip().splitlines()[-1])
+    assert out1["host"] == "127.0.0.1" and out1["port"] == 8770, out1
+    assert out1["title"] == "Commentary Editor", out1
+
+    env2 = dict(base_env)
+    env2["EDITOR_HOST"] = "0.0.0.0"
+    env2["EDITOR_PORT"] = "18770"
+    r2 = subprocess.run([py, "-c", code, str(PKG / "server")], capture_output=True, text=True,
+                        timeout=60, env=env2)
+    assert r2.returncode == 0, r2.stderr
+    out2 = json.loads(r2.stdout.strip().splitlines()[-1])
+    assert out2["host"] == "0.0.0.0" and out2["port"] == 18770, out2
+
+
+def test_plugin_api_default_editor_and_media_base_are_loopback(tmp_path):
+    """自動起動 env の既定も loopback: EDITOR_HOST=127.0.0.1 / CUTLINE_MEDIA_BASE=http://127.0.0.1:8770。"""
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi + httpx が import できる Python が見つかりません")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    code = r"""
+import importlib.util, json, sys
+from pathlib import Path
+plugin_root = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("cutline_plugin_api_defaults_probe", plugin_root / "dashboard" / "plugin_api.py")
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+env = mod._editor_env()
+print(json.dumps({
+    "editor_base": mod.EDITOR_BASE,
+    "data_dir": str(mod.DATA_DIR),
+    "projects_dir": env.get("CUTLINE_PROJECTS_DIR"),
+    "project_roots": env.get("CUTLINE_PROJECT_ROOTS"),
+    "media_roots": env.get("CUTLINE_MEDIA_ROOTS"),
+    "audio_roots": env.get("CUTLINE_AUDIO_ROOTS"),
+    "media_base": env.get("CUTLINE_MEDIA_BASE"),
+    "editor_host": env.get("EDITOR_HOST"),
+    "editor_port": env.get("EDITOR_PORT"),
+}))
+"""
+    env = os.environ.copy()
+    for k in (
+        "CUTLINE_EDITOR_BASE", "CUTLINE_PROJECTS_DIR", "CUTLINE_PROJECT_ROOTS",
+        "CUTLINE_MEDIA_ROOTS", "CUTLINE_AUDIO_ROOTS", "CUTLINE_MEDIA_BASE",
+        "EDITOR_HOST", "EDITOR_PORT",
+    ):
+        env.pop(k, None)
+    env["CUTLINE_DATA_DIR"] = str(data_dir)
+    r = subprocess.run([py, "-c", code, str(PKG)], capture_output=True, text=True, timeout=60, env=env)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["editor_base"] == "http://127.0.0.1:8770", out
+    assert out["editor_host"] == "127.0.0.1" and out["editor_port"] == "8770", out
+    assert out["media_base"] == "http://127.0.0.1:8770", out
+    assert out["projects_dir"] == str(data_dir / "projects"), out
+    for field in ("project_roots", "media_roots", "audio_roots"):
+        paths = [p for p in str(out[field]).split(os.pathsep) if p]
+        assert paths and all(Path(p).resolve().is_relative_to(data_dir.resolve()) for p in paths), (field, paths)
+
+
+def test_editor_default_allowlist_is_data_dir_and_unknown_paths_are_403(tmp_path):
+    """env 未指定のパス allowlist は DATA_DIR 配下（scripts/projects/media）のみ。外は 403。"""
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi + httpx が import できる Python が見つかりません")
+    data_dir = tmp_path / "data"
+    scripts = data_dir / "scripts"
+    projects = data_dir / "projects" / "demo-render"
+    scripts.mkdir(parents=True)
+    projects.mkdir(parents=True)
+    sp = scripts / "demo-script.json"
+    sp.write_text(json.dumps({"meta": {}, "lines": []}), encoding="utf-8")
+    video = data_dir / "demo.mp4"
+    video.write_bytes(b"fake-video")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_script = outside_dir / "evil-script.json"
+    outside_script.write_text(json.dumps({"meta": {}, "lines": []}), encoding="utf-8")
+    outside_video = outside_dir / "evil.mp4"
+    outside_video.write_bytes(b"x")
+
+    code = r"""
+import importlib.util, json, sys
+from pathlib import Path
+server = Path(sys.argv[1])
+data_dir, sp, project_dir, video, outside_dir, outside_script, outside_video = map(Path, sys.argv[2:9])
+sys.path.insert(0, str(server))
+spec = importlib.util.spec_from_file_location("cutline_server_app_allowlist_probe", server / "app.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+from fastapi.testclient import TestClient
+client = TestClient(mod.app)
+def code_of(r):
+    return r.status_code
+def is_under(p, root):
+    try:
+        Path(p).resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+out = {
+    "data_dir": str(mod.DATA_DIR),
+    "scripts_dir": str(mod.SCRIPTS_DIR),
+    "projects_dir": str(mod.PROJECTS_DIR),
+    "media_roots": [str(p) for p in mod.MEDIA_ROOTS],
+    "project_roots": [str(p) for p in mod.PROJECT_ROOTS],
+    "output_roots": [str(p) for p in mod.OUTPUT_ROOTS],
+    "all_under_data": all(is_under(p, data_dir) for p in
+        [mod.DATA_DIR, mod.SCRIPTS_DIR, mod.PROJECTS_DIR, *mod.MEDIA_ROOTS, *mod.PROJECT_ROOTS, *mod.OUTPUT_ROOTS]),
+    "revision_ok": code_of(client.get("/api/revision", params={"script_path": str(sp)})),
+    "revision_outside": code_of(client.get("/api/revision", params={"script_path": str(outside_script)})),
+    "project_ok": code_of(client.get("/api/project", params={"script_path": str(sp), "project_dir": str(project_dir), "source_video": str(video)})),
+    "project_outside_script": code_of(client.get("/api/project", params={"script_path": str(outside_script), "project_dir": str(project_dir), "source_video": str(video)})),
+    "project_outside_dir": code_of(client.get("/api/project", params={"script_path": str(sp), "project_dir": str(outside_dir), "source_video": str(video)})),
+    "project_outside_video": code_of(client.get("/api/project", params={"script_path": str(sp), "project_dir": str(project_dir), "source_video": str(outside_video)})),
+    "line_audio_ok_allowed": code_of(client.get("/api/line_audio", params={"project_dir": str(project_dir), "index": 0})),
+    "line_audio_outside": code_of(client.get("/api/line_audio", params={"project_dir": str(outside_dir), "index": 0})),
+    "media_outside": code_of(client.get("/media", params={"path": str(outside_video)})),
+}
+print(json.dumps(out))
+"""
+    env = os.environ.copy()
+    for k in (
+        "CUTLINE_PROJECTS_DIR", "CUTLINE_PROJECT_ROOTS", "CUTLINE_MEDIA_ROOTS",
+        "CUTLINE_AUDIO_ROOTS", "CUTLINE_MEDIA_BASE", "EDITOR_HOST", "EDITOR_PORT",
+    ):
+        env.pop(k, None)
+    env["CUTLINE_DATA_DIR"] = str(data_dir)
+    r = subprocess.run(
+        [py, "-c", code, str(PKG / "server"), str(data_dir), str(sp), str(projects),
+         str(video), str(outside_dir), str(outside_script), str(outside_video)],
+        capture_output=True, text=True, timeout=60, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["data_dir"] == str(data_dir) and out["scripts_dir"] == str(scripts)
+    assert out["projects_dir"] == str(data_dir / "projects")
+    assert out["all_under_data"] is True, out
+    assert out["revision_ok"] == 200 and out["revision_outside"] == 403, out
+    assert out["project_ok"] == 200, out
+    assert out["project_outside_script"] == 403 and out["project_outside_dir"] == 403 and out["project_outside_video"] == 403, out
+    assert out["line_audio_ok_allowed"] in (200, 404) and out["line_audio_ok_allowed"] != 403, out
+    assert out["line_audio_outside"] == 403 and out["media_outside"] == 403, out
+
+
 def test_plugin_api_autostart_probe():
     py = _fastapi_python()
     if py is None:
@@ -259,7 +442,7 @@ def test_tts_probe():
     assert r.returncode == 0, f"tts probe failed\nstdout={r.stdout[-3000:]}\nstderr={r.stderr[-2000:]}"
     data = json.loads(r.stdout.strip().splitlines()[-1])
     assert data["ok"] is True, data
-    assert data["total"] >= 45 and data["passed"] == data["total"], data
+    assert data["total"] >= 100 and data["passed"] == data["total"], data
 
 
 def test_synth_probe():

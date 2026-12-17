@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import copy
 import importlib.util
+import contextlib
 import io
 import json
 import os
@@ -239,6 +240,23 @@ def main() -> int:
             except ValueError:
                 pass
         check("store: invalid base_url/env-name/model rejected", bad_ok)
+        # URL 検証: http/https のみ・userinfo 禁止・制御文字禁止を明示的に確認
+        bad_urls = [
+            "ftp://127.0.0.1:8088", "//127.0.0.1:8088", "http://",
+            "http://user:pass@127.0.0.1:8088", "http://user@127.0.0.1:8088",
+            "http://127.0.0.1:8088/a\x07b", "http://127.0.0.1:8088/a\nb", "javascript:alert(1)",
+        ]
+        url_rejected = True
+        for bad_u in bad_urls:
+            try:
+                tts._clean_base_url(bad_u)
+                url_rejected = False
+            except ValueError:
+                pass
+        check("url policy: non-http(s), userinfo and control-char URLs rejected", url_rejected)
+        check("url policy: http and https allowed (trailing slash stripped)",
+              tts._clean_base_url("http://127.0.0.1:8088/") == "http://127.0.0.1:8088"
+              and tts._clean_base_url("https://example.com/api/") == "https://example.com/api")
 
         # ---------------- app endpoints ----------------
         import app as editor_app
@@ -248,6 +266,18 @@ def main() -> int:
         r = client.get("/api/tts/providers")
         j = r.json()
         check("api: GET /api/tts/providers", r.status_code == 200 and len(j["providers"]) == 4 and "super-secret" not in r.text, r.status_code)
+        check("api: GET /api/tts/providers exposes api_key_env/api_key_env_set only (never secret value)",
+              all("api_key_env" in p and "api_key_env_set" in p and "api_key" not in p for p in j["providers"])
+              and "super-secret-token-value-xyz" not in r.text,
+              [sorted(p.keys()) for p in j["providers"]])
+        r_post = client.post("/api/tts/providers", json={"provider": {**irodori_cfg, "api_key": "super-secret-token-value-xyz"}})
+        pj = r_post.json() if r_post.status_code == 200 else {}
+        check("api: POST /api/tts/providers never echoes API key value (api_key_env/api_key_env_set only)",
+              r_post.status_code == 200
+              and "super-secret-token-value-xyz" not in r_post.text
+              and all("api_key_env" in p and "api_key_env_set" in p and "api_key" not in p for p in pj.get("providers", []))
+              and "super-secret-token-value-xyz" not in tts.store_path().read_text(encoding="utf-8"),
+              r_post.text[:400])
 
         # connection test (unsaved input, no synthesis)
         reset_req()
@@ -459,6 +489,52 @@ def main() -> int:
             "tts": {"voice_mode": "ref", "ref_wav": "/srv/../etc/passwd"},
         })
         check("api: ref_wav traversal rejected", r.json().get("ok") is False and r.json().get("state") == "invalid_config" and ".." in r.json().get("message", ""), r.json())
+        # ref_wav は CUTLINE_TTS_REF_ROOTS 配下のみ許可（境界・外・相対・制御文字）
+        ref_root = data_dir / "refs"
+        ref_root.mkdir(exist_ok=True)
+        ref_inside = ref_root / "voice.wav"
+        ref_inside.write_bytes(b"RIFF")
+        ref_outside = data_dir / "outside-voice.wav"
+        ref_outside.write_bytes(b"RIFF")
+        old_ref_roots = os.environ.get("CUTLINE_TTS_REF_ROOTS")
+        os.environ["CUTLINE_TTS_REF_ROOTS"] = str(ref_root)
+        try:
+            meta_ref_ok = tts.sanitize_tts_meta({"providerId": "irodori-openai", "voice_mode": "ref", "ref_wav": str(ref_inside)})
+            check("ref_wav: path under CUTLINE_TTS_REF_ROOTS allowed",
+                  meta_ref_ok.get("ref_wav") == str(ref_inside), meta_ref_ok)
+            def ref_rejected(path: str) -> bool:
+                try:
+                    tts.sanitize_tts_meta({"providerId": "irodori-openai", "voice_mode": "ref", "ref_wav": path})
+                    return False
+                except ValueError:
+                    return True
+            check("ref_wav: outside roots / relative / control chars rejected",
+                  ref_rejected(str(ref_outside)) and ref_rejected("voices/ref.wav")
+                  and ref_rejected(str(ref_inside) + "\x07"))
+            reset_req()
+            r_bad_ref = client.post("/api/tts/preview?format=json", json={
+                "provider": {"id": "irodori-openai", "base_url": base},
+                "tts": {"voice_mode": "ref", "voice": "none", "ref_wav": str(ref_outside)},
+            })
+            check("api: ref_wav outside CUTLINE_TTS_REF_ROOTS rejected without synthesis",
+                  r_bad_ref.json().get("ok") is False and r_bad_ref.json().get("state") == "invalid_config"
+                  and not any(x["path"].endswith("/v1/audio/speech") for x in state.requests),
+                  r_bad_ref.json())
+            reset_req()
+            r_ok_ref = client.post("/api/tts/preview?format=json", json={
+                "provider": {"id": "irodori-openai", "base_url": base},
+                "tts": {"voice_mode": "ref", "voice": "none", "ref_wav": str(ref_inside)},
+            })
+            speech = [x for x in state.requests if x["path"].endswith("/v1/audio/speech")]
+            check("api: ref_wav inside CUTLINE_TTS_REF_ROOTS accepted and sent",
+                  r_ok_ref.json().get("ok") is True and speech
+                  and speech[0]["body"].get("irodori", {}).get("ref_wav") == str(ref_inside),
+                  r_ok_ref.json())
+        finally:
+            if old_ref_roots is None:
+                os.environ.pop("CUTLINE_TTS_REF_ROOTS", None)
+            else:
+                os.environ["CUTLINE_TTS_REF_ROOTS"] = old_ref_roots
         # openai mode body (no irodori extras, speed allowed)
         reset_req()
         r = client.post("/api/tts/preview?format=json", json={
@@ -832,6 +908,28 @@ elif mode == 'stop':
                   and "起動待ち 1 秒" in serr and "終了コード 7" in serr
                   and "SECRET_TOKEN" not in serr,
                   (jbs, tbs, serr))
+            # start_command / stop_command の内容がエラー応答・出力ログに漏れない
+            leak_start_secret = "SECRET_START_CMD_VALUE_987"
+            leak_stop_secret = "SECRET_STOP_CMD_VALUE_654"
+            leak_cfg = {
+                "id": "openai", "kind": "openai", "base_url": f"http://127.0.0.1:{closed_lf2}", "model": "tts-1",
+                "start_command": ["bash", "-c", f"echo {leak_start_secret}; exit 7"],
+                "stop_command": ["bash", "-c", f"echo {leak_stop_secret}"],
+                "start_timeout_seconds": 1, "idle_stop_seconds": 0,
+            }
+            tts.save_providers({"provider": leak_cfg})
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+                j_leak_start = client.post("/api/tts/start", json={"provider": leak_cfg}).json()
+                pub_leak_failed = wait_provider("openai", lambda p: p.get("starting") is False and bool(p.get("start_error")), timeout_s=5.0)
+                j_leak_test = client.post("/api/tts/test", json={"provider": leak_cfg}).json()
+            leak_serr = (pub_leak_failed or {}).get("start_error") or (pub_leak_failed or {}).get("lifecycle", {}).get("start_error") or ""
+            leak_blob = json.dumps([j_leak_start, j_leak_test, leak_serr], ensure_ascii=False) + captured.getvalue()
+            check("lifecycle: start/stop command contents never appear in error responses or logs",
+                  bool(leak_serr)
+                  and leak_start_secret not in leak_blob and leak_stop_secret not in leak_blob
+                  and "super-secret-token-value-xyz" not in leak_blob,
+                  {"start_error": leak_serr, "captured": captured.getvalue()[:300]})
             # 元の openai 設定へ戻す
             tts.save_providers({"provider": {"id": "openai", "base_url": base + "/v1", "model": "tts-1", "enabled": True,
                                              "start_command": [], "stop_command": [], "start_timeout_seconds": 300,

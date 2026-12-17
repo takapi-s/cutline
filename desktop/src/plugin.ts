@@ -4126,7 +4126,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
               jsx(Input, {
                 id: 'ce-tts-d-startcmd', className: 'ce-tts-input', value: detailForm.start_command,
                 'aria-label': '起動コマンド', 'aria-describedby': 'ce-tts-d-startcmd-hint',
-                placeholder: '例: ["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@192.0.2.10","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\start.ps1","-Wait","-TimeoutSeconds","240"]',
+                placeholder: '例: ["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\start.ps1","-Wait","-TimeoutSeconds","240"]',
                 onChange: (e) => updateDetail({ start_command: e.target.value }),
               }, 'startcmd'),
               jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-startcmd-hint', children: '空なら無効。argv の JSON 配列または1行のコマンド文字列で指定します。先頭は ssh / powershell / pwsh / cmd / bash のみ（shell 経由では実行しません）。' }, 'h'),
@@ -4136,7 +4136,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
               jsx(Input, {
                 id: 'ce-tts-d-stopcmd', className: 'ce-tts-input', value: detailForm.stop_command,
                 'aria-label': '停止コマンド', 'aria-describedby': 'ce-tts-d-stopcmd-hint',
-                placeholder: '例: ["ssh","-o","BatchMode=yes","user@192.0.2.10","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\stop.ps1"]',
+                placeholder: '例: ["ssh","-o","BatchMode=yes","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\stop.ps1"]',
                 onChange: (e) => updateDetail({ stop_command: e.target.value }),
               }, 'stopcmd'),
               jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-stopcmd-hint', children: '自動停止で使う停止コマンド（argv の JSON 配列または1行のコマンド文字列）。空なら自動停止しません。' }, 'h2'),
