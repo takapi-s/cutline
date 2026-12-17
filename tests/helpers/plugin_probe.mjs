@@ -121,6 +121,19 @@ assert.equal(T.activeIndexAt(clips, 1.99), -1)
 assert.equal(T.activeIndexAt(clips, 2), 0)
 assert.equal(T.activeIndexAt(clips, 6.16), 0)
 assert.equal(T.activeIndexAt(clips, 10), 1)
+// 動画再生に同期する行音声の区間計算（at <= t < at+dur、dur フォールバック）
+const syncLines = [{ at: 2, dur: 4.16, text: '行1' }, { at: 9, text: '行2です' }]
+assert.equal(T.lineSyncIndexAt(syncLines, [4.16, 3.12], 1.99), -1)
+assert.equal(T.lineSyncIndexAt(syncLines, [4.16, 3.12], 2), 0)
+assert.equal(T.lineSyncIndexAt(syncLines, [4.16, 3.12], 6.16), -1, 'end of line is exclusive [at, at+dur)')
+assert.equal(T.lineSyncIndexAt(syncLines, [4.16, 3.12], 6.5), -1)
+assert.equal(T.lineSyncIndexAt(syncLines, [4.16, 3.12], 9), 1)
+assert.equal(T.lineSyncIndexAt(syncLines, [4.16, 3.12], 12.13), -1)
+assert.equal(T.lineSyncDuration({ at: 0, dur: 4.16 }, 0, [9]), 4.16)
+assert.equal(T.lineSyncDuration({ at: 9, text: '行2です' }, 1, [4.16, 3.12]), 3.12, 'falls back to /api/project durations')
+assert.ok(Math.abs(T.lineSyncDuration({ at: 0, text: 'あいうえお' }, 0, []) - 1.735) < 1e-6, 'text length fallback 0.347s/char')
+assert.equal(T.lineSyncDuration({ at: 0, text: '' }, 0, []), 0.8, 'minimum 0.8s fallback')
+
 
 // ---- ラベル
 assert.equal(T.formatRulerLabel(0), '0:00')

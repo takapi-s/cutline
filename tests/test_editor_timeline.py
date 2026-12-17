@@ -266,6 +266,15 @@ def test_line_durations_reads_wav_length_and_falls_back_to_estimate(tmp_path):
     assert durations[1] == pytest.approx(pf.estimate_duration("かきくけこ"))
 
 
+def test_line_audio_ready_detects_generated_wavs_per_line(tmp_path):
+    pf = _load_project_files()
+    script = {"lines": [{"at": 0, "text": "ある行"}, {"at": 3, "text": "ない行"}]}
+    assert pf.line_audio_ready(tmp_path, script) == [False, False]
+    (tmp_path / "lines").mkdir()
+    _write_wav(tmp_path / "lines" / "001-aaaa.wav", 1.0)
+    assert pf.line_audio_ready(tmp_path, script) == [True, False]
+
+
 def test_wav_peaks_normalizes_each_line_by_its_own_max(tmp_path):
     import struct
     pf = _load_project_files()

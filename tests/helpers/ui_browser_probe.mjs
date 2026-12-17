@@ -329,6 +329,7 @@ const blankDoc = (scriptPath, projectDir) => {
     revision: 1,
     script: { meta: { audio: {} }, lines: [{ id: 'L0001', at: 0, text: 'テスト行', dur: 4, locked: false }] },
     durations: [4],
+    line_audio: [true],
     peaks: [[0.2, 0.7, 0.3, 0.8, 0.1, 0.6, 0.4, 0.9]],
     video: { path: src.path, url: '/media?path=' + encodeURIComponent(src.path), width: 1280, height: 720, duration: 60 },
     render_stale: false,
@@ -496,6 +497,18 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
   if (videoBytes) {
     await page.route('**/media?**', (route) => route.fulfill({ status: 200, contentType: 'video/mp4', body: videoBytes }))
   }
+  const makeLineWav = (seconds = 2.0, rate = 16000) => {
+    const n = Math.floor(seconds * rate)
+    const b = Buffer.alloc(44 + n * 2)
+    b.write('RIFF', 0); b.writeUInt32LE(36 + n * 2, 4); b.write('WAVE', 8)
+    b.write('fmt ', 12); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22)
+    b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34)
+    b.write('data', 36); b.writeUInt32LE(n * 2, 40)
+    for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(Math.sin((i / rate) * 2 * Math.PI * 440) * 6000), 44 + i * 2)
+    return b
+  }
+  const lineWav = makeLineWav()
+  await page.route('**/line_audio?**', (route) => route.fulfill({ status: 200, contentType: 'audio/wav', body: lineWav }))
   await page.route('**/thumb?**', (route) => route.fulfill({ status: 404, contentType: 'text/plain', body: 'no thumb' }))
   const pageErrors = []
   page.on('pageerror', (e) => pageErrors.push(String(e.message)))
@@ -1167,6 +1180,82 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
     await page.locator('.ce-tts-head button', { hasText: '戻る' }).click()
     await page.waitForTimeout(120)
     check('browser tts lifecycle 300: closes cleanly after saved lifecycle', (await page.locator('.ce-tts').count()) === 0)
+    /* ---------- 動画再生に同期した行音声（実ブラウザ・ダミー WAV） ---------- */
+    await page.evaluate(() => {
+      const r = document.getElementById('ce-root')
+      r.style.width = '1240px'
+      r.style.height = '800px'
+    })
+    await page.waitForTimeout(250)
+    const openMain = page.locator('button', { hasText: '編集対象を開く' })
+    if (await openMain.count() && await openMain.first().isEnabled()) {
+      await openMain.first().click()
+      await page.waitForTimeout(400)
+    }
+    let hasVideo = await page.locator('.ce-stage video').count()
+    if (!hasVideo) {
+      await page.waitForSelector('.ce-stage video', { timeout: 5000 }).catch(() => {})
+      hasVideo = await page.locator('.ce-stage video').count()
+    }
+    if (videoBytes && hasVideo) {
+      await page.evaluate(() => {
+        window.__ceLinePlays = []
+        if (!window.__cePlayWrapped) {
+          window.__cePlayWrapped = true
+          const orig = HTMLMediaElement.prototype.play
+          HTMLMediaElement.prototype.play = function () {
+            if (this.dataset && this.dataset.ceLineAudioSync === '1') {
+              const rec = { src: this.getAttribute('src') || '', ct: this.currentTime, err: '' }
+              window.__ceLinePlays.push(rec)
+              const p = orig.apply(this, arguments)
+              if (p && p.catch) p.catch((e) => { rec.err = String((e && e.message) || e) })
+              return p
+            }
+            return orig.apply(this, arguments)
+          }
+        }
+      })
+      const volBefore = await page.evaluate(() => document.querySelector('.ce-stage video').volume)
+      await page.locator('.ce-transport button').first().click()
+      await page.waitForTimeout(350)
+      const syncState = await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        const a = document.querySelector('audio[data-ce-line-audio-sync="1"]')
+        return {
+          plays: window.__ceLinePlays || [],
+          src: a ? (a.getAttribute('src') || '') : '',
+          syncIndex: a ? (a.dataset.syncIndex || '') : '',
+          paused: a ? a.paused : null,
+          ct: a ? a.currentTime : null,
+          videoPaused: v ? v.paused : null,
+          videoVol: v ? v.volume : null,
+          note: (document.querySelector('.ce-sync-note') || {}).textContent || '',
+        }
+      })
+      check('browser sync: pressing play triggers line_audio playback for the active line (dummy WAV)',
+        syncState.plays.length >= 1 && syncState.plays.some((p) => String(p.src).includes('/line_audio?') && String(p.src).includes('index=0'))
+        && syncState.src.includes('/line_audio?') && syncState.src.includes('index=0') && syncState.syncIndex === '0',
+        syncState)
+      check('browser sync: line audio element is playing during video playback and video volume untouched',
+        syncState.paused === false && syncState.videoPaused === false && syncState.videoVol === volBefore,
+        syncState)
+      await page.locator('.ce-transport button').first().click()
+      await page.waitForTimeout(120)
+      const pausedState = await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        const a = document.querySelector('audio[data-ce-line-audio-sync="1"]')
+        return { videoPaused: v ? v.paused : null, audioPaused: a ? a.paused : null }
+      })
+      check('browser sync: pausing video pauses the synced line audio', pausedState.videoPaused === true && pausedState.audioPaused === true, pausedState)
+      // 後始末: 動画を先頭へ戻す
+      await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = 0 } catch (e) {} }
+      })
+    } else {
+      check('browser sync: skipped line audio playback because video route/resource unavailable', true, 'videoBytes=' + Boolean(videoBytes) + ' hasVideo=' + hasVideo)
+    }
+
 
     await page.screenshot({ path: path.join(tmp, 'ui.png'), fullPage: false }).catch(() => {})
     if (pageErrors.length) check('browser: no uncaught page errors', false, pageErrors.slice(0, 3).join(' | '))

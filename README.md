@@ -324,7 +324,7 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
 
 ### 実ブラウザでの UI 回帰検証
 
-`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、90 checks。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
+`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、93 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
 `DialogContent` 相当の shell/body 構造・半透明 `--ui-bg-*` を再現した環境で、計算後の CSS 値とレイアウトを検証する
 （`pytest tests/test_plugin_desktop.py::test_ui_browser_probe` から実行）。確認項目: 新規台本モーダルのカード不透明
 （背景 alpha=1）・濃いスクリム（alpha>=0.4）・コントラスト・入力欄高さ・Esc・フォーカス、Dialog の 2 カラム
@@ -381,7 +381,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 - レンダー（`make_longform` の `synthesize` → `ensure_ready` 同期起動）は HTTP UI 経由ではないため従来どおり同期起動してよい（60秒上限の対象外）。
 - ゲートウェイ中継（`dashboard/plugin_api.py`）は `/tts/start` を追加し、`/tts/test`・`/tts/preview` は通常の `TIMEOUT` のまま（起動待ち用の timeout 延長はしない）。plugin.js 側も `/tts/start` → `GET /tts/providers` ポーリングを使い、単発 HTTP リクエストで起動を待たない（`timeoutMs` も延長しない）。
 - UI: 一覧/詳細に「**起動中**」（running）、「**起動中…**」（起動処理中 starting）、「**停止中（必要時に起動）**」、「**未設定**」を表示（停止中でも `接続テスト`/`試聴` は押せる）。詳細の **詳細設定**（`<details>`）内に 起動コマンド / 停止コマンド / 起動待ち秒（1〜600）/ アイドル停止秒（0で自動停止なし・60〜7200）と説明「起動コマンドを設定すると、使うときだけ同じマシンの TTS サーバーを起動し、無通信が続くと自動で停止します」を置く。`試聴`/`接続テスト` 押下時、停止中で起動設定があるプロバイダは `POST /tts/start` を呼び、**「サーバーを起動中…（最大◯秒）」** を表示したまま 1.5 秒間隔で `GET /tts/providers` をポーリング → `running:true` になったら自動で本来の `/tts/test` または `/tts/preview` を実行する。`start_timeout_seconds` を超えて running にならない場合は `start_error` があればそれを、なければ「起動コマンドを実行しましたが起動しませんでした（起動待ち N 秒）」を表示する。ポーリング中に画面を閉じる・プロバイダ切替・入力変更があった場合はポーリングを中止し、古い結果を採用しない（世代トークンとタイマーキャンセル）。300px でも横スクロールしない。
-- Windows×GPU 実機構築例（Windows + RTX 3070 Ti 8GB）: `C:\path\to\Irodori-TTS-Server` で `uv sync --extra cu128`（torch 2.10.0+cu128 CUDA OK）。環境変数 `IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v5-Small-MF`、`IRODORI_MODEL_PRECISION=bf16`、`IRODORI_CODEC_PRECISION=bf16`、ホスト `0.0.0.0:8088`。Windows タスクスケジューラ `IrodoriTTS` 経由の `start.ps1`（`-Wait -TimeoutSeconds 240`）／`stop.ps1`（8088 の listen プロセスを停止）を用意する。初回（コールド）は約 200 秒、ウォームは約 25 秒。`ssh` は `ssh config` の別名（別鍵で失敗）ではなく **IP 直指定**を使い、鍵認証でパスワードなし実行にする。停止時は C（sshd）ではなく サーバー側の `stop.ps1` を実行する。Cutline の起動/停止コマンドはバックエンドが動くマシン上で実行される（別マシンなら鍵認証 ssh 経由）。例（JSON argv、`start_timeout_seconds: 300`）:
+- Windows×GPU 実機構築例（Windows + RTX 3070 Ti 8GB）: `E:\agents\Irodori-TTS-Server` で `uv sync --extra cu128`（torch 2.10.0+cu128 CUDA OK）。環境変数 `IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v5-Small-MF`、`IRODORI_MODEL_PRECISION=bf16`、`IRODORI_CODEC_PRECISION=bf16`、ホスト `0.0.0.0:8088`。Windows タスクスケジューラ `IrodoriTTS` 経由の `start.ps1`（`-Wait -TimeoutSeconds 240`）／`stop.ps1`（8088 の listen プロセスを停止）を用意する。初回（コールド）は約 200 秒、ウォームは約 25 秒。`ssh` は `ssh config` の別名（別鍵で失敗）ではなく **IP 直指定**を使い、鍵認証でパスワードなし実行にする。停止時は C（sshd）ではなく サーバー側の `stop.ps1` を実行する。Cutline の起動/停止コマンドはバックエンドが動くマシン上で実行される（別マシンなら鍵認証 ssh 経由）。例（JSON argv、`start_timeout_seconds: 300`）:
   `["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\Irodori-TTS-Server\\start.ps1","-Wait","-TimeoutSeconds","240"]`
   `["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\Irodori-TTS-Server\\stop.ps1"]`
   この例では `idle_stop_seconds: 600` 程度、コールド起動を待つため `start_timeout_seconds` は 300 を推奨。
@@ -488,7 +488,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 | UI の操作 | HTTP API（同梱 server/app.py、`plugin_api.py` 経由も同じ） | エージェントツール | 備考 |
 |---|---|---|---|
 | 台本を開く（台本/作業ディレクトリ/元動画を選択） | `GET /api/project` | `cutline_open_project` | `revision`・各行の `id`/`locked`/`origin` を返す |
-| 行一覧・検索 | `GET /api/project` の `script.lines` | `cutline_list_lines` | `index/id/at/dur/text/pos/locked/origin` + `revision`。stale なら読み直して返す |
+| 行一覧・検索 | `GET /api/project` の `script.lines` | `cutline_list_lines` | `index/id/at/dur/text/pos/locked/origin` + `revision`。stale なら読み直して返す。`/api/project` は行音声 wav の有無を `line_audio: [bool...]` で返す（同期再生・未生成注記用） |
 | 文言・開始秒・サイズ・色 | 自動保存（1.0s デバウンス）＋保存ボタン → `POST /api/save`（`base_revision`, `by:"human"`） | `cutline_update_line` → `cutline_save_project` | 409 `revision_conflict` / `locked` を JSON で返す |
 | 字幕位置 X / Y（数値・ドラッグ） | 同上 | `cutline_move_line` → `cutline_save_project` | `locked` 行は UI でもドラッグ不可 |
 | ロック / 解除 | `POST /api/save`（行の `locked` 変更） | （不可。人だけ） | ツールはロック中の行を変更できない |
@@ -518,6 +518,10 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 - ヘッダー: ラベル付きの **台本** プルダウン・**元動画** 専用フィールド・折りたたみ **作業先**、「編集対象を開く」、保存状態バッジ
   （未保存 → 保存中… → 保存済み → 保存失敗）、「再レンダーが必要」バッジ（台本が render.mp4 より新しい）、保存、mix-only、再レンダー
 - プレビュー: 動画＋字幕オーバーレイ（ドラッグで pos 変更）、下に再生/停止・現在時刻・「この行の音声」・「再生に追従」
+  - **再生は「元動画の音声＋台本の行音声（合成済みの行のみ）」を重ねる**: 動画再生中、行 `i` の区間 `at <= video.currentTime < at + dur`（`dur` は `/api/project` の `durations` / 行の `dur`、無ければ文字数フォールバック `max(0.8, 文字数 × 0.347)`）で `/api/line_audio?project_dir=…&index=i` を専用 `HTMLAudioElement` 1 つで再生する。行頭を跨いだら開始し、同じ行は二重再生しない。動画の音量（`video.volume`）は触らず、行音声は既定 1.0。
+  - 一時停止で行音声も停止、再開で現在位置のオフセットから継続。シーク（タイムラインクリップ移動を含む）時は再生中の行音声を停止し、シーク先が行区間内なら `audio.currentTime = t - at` から再生、区間外なら無音。行切替で前の行を停止する。
+  - 行音声は**レンダー後に `projects/<proj>/lines/NNN-*.wav` が存在する行のみ**鳴る。未生成の行は 404 でも例外・エラー表示にせず無音のまま続行する（`play()` の reject は握りつぶす）。台本に未生成の行がある場合はプレーヤー下に「音声未生成の行があります（再レンダーで生成） — N行」の小さな注記を出し、行一覧の `♪` 印（`.ce-laud.is-missing`）とクリップの title で音声あり/未生成を区別する（`/api/project` の `line_audio` 配列）。既存の「この行の音声」ボタン（個別再生）はそのまま。
+  - レンダー前は行音声ファイルが無いため、再生しても元動画の音声だけ（行音声は無音）になる。
 - インスペクタは **3 タブ（字幕 | 音声 | 行一覧）**。上部に選択行と開始〜終了を固定表示
   - 字幕: 本文 → 開始秒 / サイズ / 色 → X / Y / 長さ → 頭出し・中央下へ・音声・±0.1秒
   - 音声: ナレーション dB・ゲーム音・ダッキング → BGM 選択 / 音量 / フェード / ループ / 試聴

@@ -51,6 +51,7 @@ const win = dom.window
 win.HTMLMediaElement.prototype.play = function () {
   this.dataset.played = '1'
   this.dataset.paused = '0'
+  this.dataset.playCount = String(Number(this.dataset.playCount || 0) + 1)
   return Promise.resolve()
 }
 win.HTMLMediaElement.prototype.pause = function () {
@@ -222,6 +223,7 @@ function fakeRest(pathname, opts = {}) {
       },
       revision: serverRevision,
       durations: [4.16, 3.12],
+      line_audio: [true, false],
       peaks: [
         [0.2, 0.9, 0.4, 0.1, 0.8, 0.3, 0.6, 0.2],
         [0.5, 0.5, 0.2, 0.9, 0.9, 0.1, 0.3, 0.7],
@@ -796,6 +798,124 @@ paneCmd.data.run()
 assert.deepEqual(hostCalls, [['revealPane', PANE_ID]], 'palette command fronts the existing pane: ' + JSON.stringify(hostCalls))
 assert.equal(hostCalls.some((c) => c[0] === 'openWorkspace'), false, 'no duplicate registration while the pane is open')
 paneVisible = false
+
+/* ---- 動画再生に合わせた行音声の同期再生（jsdom Audio スタブ） ---- */
+{
+  const syncV = () => rootEl.querySelector('video')
+  const syncA = () => rootEl.querySelector('audio[data-ce-line-audio-sync="1"]')
+  const fireV = async (type) => {
+    await act(async () => {
+      syncV().dispatchEvent(new win.Event(type, { bubbles: true }))
+    })
+  }
+  const setVT = async (t) => {
+    await act(async () => {
+      syncV().currentTime = t
+    })
+  }
+  const playBtn = () => Array.from(rootEl.querySelectorAll('.ce-transport button')).find((b) => b.textContent === '▶' || b.textContent === '⏸')
+  assert.ok(syncV(), 'main video exists for sync test')
+  assert.ok(syncA(), 'dedicated HTMLAudioElement for synced line audio exists')
+  assert.equal(syncA().dataset.played, undefined, 'no line audio played before video playback')
+  const vol0 = syncV().volume
+  // 未生成の行がある注記 + 行一覧の ♪ 印
+  assert.ok(textIn(rootEl).includes('音声未生成の行があります（再レンダーで生成）'), 'missing line audio note shown: ' + textIn(rootEl).slice(0, 200))
+  await click(buttonIn(rootEl, '行一覧'))
+  assert.equal(rootEl.querySelectorAll('.ce-laud').length, 2, 'line list shows audio presence marks')
+  assert.equal(rootEl.querySelectorAll('.ce-laud.is-missing').length, 1, 'missing line audio mark is subtle is-missing')
+  await click(buttonIn(rootEl, '字幕'))
+
+  // 再生開始（t=0 は行区間外なので無音のまま）
+  await click(playBtn())
+  assert.equal(syncV().dataset.paused, '0', 'video play() called')
+  assert.equal(syncA().dataset.played, undefined, 'no line audio before reaching a line at')
+  assert.equal(syncV().volume, vol0, 'video volume untouched')
+
+  // 行1の at(2s) 到達 → line_audio URL(index=0) を設定して play
+  await setVT(2.05)
+  await fireV('timeupdate')
+  assert.ok(String(syncA().src).includes('/api/line_audio?project_dir=') && String(syncA().src).includes('index=0'), 'line 0 audio url set: ' + syncA().src)
+  assert.equal(syncA().dataset.syncIndex, '0')
+  assert.equal(syncA().dataset.paused, '0', 'line audio playing after at')
+  assert.ok(Math.abs(syncA().currentTime - 0.05) < 0.02, 'line audio offset = t - at: ' + syncA().currentTime)
+  assert.equal(syncA().dataset.playCount, '1', 'line audio play called once')
+  assert.equal(syncA().volume, 1, 'line audio default volume 1.0')
+  // 同じ行の timeupdate では二重再生しない
+  await setVT(3.0)
+  await fireV('timeupdate')
+  assert.equal(syncA().dataset.playCount, '1', 'same line does not replay audio')
+  assert.ok(String(syncA().src).includes('index=0'))
+
+  // 行切替（t=9.2 → 行2）で前の行を止めて新しい行を再生
+  await setVT(9.2)
+  await fireV('timeupdate')
+  assert.ok(String(syncA().src).includes('index=1'), 'line 1 audio url after line switch: ' + syncA().src)
+  assert.ok(Math.abs(syncA().currentTime - 0.2) < 0.02, 'line 1 offset = 9.2 - 9: ' + syncA().currentTime)
+  assert.equal(syncA().dataset.paused, '0')
+  assert.equal(syncA().dataset.playCount, '2', 'play called again for switched line')
+  await setVT(9.6)
+  await fireV('timeupdate')
+  assert.equal(syncA().dataset.playCount, '2', 'no duplicate play within same switched line')
+
+  // 一時停止 → 行音声も停止、再開 → 現在位置のオフセットから継続
+  await click(playBtn())
+  assert.equal(syncV().dataset.paused, '1', 'video paused')
+  assert.equal(syncA().dataset.paused, '1', 'line audio paused with video')
+  await setVT(9.3)
+  await click(playBtn())
+  assert.equal(syncV().dataset.paused, '0')
+  assert.equal(syncA().dataset.paused, '0', 'line audio resumes with video')
+  assert.ok(String(syncA().src).includes('index=1'))
+  assert.ok(Math.abs(syncA().currentTime - 0.3) < 0.02, 'resume offset from current video time: ' + syncA().currentTime)
+  assert.equal(syncA().dataset.playCount, '3', 'resume plays line audio again')
+  await fireV('play')
+
+  // シーク（再生中）: 行区間内 → その行を新しいオフセットから再生し直す
+  await setVT(10.1)
+  await fireV('seeked')
+  assert.ok(String(syncA().src).includes('index=1'))
+  assert.ok(Math.abs(syncA().currentTime - 1.1) < 0.02, 'seek within line sets audio.currentTime = t-at: ' + syncA().currentTime)
+  assert.equal(syncA().dataset.paused, '0')
+  assert.equal(syncA().dataset.playCount, '4', 'seek within line restarts line audio at new offset')
+  // シーク（行区間外: 6.5s は行1終了6.16〜行2開始9の間）→ 無音（停止）
+  await setVT(6.5)
+  await fireV('seeked')
+  assert.equal(syncA().dataset.paused, '1', 'seek outside line range stops line audio')
+  const playsAfterGap = syncA().dataset.playCount
+  // シークで別の行へ → 正しい行・オフセットで再生
+  await setVT(2.5)
+  await fireV('seeked')
+  assert.ok(String(syncA().src).includes('index=0'), 'seek back to line1 uses index=0')
+  assert.ok(Math.abs(syncA().currentTime - 0.5) < 0.02, 'seek to line1 offset: ' + syncA().currentTime)
+  assert.equal(syncA().dataset.paused, '0')
+  assert.equal(syncA().dataset.playCount, String(Number(playsAfterGap) + 1), 'seek to line restarts audio')
+
+  // 404（play reject）でも例外を出さず無音のまま続行
+  const a404 = syncA()
+  const origPlay = a404.play
+  let rejectedCalls = 0
+  a404.play = function () {
+    rejectedCalls += 1
+    return Promise.reject(new Error('HTTP 404: no audio for line'))
+  }
+  await setVT(9.1)
+  await fireV('seeked')
+  await flush(20)
+  assert.equal(rejectedCalls, 1, '404 line audio play attempted')
+  assert.ok(String(syncA().src).includes('index=1'), '404 line still updates src and continues')
+  assert.equal(rootEl.querySelector('.ce-err'), null, '404 line audio shows no error UI')
+  a404.play = origPlay
+
+  // 後始末: 停止して t=0 に戻す（後続テストへ影響させない）
+  await act(async () => {
+    const v = syncV()
+    if (v.dataset.paused !== '1') v.pause()
+    v.currentTime = 0
+    v.dispatchEvent(new win.Event('pause', { bubbles: true }))
+    v.dispatchEvent(new win.Event('timeupdate', { bubbles: true }))
+  })
+  assert.equal(syncA().dataset.paused, '1', 'sync audio stopped after test cleanup')
+}
 
 if (FAKE.length === 2 && FAKE[0] > 0) {
   const isUltra = FAKE[0] < 520

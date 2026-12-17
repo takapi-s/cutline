@@ -148,6 +148,11 @@ const CSS = `
 .ce-sub{position:absolute;transform:translate(-50%,-50%);pointer-events:auto;cursor:grab;white-space:pre;font-weight:700;user-select:none;padding:2px 6px;border:1px dashed color-mix(in srgb,var(--ui-accent) 60%,transparent);border-radius:4px;line-height:1.2;text-shadow:-2px -2px 0 var(--ui-bg-tertiary),2px -2px 0 var(--ui-bg-tertiary),-2px 2px 0 var(--ui-bg-tertiary),2px 2px 0 var(--ui-bg-tertiary),0 2px 0 var(--ui-bg-tertiary)}
 .ce-sub.is-drag{cursor:grabbing;border-color:var(--ui-accent)}
 .ce-transport{flex:none;display:flex;align-items:center;gap:8px;height:40px;padding:0 10px;border-top:1px solid var(--ui-stroke-secondary)}
+.ce-sync-note{flex:none;padding:2px 10px 4px;font-size:10.5px;line-height:1.35;color:var(--ui-text-secondary);overflow-wrap:anywhere}
+.ce-sync-audio{display:none}
+.ce-linerow .ce-laud{flex:none;font-size:10px;color:var(--ui-accent);opacity:.9}
+.ce-linerow .ce-laud.is-missing{color:var(--ui-text-quaternary);opacity:.55}
+.ce-root.is-ultra .ce-sync-note{padding:2px 8px 3px;font-size:10px}
 .ce-time{font-variant-numeric:tabular-nums;color:var(--ui-text-secondary);min-width:130px;font-size:12px}
 .ce-checkrow{display:flex;align-items:center;gap:6px;color:var(--ui-text-secondary);font-size:11px}
 .ce-vsplit{flex:none;width:8px;cursor:col-resize;position:relative;touch-action:none}
@@ -616,6 +621,39 @@ function activeIndexAt(clips, t) {
     if (isActiveAt(clips[i], t)) return i
   }
   return -1
+}
+
+/** 同期再生用の行尺: /api/project の durations（実測 wav 優先）→ 行.dur → 文字数フォールバック。 */
+function lineSyncDuration(line, index, durations) {
+  const fromLine = Number(line && line.dur)
+  if (Number.isFinite(fromLine) && fromLine > 0) return fromLine
+  const fromProject = Number(Array.isArray(durations) ? durations[index] : NaN)
+  if (Number.isFinite(fromProject) && fromProject > 0) return fromProject
+  const text = String((line && line.text) || '')
+  const chars = Array.from(text).length
+  return Math.max(0.8, chars * 0.347)
+}
+
+/** t が行 i の区間 [at, at+dur) に入る最初の行 index。無ければ -1。 */
+function lineSyncIndexAt(lines, durations, t) {
+  const list = lines || []
+  const time = Number(t) || 0
+  for (let i = 0; i < list.length; i++) {
+    const line = list[i] || {}
+    const at = Number(line.at) || 0
+    const dur = lineSyncDuration(line, i, durations)
+    if (time >= at && time < at + dur) return i
+  }
+  return -1
+}
+
+/** 実ブラウザの paused と、テスト用 media スタブの dataset.paused の両方を扱う。 */
+function mediaIsPaused(el) {
+  if (!el) return true
+  const ds = el.dataset || {}
+  if (ds.paused === '0') return false
+  if (ds.paused === '1') return true
+  return Boolean(el.paused)
 }
 
 function formatRulerLabel(seconds) {
@@ -1355,6 +1393,8 @@ export const __internals = {
   seekSeconds,
   isActiveAt,
   activeIndexAt,
+  lineSyncDuration,
+  lineSyncIndexAt,
   formatRulerLabel,
   formatTime,
   fitBox,
@@ -4269,6 +4309,9 @@ function EditorPage({ ctx }) {
   selectedRef.current = selected
   const mediaBaseRef = useRef('')
   mediaBaseRef.current = mediaBase
+  const projectLineAudio = projectQ.data
+    ? (Array.isArray(projectQ.data.line_audio) ? projectQ.data.line_audio : (Array.isArray(projectQ.data.audio_ready) ? projectQ.data.audio_ready : null))
+    : null
   const lines = doc ? doc.lines : []
   const linesRef = useRef(lines)
   linesRef.current = lines
@@ -4309,7 +4352,20 @@ function EditorPage({ ctx }) {
   const wrapRef = useRef(null)
   const videoRef = useRef(null)
   const lineAudioRef = useRef(null)
+  const syncAudioRef = useRef(null)
+  const syncLineRef = useRef(-1)
+  const syncLastOffsetRef = useRef(-1)
+  const syncDurationsRef = useRef([])
+  syncDurationsRef.current = (projectQ.data && Array.isArray(projectQ.data.durations)) ? projectQ.data.durations : []
   const bgmAudioRef = useRef(null)
+  useEffect(() => () => {
+    const a = syncAudioRef.current
+    if (a) {
+      try { a.pause() } catch (e) { /* noop */ }
+    }
+    syncLineRef.current = -1
+    syncLastOffsetRef.current = -1
+  }, [st.docKey])
 
   const rootSize = useElementSize(rootRef)
   const workSize = useElementSize(workRef)
@@ -4640,6 +4696,83 @@ function EditorPage({ ctx }) {
   }
 
   /* ---------- 動画・シーク・再生 ---------- */
+  function stopSyncedLineAudio() {
+    const a = syncAudioRef.current
+    if (a) {
+      try { a.pause() } catch (e) { /* noop */ }
+    }
+    syncLineRef.current = -1
+    syncLastOffsetRef.current = -1
+  }
+
+  function startSyncedLineAudio(index, offset, force) {
+    const a = syncAudioRef.current
+    const d = docRef.current
+    if (!a || !d || index < 0) return
+    const line = d.lines ? d.lines[index] : null
+    if (!line) return
+    const url = `${mediaUrl(mediaBaseRef.current, '/api/line_audio')}?project_dir=${encodeURIComponent(d.project_dir)}&index=${index}`
+    if (syncLineRef.current !== index || force) {
+      try { a.pause() } catch (e) { /* noop */ }
+    }
+    if (a.dataset.syncUrl !== url) {
+      a.src = url
+      a.dataset.syncUrl = url
+    }
+    a.dataset.syncIndex = String(index)
+    const off = Math.max(0, Number(offset) || 0)
+    try { a.currentTime = off } catch (e) { /* noop */ }
+    syncLineRef.current = index
+    syncLastOffsetRef.current = off
+    try {
+      const p = a.play()
+      if (p && typeof p.catch === 'function') p.catch(() => {}) // 404/未生成・自動再生ポリシーは無音のまま
+    } catch (e) {
+      /* 404/未生成は無音のまま続行 */
+    }
+  }
+
+  function syncLineAudioToVideo(force) {
+    const v = videoRef.current
+    const d = docRef.current
+    const a = syncAudioRef.current
+    if (!v || !d || !a) return
+    if (mediaIsPaused(v)) {
+      stopSyncedLineAudio()
+      return
+    }
+    const t = Number(v.currentTime || 0)
+    const idx = lineSyncIndexAt(d.lines || [], syncDurationsRef.current, t)
+    if (idx < 0) {
+      stopSyncedLineAudio()
+      return
+    }
+    const line = d.lines[idx] || {}
+    const at = Number(line.at) || 0
+    const offset = Math.max(0, t - at)
+    if (!force && idx === syncLineRef.current) return // 同じ行は二重再生しない
+    if (
+      force &&
+      idx === syncLineRef.current &&
+      syncLastOffsetRef.current >= 0 &&
+      Math.abs(syncLastOffsetRef.current - offset) < 0.02 &&
+      !mediaIsPaused(a)
+    ) {
+      return // seekTo と seeked の二重呼び出し等で同じ位置を再開始しない
+    }
+    startSyncedLineAudio(idx, offset, Boolean(force))
+  }
+
+  function onVideoPlay() {
+    setPlaying(true)
+    syncLineAudioToVideo(true)
+  }
+
+  function onVideoPause() {
+    setPlaying(false)
+    stopSyncedLineAudio()
+  }
+
   function seekTo(t) {
     const v = videoRef.current
     if (!v) return
@@ -4653,16 +4786,20 @@ function EditorPage({ ctx }) {
     }
     setOverrideIdx(null)
     setTime(next)
+    // シーク先が行区間内なら行音声もオフセットから再生（区間外は停止）。onSeeked との二重開始は sync 側で抑止
+    syncLineAudioToVideo(true)
   }
 
   function togglePlay() {
     const v = videoRef.current
     if (!v) return
-    if (v.paused) {
+    if (mediaIsPaused(v)) {
       const p = v.play()
       if (p && p.catch) p.catch(() => {})
+      if (!mediaIsPaused(v)) syncLineAudioToVideo(true) // テスト用スタブ等で onPlay が来ない場合も開始
     } else {
       v.pause()
+      stopSyncedLineAudio()
     }
   }
 
@@ -4787,6 +4924,7 @@ function EditorPage({ ctx }) {
     }
     const v = videoRef.current
     if (v) v.pause()
+    stopSyncedLineAudio()
   }
 
   function onClipPointerMove(e) {
@@ -4848,6 +4986,7 @@ function EditorPage({ ctx }) {
     }
     const v = videoRef.current
     if (v) v.pause()
+    stopSyncedLineAudio()
   }
 
   function onSubPointerMove(e) {
@@ -4978,6 +5117,7 @@ function EditorPage({ ctx }) {
     const v = videoRef.current
     if (!v) return
     setTime(v.currentTime || 0)
+    syncLineAudioToVideo(false)
     if (overrideRef.current !== null && !dragRef.current && !posDragRef.current) setOverrideIdx(null)
     if (!v.paused && followRef.current) {
       const el = tlScrollRef.current
@@ -5095,6 +5235,14 @@ function EditorPage({ ctx }) {
     }
   }
 
+  const lineAudioReadyAt = (i) => {
+    if (!Array.isArray(projectLineAudio) || i < 0 || i >= projectLineAudio.length) return null
+    return Boolean(projectLineAudio[i])
+  }
+  const missingAudioCount = doc && Array.isArray(projectLineAudio)
+    ? doc.lines.reduce((n, _l, i) => n + (lineAudioReadyAt(i) === false ? 1 : (i >= projectLineAudio.length ? 1 : 0)), 0)
+    : 0
+
   const clipEls = clipLayout.items.map((item) => {
     const line = lines[item.index]
     const cls =
@@ -5111,7 +5259,9 @@ function EditorPage({ ctx }) {
       'div',
       {
         className: cls,
-        title: `#${item.index + 1}${line.locked ? ' 🔒ロック中' : ''}  ${Number(line.at || 0).toFixed(2)}s  +${Number(line.dur || 0).toFixed(2)}s\n${line.text}`,
+        title: `#${item.index + 1}${line.locked ? ' 🔒ロック中' : ''}  ${Number(line.at || 0).toFixed(2)}s  +${Number(line.dur || 0).toFixed(2)}s\n${line.text}` +
+          (lineAudioReadyAt(item.index) === true ? '\n♪ 行音声あり'
+            : lineAudioReadyAt(item.index) === false ? '\n♪ 行音声未生成（再レンダーで生成）' : ''),
         style: {
           left: item.left + 'px',
           width: item.width + 'px',
@@ -5168,8 +5318,9 @@ function EditorPage({ ctx }) {
     )
   }
 
-  const listRows = lines.map((line, i) =>
-    jsxs(
+  const listRows = lines.map((line, i) => {
+    const audioReady = lineAudioReadyAt(i)
+    return jsxs(
       'div',
       {
         className: 'ce-linerow' + (i === selected ? ' is-sel' : '') + (line.locked ? ' is-locked' : ''),
@@ -5179,11 +5330,19 @@ function EditorPage({ ctx }) {
           jsx('span', { className: 'ce-lno', children: String(i + 1) + (line.locked ? '🔒' : '') }, 'n'),
           jsx('span', { className: 'ce-lat', children: Number(line.at || 0).toFixed(2) + 's' }, 'a'),
           jsx('span', { className: 'ce-ltxt', children: line.text }, 't'),
+          audioReady === null
+            ? null
+            : jsx('span', {
+                className: 'ce-laud' + (audioReady ? '' : ' is-missing'),
+                title: audioReady ? '行音声あり（動画再生時に同期再生）' : '行音声未生成（再レンダーで生成）',
+                'aria-label': audioReady ? '行音声あり' : '行音声未生成',
+                children: '♪',
+              }, 'aud'),
         ],
       },
       'row' + i
     )
-  )
+  })
 
   const histEntries = (historyQ.data && historyQ.data.entries) || []
   const histRows = histEntries.map((e, hi) => {
@@ -6020,11 +6179,16 @@ function EditorPage({ ctx }) {
             src: mediaBase ? mediaUrl(mediaBase, doc.video.url) : undefined,
             playsInline: true,
             onTimeUpdate: onVideoTimeUpdate,
-            onPlay: () => setPlaying(true),
-            onPause: () => setPlaying(false),
+            onPlay: onVideoPlay,
+            onPause: onVideoPause,
             onSeeked: () => {
               const v = videoRef.current
               if (v) setTime(v.currentTime || 0)
+              syncLineAudioToVideo(true)
+            },
+            onEnded: () => {
+              setPlaying(false)
+              stopSyncedLineAudio()
             },
           },
           'v'
@@ -6190,6 +6354,13 @@ function EditorPage({ ctx }) {
                               ),
                               jsx('audio', { ref: lineAudioRef, preload: 'none' }, 'la-audio'),
                               jsx('audio', {
+                                ref: syncAudioRef,
+                                className: 'ce-sync-audio',
+                                preload: 'auto',
+                                'data-ce-line-audio-sync': '1',
+                                'aria-hidden': 'true',
+                              }, 'la-sync-audio'),
+                              jsx('audio', {
                                 ref: bgmAudioRef,
                                 preload: 'none',
                                 onPlay: () => setBgmPlaying(true),
@@ -6213,6 +6384,14 @@ function EditorPage({ ctx }) {
                           },
                           'transport'
                         ),
+                        doc && missingAudioCount > 0
+                          ? jsx('div', {
+                              className: 'ce-sync-note',
+                              role: 'status',
+                              title: '行音声（lines/*.wav）が未生成の行があります。再レンダーで生成されます。',
+                              children: `行音声: 音声未生成の行があります（再レンダーで生成） — ${missingAudioCount}行`,
+                            }, 'sync-note')
+                          : null,
                       ],
                     },
                     'preview'

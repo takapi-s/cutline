@@ -273,6 +273,7 @@ def project(script_path: str = Query(...), project_dir: str = Query(...),
     sv = _safe(source_video, MEDIA_ROOTS)
     script = collab.normalize_script(_load(sp))
     durations = _line_durations(pd, script)
+    audio_ready = project_files.line_audio_ready(pd, script)
     peaks = project_files.line_peaks(pd, script)
     size = _probe_size(sv)
     lines = []
@@ -282,6 +283,7 @@ def project(script_path: str = Query(...), project_dir: str = Query(...),
         "script": {"meta": script.get("meta", {}), "lines": lines},
         "revision": script["revision"],
         "durations": [round(d, 3) for d in durations],
+        "line_audio": audio_ready,
         "peaks": peaks,
         "video": {"path": str(sv), "url": f"/media?path={quote(str(sv))}", **size},
         "project_dir": str(pd),

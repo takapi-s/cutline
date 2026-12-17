@@ -35,6 +35,15 @@ def estimate_duration(text: str) -> float:
     return max(0.8, len(text) * 0.347)
 
 
+def line_audio_ready(project_dir: Path, script: dict) -> list[bool]:
+    """行ごとの音声 wav（lines/NNN-*.wav）が生成済みかどうか。UI の同期再生・未生成注記用。"""
+    out: list[bool] = []
+    for i in range(len(script.get("lines", []))):
+        path = line_audio_path(project_dir, i)
+        out.append(bool(path and path.is_file()))
+    return out
+
+
 def line_durations(project_dir: Path, script: dict) -> list[float]:
     """台本の行ごとの実尺（秒）。lines/ の wav を優先し、無ければ推定。"""
     out: list[float] = []
