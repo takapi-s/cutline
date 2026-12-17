@@ -83,6 +83,15 @@ node tests/helpers/ui_browser_probe.mjs
 - `desktop/src/plugin.ts` を変更したら必ず `npm run typecheck && npm run build` を実行して `desktop/plugin.js` も更新する。`tests/test_build_freshness.py` が再ビルド結果とコミット済み生成物の一致を検査する（node や `node_modules` が無い環境では理由を明示して skip。CI では `npm ci` 後に実行）。
 - `ui_browser_probe.mjs` / `plugin_render_probe.mjs` は `npm ci` 後のローカル `node_modules` を優先利用し、従来の `CE_PNPM_DIR` / `CE_HERMES_AGENT_DIR`（hermes-agent の pnpm ストア）経路にもフォールバックする。Chromium が未取得なら `npx playwright install chromium`（ユーザー領域のみ）を実行する。
 
+### CI（GitHub Actions）
+
+`.github/workflows/ci.yml` で public リポジトリの push / pull_request / workflow_dispatch に対して次を実行する（private にも同内容を置き、`scripts/sync_cutline_public.py` が `.github/` ごと同期する）。
+
+- `python`: ubuntu-latest × Python 3.12 / 3.13。`ffmpeg` を apt で導入し、`astral-sh/setup-uv` → `uv sync --dev` → `uv run pytest tests -q`
+- `frontend`: Node 22 + `npm ci` → `npm run typecheck` → `npm run build` → `git diff --exit-code -- desktop/plugin.js`（生成物 freshness）→ `node --check` → `plugin_probe.mjs` → `plugin_render_probe.mjs`
+- `browser`: Node 22 + `npm ci` → `npx playwright install --with-deps chromium` → `node tests/helpers/ui_browser_probe.mjs`（153 checks、skip 出力なら失敗）
+- `hermes plugins validate` は hermes 本体の導入が重いため CI では実行しない。ローカルでは `hermes plugins validate hermes-plugin/cutline --json`（public ルートなら `hermes plugins validate . --json`）で確認する。
+
 ## 仕組み
 
 - エディタサーバーはこのパッケージに同梱（`server/app.py`）。旧「リポジトリ直下の `editor/` + 別 systemd unit」は不要。
@@ -213,7 +222,7 @@ CUTLINE_MEDIA_BASE=http://editor-host:8770
 
 ### 公開リポジトリへの同期（private 開発者向け）
 
-private の `scripts/sync_cutline_public.py` が `dashboard/` `desktop/`（`desktop/src/**` 含む） `server/` `skills/`、トップファイル（`plugin.yaml`, `__init__.py`, `schemas.py`, `tools.py`, `README.md`, `LICENSE`, `pyproject.toml`, `uv.lock`, `package.json`, `package-lock.json`, `tsconfig.json`, `scripts/build.mjs`）と Cutline のテストを public リポジトリへ同期し（`node_modules/` は同期せず .gitignore）、個人文字列（ユーザー名・ホスト・個人パス・端末名など）をサニタイズする。禁止パターンは **テキストファイル**（UTF-8 として decode できるもの）を全走査して検査し、バイナリファイルは decode エラー時にスキップする。`--check` は書き込まずに差分と禁止パターンの有無だけを検証する。
+private の `scripts/sync_cutline_public.py` が `dashboard/` `desktop/`（`desktop/src/**` 含む） `.github/` `server/` `skills/`、トップファイル（`plugin.yaml`, `__init__.py`, `schemas.py`, `tools.py`, `README.md`, `LICENSE`, `pyproject.toml`, `uv.lock`, `package.json`, `package-lock.json`, `tsconfig.json`, `scripts/build.mjs`）と Cutline のテストを public リポジトリへ同期し（`node_modules/` は同期せず .gitignore）、個人文字列（ユーザー名・ホスト・個人パス・端末名など）をサニタイズする。禁止パターンは **テキストファイル**（UTF-8 として decode できるもの）を全走査して検査し、バイナリファイルは decode エラー時にスキップする。`--check` は書き込まずに差分と禁止パターンの有無だけを検証する。
 
 ## 右パネルのペイン（`host.openWorkspace` / `surface: 'tool-panel'`）
 
