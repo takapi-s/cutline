@@ -327,7 +327,7 @@ const blankDoc = (scriptPath, projectDir) => {
     script_path: scriptPath || scripts[0].path,
     project_dir: projectDir || '/data/projects/demo-render',
     revision: 1,
-    script: { meta: { audio: {} }, lines: [{ id: 'L0001', at: 0, text: 'テスト行', dur: 4, locked: false }] },
+    script: { meta: { audio: {} }, lines: [{ id: 'L0001', at: 0.2, text: 'テスト行', dur: 4, locked: false }] },
     durations: [4],
     line_audio: [true],
     peaks: [[0.2, 0.7, 0.3, 0.8, 0.1, 0.6, 0.4, 0.9]],
@@ -1216,6 +1216,11 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
         }
       })
       const volBefore = await page.evaluate(() => document.querySelector('.ce-stage video').volume)
+      await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = 0.3 } catch (e) {} }
+      })
+      await page.waitForTimeout(120)
       await page.locator('.ce-transport button').first().click()
       await page.waitForTimeout(350)
       const syncState = await page.evaluate(() => {
@@ -1247,6 +1252,117 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
         return { videoPaused: v ? v.paused : null, audioPaused: a ? a.paused : null }
       })
       check('browser sync: pausing video pauses the synced line audio', pausedState.videoPaused === true && pausedState.audioPaused === true, pausedState)
+
+      /* ---- 行一覧のタイムスタンプクリックで at へシーク ---- */
+      const tabList = page.locator('.ce-tabs button', { hasText: '行一覧' })
+      if (await tabList.count()) { await tabList.first().click(); await page.waitForTimeout(150) }
+      const latBtn = page.locator('.ce-linerow .ce-lat')
+      const latCount = await latBtn.count()
+      const latInfo = latCount ? await page.evaluate(() => {
+        const b = document.querySelector('.ce-linerow .ce-lat')
+        return { tag: b ? b.tagName : '', type: b ? b.getAttribute('type') : '', title: b ? b.getAttribute('title') : '', aria: b ? b.getAttribute('aria-label') : '', text: b ? b.textContent : '' }
+      }) : null
+      await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = 0.7 } catch (e) {} }
+      })
+      await page.waitForTimeout(80)
+      if (latCount) { await latBtn.first().click(); await page.waitForTimeout(150) }
+      const latAfter = await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        const time = document.querySelector('.ce-time')
+        return { t: v ? v.currentTime : -1, paused: v ? v.paused : null, timeText: time ? time.textContent : '', sel: document.querySelectorAll('.ce-linerow.is-sel').length }
+      })
+      check('browser list: timestamp is a button with title/aria and click seeks video to line at (0.2s), keeps paused',
+        latCount > 0 && latInfo && latInfo.tag === 'BUTTON' && latInfo.type === 'button' && latInfo.title === 'この時刻へ移動' && String(latInfo.aria).includes('行1 の時刻へ移動')
+        && Math.abs(latAfter.t - 0.2) < 0.15 && latAfter.paused === true && latAfter.sel === 1 && latAfter.timeText.includes('0:00.20'),
+        { latInfo, latAfter, latCount })
+
+      /* ---- プレイヘッドをドラッグしてスクラブ ---- */
+      await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = 0 } catch (e) {} }
+      })
+      await page.waitForTimeout(100)
+      const phBox = await page.evaluate(() => {
+        const c = document.querySelector('.ce-tlcontent')
+        const p = document.querySelector('.ce-playhead')
+        if (!c || !p) return null
+        const cr = c.getBoundingClientRect()
+        const pr = p.getBoundingClientRect()
+        return { cl: cr.left, cw: cr.width, ct: cr.top, ch: cr.height, px: pr.left + pr.width / 2, py: pr.top + Math.min(18, pr.height / 2), hit: getComputedStyle(p).pointerEvents, cursor: getComputedStyle(p).cursor }
+      })
+      if (phBox) {
+        await page.mouse.move(phBox.px, phBox.py)
+        await page.mouse.down()
+        await page.mouse.move(phBox.px + 120, phBox.py, { steps: 6 })
+        const duringDrag = await page.evaluate(() => {
+          const p = document.querySelector('.ce-playhead')
+          return { isDrag: p ? p.classList.contains('is-drag') : false, t: document.querySelector('.ce-stage video')?.currentTime ?? -1 }
+        })
+        await page.mouse.up()
+        await page.waitForTimeout(120)
+        const afterDrag = await page.evaluate(() => {
+          const p = document.querySelector('.ce-playhead')
+          const v = document.querySelector('.ce-stage video')
+          return { isDrag: p ? p.classList.contains('is-drag') : false, t: v ? v.currentTime : -1, timeText: (document.querySelector('.ce-time') || {}).textContent || '' }
+        })
+        check('browser timeline: playhead is draggable (pointer-events/cursor) and dragging right scrubs currentTime forward',
+          phBox.hit === 'auto' && phBox.cursor === 'ew-resize' && duringDrag.isDrag === true && afterDrag.isDrag === false && afterDrag.t > 0.25,
+          { phBox, duringDrag, afterDrag })
+      } else {
+        check('browser timeline: playhead exists for drag test', false, 'missing .ce-playhead/.ce-tlcontent')
+      }
+
+      /* ---- 背景クリックシークは維持 ---- */
+      await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = 0 } catch (e) {} }
+      })
+      await page.waitForTimeout(80)
+      const bgBox = await page.evaluate(() => {
+        const c = document.querySelector('.ce-tlcontent')
+        if (!c) return null
+        const r = c.getBoundingClientRect()
+        return { x: r.left + r.width * 0.5, y: r.top + 10 }
+      })
+      if (bgBox) {
+        await page.mouse.click(bgBox.x, bgBox.y)
+        await page.waitForTimeout(120)
+        const bgAfter = await page.evaluate(() => ({ t: document.querySelector('.ce-stage video')?.currentTime ?? -1 }))
+        check('browser timeline: background click on ruler/content still seeks', bgAfter.t > 0.2, bgAfter)
+      } else {
+        check('browser timeline: content exists for background click test', false, 'missing .ce-tlcontent')
+      }
+
+      /* ---- クリップドラッグは維持（動画は止まり at が移動） ---- */
+      await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = 0 } catch (e) {} }
+      })
+      await page.waitForTimeout(120)
+      const clipDrag = await page.evaluate(() => {
+        const c = document.querySelector('.ce-clip')
+        if (!c) return null
+        const r = c.getBoundingClientRect()
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left }
+      })
+      if (clipDrag) {
+        await page.mouse.move(clipDrag.x, clipDrag.y)
+        await page.mouse.down()
+        await page.mouse.move(clipDrag.x + 30, clipDrag.y, { steps: 5 })
+        await page.mouse.up()
+        await page.waitForTimeout(120)
+        const clipAfter = await page.evaluate(() => {
+          const c = document.querySelector('.ce-clip')
+          const v = document.querySelector('.ce-stage video')
+          return { left: c ? c.getBoundingClientRect().left : -1, paused: v ? v.paused : null }
+        })
+        check('browser timeline: clip drag still works (clip moved, video paused, playhead unaffected)', clipAfter.left > clipDrag.left + 5 && clipAfter.paused === true, { clipDrag, clipAfter })
+      } else {
+        check('browser timeline: clip exists for drag regression', false, 'missing .ce-clip')
+      }
+
       // 後始末: 動画を先頭へ戻す
       await page.evaluate(() => {
         const v = document.querySelector('.ce-stage video')

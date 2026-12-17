@@ -188,7 +188,9 @@ const CSS = `
 .ce-linerow:hover{background:var(--ui-row-hover-background)}
 .ce-linerow.is-sel{background:var(--ui-row-active-background);color:var(--ui-text-primary)}
 .ce-linerow .ce-lno{color:var(--ui-text-tertiary);width:22px;flex:none;font-variant-numeric:tabular-nums}
-.ce-linerow .ce-lat{color:var(--ui-accent);width:46px;flex:none;font-variant-numeric:tabular-nums}
+.ce-linerow .ce-lat{appearance:none;-webkit-appearance:none;border:0;background:transparent;padding:1px 2px;margin:-1px -2px;font:inherit;text-align:left;color:var(--ui-accent);width:46px;flex:none;font-variant-numeric:tabular-nums;cursor:pointer;line-height:inherit;white-space:nowrap;border-radius:3px}
+.ce-linerow .ce-lat:hover{text-decoration:underline;color:var(--ui-text-primary);background:var(--ui-row-hover-background)}
+.ce-linerow .ce-lat:focus-visible{outline:1px solid var(--ui-accent);outline-offset:1px}
 .ce-linerow .ce-ltxt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .ce-hsplit{flex:none;height:8px;cursor:row-resize;position:relative;touch-action:none}
 .ce-hsplit::after{content:'';position:absolute;left:50%;top:3px;height:2px;width:44px;margin-left:-22px;border-radius:2px;background:var(--ui-stroke-secondary)}
@@ -221,7 +223,9 @@ const CSS = `
 .ce-clipno{font-weight:700;font-size:10.5px}
 .ce-cliptxt{display:none;overflow:hidden;text-overflow:ellipsis}
 .ce-clip.is-wide .ce-cliptxt{display:block}
-.ce-playhead{position:absolute;top:0;width:2px;margin-left:-1px;background:var(--ui-red);pointer-events:none;z-index:20}
+.ce-playhead{position:absolute;top:0;width:2px;margin-left:-1px;background:var(--ui-red);pointer-events:auto;cursor:ew-resize;touch-action:none;z-index:20}
+.ce-playhead::after{content:'';position:absolute;top:0;bottom:0;left:-6px;right:-6px}
+.ce-playhead.is-drag{cursor:grabbing}
 .ce-log{flex:none;height:34px;overflow:auto;padding:4px 10px;border-top:1px solid var(--ui-stroke-secondary);font-family:var(--font-mono,monospace);font-size:10px;color:var(--ui-text-tertiary);white-space:pre-wrap}
 .ce-status{flex:none;display:flex;align-items:center;gap:6px;min-height:22px;padding:2px 12px;border-top:1px solid var(--ui-stroke-secondary);font-size:11px;line-height:16px;color:var(--ui-text-secondary);white-space:nowrap;overflow:hidden}
 .ce-status .ce-msg{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
@@ -4332,6 +4336,7 @@ function EditorPage({ ctx }) {
   const [jobOut, setJobOut] = useState('')
   const [jobTail, setJobTail] = useState('')
   const [fitNonce, setFitNonce] = useState(0)
+  const [playheadDragging, setPlayheadDragging] = useState(false)
 
   const zoomRef = useRef(1)
   zoomRef.current = zoom
@@ -4349,6 +4354,7 @@ function EditorPage({ ctx }) {
   const previewPaneRef = useRef(null)
   const stageRef = useRef(null)
   const tlScrollRef = useRef(null)
+  const tlContentRef = useRef(null)
   const wrapRef = useRef(null)
   const videoRef = useRef(null)
   const lineAudioRef = useRef(null)
@@ -4847,6 +4853,7 @@ function EditorPage({ ctx }) {
   const dragRef = useRef(null)
   const posDragRef = useRef(null)
   const splitRef = useRef(null)
+  const playheadDragRef = useRef(null)
   const pendingScrollRef = useRef(null)
 
   function replaceDoc(next) {
@@ -4885,8 +4892,21 @@ function EditorPage({ ctx }) {
     setOverrideIdx(index)
   }
 
+  /** 行の時刻へシークしてその行を選択（行一覧タイムスタンプのクリック/Enter）。 */
+  function jumpLineToAt(index, at) {
+    seekTo(Number(at) || 0)
+    selectClip(index)
+  }
+
   /** ドラッグ取消（Esc）。開始前のドキュメントへ戻す。 */
   function cancelDrag() {
+    if (playheadDragRef.current) {
+      const pg = playheadDragRef.current
+      playheadDragRef.current = null
+      try { if (pg.target && pg.target.releasePointerCapture && pg.pointerId !== undefined) pg.target.releasePointerCapture(pg.pointerId) } catch (err) { /* noop */ }
+      setPlayheadDragging(false)
+      return true
+    }
     const g = dragRef.current
     if (g) {
       dragRef.current = null
@@ -4901,6 +4921,70 @@ function EditorPage({ ctx }) {
       return true
     }
     return false
+  }
+
+  /** プレイヘッドのドラッグ位置 → タイムライン内容左端基準で時刻へ変換してシーク。 */
+  function playheadScrubAt(clientX, contentEl) {
+    const content = contentEl || tlContentRef.current
+    if (!content) return
+    const rect = content.getBoundingClientRect()
+    if (!rect || rect.width <= 0) return
+    const max = docRef.current && docRef.current.video ? (docRef.current.video.duration || null) : null
+    const x = clamp(Number(clientX) - rect.left, 0, rect.width)
+    seekTo(seekSeconds(x, pxRef.current, max))
+  }
+
+  function playheadMaybeAutoScroll(clientX) {
+    const sc = tlScrollRef.current
+    if (!sc) return
+    const r = sc.getBoundingClientRect()
+    if (!r || r.width <= 0) return
+    const edge = 24
+    if (clientX < r.left + edge) sc.scrollLeft = Math.max(0, sc.scrollLeft - (r.left + edge - clientX))
+    else if (clientX > r.right - edge) sc.scrollLeft += clientX - (r.right - edge)
+  }
+
+  function onPlayheadPointerDown(e) {
+    if (e.button !== undefined && e.button !== 0) return
+    e.stopPropagation()
+    e.preventDefault()
+    const target = e.currentTarget
+    const content = tlContentRef.current || (target && target.parentElement)
+    playheadDragRef.current = { pointerId: e.pointerId, content, target }
+    try {
+      if (target && target.setPointerCapture && e.pointerId !== undefined) target.setPointerCapture(e.pointerId)
+    } catch (err) {
+      /* noop */
+    }
+    const v = videoRef.current
+    if (v && !mediaIsPaused(v)) {
+      try { v.pause() } catch (err) { /* noop */ }
+      setPlaying(false)
+    }
+    stopSyncedLineAudio()
+    setPlayheadDragging(true)
+    // クリックだけ（動かさず release）でもその位置へシーク（背景クリック相当）
+    playheadScrubAt(e.clientX, content)
+  }
+
+  function onPlayheadPointerMove(e) {
+    if (!playheadDragRef.current) return
+    e.stopPropagation()
+    playheadMaybeAutoScroll(e.clientX)
+    playheadScrubAt(e.clientX, playheadDragRef.current.content)
+  }
+
+  function onPlayheadPointerUp(e) {
+    const g = playheadDragRef.current
+    if (!g) return
+    e.stopPropagation()
+    playheadDragRef.current = null
+    try {
+      if (g.target && g.target.releasePointerCapture && g.pointerId !== undefined) g.target.releasePointerCapture(g.pointerId)
+    } catch (err) {
+      /* noop */
+    }
+    setPlayheadDragging(false)
   }
 
   function onClipPointerDown(index, e) {
@@ -5328,7 +5412,24 @@ function EditorPage({ ctx }) {
         onClick: () => selectClip(i),
         children: [
           jsx('span', { className: 'ce-lno', children: String(i + 1) + (line.locked ? '🔒' : '') }, 'n'),
-          jsx('span', { className: 'ce-lat', children: Number(line.at || 0).toFixed(2) + 's' }, 'a'),
+          jsx('button', {
+            type: 'button',
+            className: 'ce-lat',
+            title: 'この時刻へ移動',
+            'aria-label': `行${i + 1} の時刻へ移動`,
+            onClick: (e) => {
+              e.stopPropagation()
+              jumpLineToAt(i, line.at)
+            },
+            onKeyDown: (e) => {
+              if (e.key === 'Enter' || e.key === ' ' || e.code === 'Space') {
+                e.preventDefault()
+                e.stopPropagation()
+                jumpLineToAt(i, line.at)
+              }
+            },
+            children: Number(line.at || 0).toFixed(2) + 's',
+          }, 'a'),
           jsx('span', { className: 'ce-ltxt', children: line.text }, 't'),
           audioReady === null
             ? null
@@ -6625,11 +6726,12 @@ function EditorPage({ ctx }) {
                     children: jsxs(
                         'div',
                         {
+                          ref: tlContentRef,
                           className: 'ce-tlcontent',
                           style: { width: Math.max(1, contentW) + 'px' },
                           onPointerDown: (e) => {
                             if (!doc) return
-                            if (e.target && e.target.closest && e.target.closest('.ce-clip')) return
+                            if (e.target && e.target.closest && (e.target.closest('.ce-clip') || e.target.closest('.ce-playhead'))) return
                             const rect = e.currentTarget.getBoundingClientRect()
                             const x = e.clientX - rect.left
                             seekTo(seekSeconds(x, pxRef.current, doc.video.duration || null))
@@ -6669,11 +6771,15 @@ function EditorPage({ ctx }) {
                                 }, 'ghost')
                               : null,
                             jsx('div', {
-                              className: 'ce-playhead',
+                              className: 'ce-playhead' + (playheadDragging ? ' is-drag' : ''),
                               style: {
                                 left: secondsToPx(time, pxPerSec) + 'px',
                                 height: RULER_H + VTRACK_H + geom.lanesHeight + 'px',
                               },
+                              onPointerDown: onPlayheadPointerDown,
+                              onPointerMove: onPlayheadPointerMove,
+                              onPointerUp: onPlayheadPointerUp,
+                              onPointerCancel: onPlayheadPointerUp,
                             }, 'head'),
                           ],
                         },

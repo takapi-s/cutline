@@ -823,6 +823,27 @@ paneVisible = false
   await click(buttonIn(rootEl, '行一覧'))
   assert.equal(rootEl.querySelectorAll('.ce-laud').length, 2, 'line list shows audio presence marks')
   assert.equal(rootEl.querySelectorAll('.ce-laud.is-missing').length, 1, 'missing line audio mark is subtle is-missing')
+  // 行一覧のタイムスタンプは button で、クリックで選択＋動画を at へシーク（行全体クリックは選択のみのまま）
+  const latBtn0 = rootEl.querySelector('.ce-linerow .ce-lat')
+  assert.ok(latBtn0 && latBtn0.tagName === 'BUTTON', 'line timestamp is a button: ' + (latBtn0 && latBtn0.tagName))
+  assert.equal(latBtn0.getAttribute('type'), 'button')
+  assert.equal(latBtn0.getAttribute('title'), 'この時刻へ移動')
+  assert.ok(String(latBtn0.getAttribute('aria-label') || '').includes('行1 の時刻へ移動'), 'timestamp aria-label: ' + latBtn0.getAttribute('aria-label'))
+  await click(latBtn0)
+  await flush(20)
+  assert.ok(Math.abs(Number(syncV().currentTime) - 2) < 0.02, 'timestamp click seeks video to line at(2s): ' + syncV().currentTime)
+  assert.ok(String(rootEl.querySelector('.ce-time').textContent).includes('0:02.00'), 'time display updated after timestamp click: ' + rootEl.querySelector('.ce-time').textContent)
+  assert.ok(rootEl.querySelector('.ce-linerow.is-sel .ce-lat'), 'timestamp click selects that line')
+  await setVT(0)
+  await fireV('timeupdate')
+  const latBtnKb = rootEl.querySelector('.ce-linerow .ce-lat')
+  await act(async () => {
+    latBtnKb.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }))
+  })
+  await flush(20)
+  assert.ok(Math.abs(Number(syncV().currentTime) - 2) < 0.02, 'timestamp button Enter key also seeks to line at: ' + syncV().currentTime)
+  await setVT(0)
+  await fireV('timeupdate')
   await click(buttonIn(rootEl, '字幕'))
 
   // 再生開始（t=0 は行区間外なので無音のまま）
@@ -915,6 +936,45 @@ paneVisible = false
     v.dispatchEvent(new win.Event('timeupdate', { bubbles: true }))
   })
   assert.equal(syncA().dataset.paused, '1', 'sync audio stopped after test cleanup')
+
+  // 赤いプレイヘッドのドラッグスクラブ（jsdom で content の矩形を固定）
+  const contentEl = rootEl.querySelector('.ce-tlcontent')
+  const phEl = rootEl.querySelector('.ce-playhead')
+  assert.ok(contentEl && phEl, 'timeline content and playhead exist')
+  contentEl.getBoundingClientRect = () => ({ left: 0, top: 0, right: 600, width: 600, bottom: 200, height: 200, x: 0, y: 0, toJSON() {} })
+  const firePtr = async (el, type, clientX) => {
+    await act(async () => {
+      el.dispatchEvent(new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX, clientY: 10 }))
+    })
+  }
+  await setVT(0)
+  await fireV('timeupdate')
+  await firePtr(phEl, 'pointerdown', 150)
+  await flush(10)
+  const tDown = Number(syncV().currentTime)
+  assert.ok(tDown > 0, 'playhead pointerdown seeks to clicked position: ' + tDown)
+  assert.ok(phEl.className.includes('is-drag'), 'playhead has is-drag while dragging')
+  await firePtr(phEl, 'pointermove', 300)
+  await flush(10)
+  const tMove = Number(syncV().currentTime)
+  assert.ok(tMove > tDown + 0.1, 'playhead pointermove scrubs time forward: ' + tDown + ' -> ' + tMove)
+  assert.ok(String(rootEl.querySelector('.ce-time').textContent).indexOf('0:00') !== 0 || tMove >= 1, 'time display follows playhead drag: ' + rootEl.querySelector('.ce-time').textContent)
+  await firePtr(phEl, 'pointerup', 300)
+  await flush(10)
+  assert.equal(phEl.className.includes('is-drag'), false, 'playhead drag state cleared on pointerup')
+  await setVT(0)
+  await fireV('timeupdate')
+  await firePtr(phEl, 'pointerdown', 220)
+  await firePtr(phEl, 'pointerup', 220)
+  await flush(10)
+  assert.ok(Number(syncV().currentTime) > 0, 'playhead click without move still seeks')
+  await setVT(0)
+  await fireV('timeupdate')
+  await firePtr(contentEl, 'pointerdown', 90)
+  await flush(10)
+  assert.ok(Number(syncV().currentTime) > 0, 'background timeline click still seeks after playhead hit area change')
+  await setVT(0)
+  await fireV('timeupdate')
 }
 
 if (FAKE.length === 2 && FAKE[0] > 0) {

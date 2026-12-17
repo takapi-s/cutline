@@ -324,7 +324,7 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
 
 ### 実ブラウザでの UI 回帰検証
 
-`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、93 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
+`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、97 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
 `DialogContent` 相当の shell/body 構造・半透明 `--ui-bg-*` を再現した環境で、計算後の CSS 値とレイアウトを検証する
 （`pytest tests/test_plugin_desktop.py::test_ui_browser_probe` から実行）。確認項目: 新規台本モーダルのカード不透明
 （背景 alpha=1）・濃いスクリム（alpha>=0.4）・コントラスト・入力欄高さ・Esc・フォーカス、Dialog の 2 カラム
@@ -518,6 +518,8 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 - ヘッダー: ラベル付きの **台本** プルダウン・**元動画** 専用フィールド・折りたたみ **作業先**、「編集対象を開く」、保存状態バッジ
   （未保存 → 保存中… → 保存済み → 保存失敗）、「再レンダーが必要」バッジ（台本が render.mp4 より新しい）、保存、mix-only、再レンダー
 - プレビュー: 動画＋字幕オーバーレイ（ドラッグで pos 変更）、下に再生/停止・現在時刻・「この行の音声」・「再生に追従」
+  - **行一覧のタイムスタンプ**: 各行の `.ce-lat` は `<button type="button" title="この時刻へ移動" aria-label="行N の時刻へ移動">`。クリック/Enter/Space でその行を選択＋動画を `at` へシーク（再生状態は変えない）。行全体クリックは従来どおり選択のみ。
+  - **タイムラインの再生ヘッド**: `.ce-playhead` は `pointer-events:auto`・`cursor:ew-resize`・左右 ±6px の透明ヒット領域（`::after`）を持ち、pointerdown で再生中なら一時停止してドラッグ開始（pointer capture）、pointermove で content 左端基準・`seekSeconds` 換算・0〜動画長 clamp のスクラブ、pointerup/cancel で終了（`.is-drag` で grabbing）。動かさずクリックだけでもその位置へシーク。playhead の pointerdown は `stopPropagation` し背景クリックシークやクリップドラッグへ干渉しない（既存の背景クリックシーク・クリップドラッグは維持）。Esc 中はキャンセル。
   - **再生は「元動画の音声＋台本の行音声（合成済みの行のみ）」を重ねる**: 動画再生中、行 `i` の区間 `at <= video.currentTime < at + dur`（`dur` は `/api/project` の `durations` / 行の `dur`、無ければ文字数フォールバック `max(0.8, 文字数 × 0.347)`）で `/api/line_audio?project_dir=…&index=i` を専用 `HTMLAudioElement` 1 つで再生する。行頭を跨いだら開始し、同じ行は二重再生しない。動画の音量（`video.volume`）は触らず、行音声は既定 1.0。
   - 一時停止で行音声も停止、再開で現在位置のオフセットから継続。シーク（タイムラインクリップ移動を含む）時は再生中の行音声を停止し、シーク先が行区間内なら `audio.currentTime = t - at` から再生、区間外なら無音。行切替で前の行を停止する。
   - 行音声は**レンダー後に `projects/<proj>/lines/NNN-*.wav` が存在する行のみ**鳴る。未生成の行は 404 でも例外・エラー表示にせず無音のまま続行する（`play()` の reject は握りつぶす）。台本に未生成の行がある場合はプレーヤー下に「音声未生成の行があります（再レンダーで生成） — N行」の小さな注記を出し、行一覧の `♪` 印（`.ce-laud.is-missing`）とクリップの title で音声あり/未生成を区別する（`/api/project` の `line_audio` 配列）。既存の「この行の音声」ボタン（個別再生）はそのまま。
