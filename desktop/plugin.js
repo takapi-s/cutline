@@ -1409,7 +1409,6 @@ export const __internals = {
   ttsCommandFromInput,
   ttsLifecycleInfo,
   ttsStartTimeoutOf,
-  ttsFetchTimeoutMs,
   ttsWillWaitStart,
   ttsWaitOrFallback,
   NARROW_W,
@@ -2168,6 +2167,8 @@ function VideoPicker({
 
 /* ------------------------------------------------------------------ 音声（TTS）設定 */
 
+// 非同期起動（POST /tts/start）後の状態ポーリング間隔。ゲートウェイの 60 秒上限を避けるため同期待ちしない
+const TTS_START_POLL_MS = 1500
 const TTS_PROVIDER_LABELS = {
   'irodori-openai': 'Irodori-TTS',
   qwen3tts: 'Qwen3-TTS（ローカル）',
@@ -2270,10 +2271,6 @@ function ttsStartTimeoutOf(provider, form) {
   return Math.min(600, Math.max(1, Math.round(val)))
 }
 
-function ttsFetchTimeoutMs(provider, form) {
-  return (ttsStartTimeoutOf(provider, form) + 45) * 1000
-}
-
 function ttsLifecycleInfo(provider, form) {
   const p = provider || {}
   const lc = p.lifecycle || {}
@@ -2286,16 +2283,20 @@ function ttsLifecycleInfo(provider, form) {
     hasStart = Boolean(lc.has_start_command !== undefined ? lc.has_start_command : (Array.isArray(p.start_command) && p.start_command.length))
     hasStop = Boolean(lc.has_stop_command !== undefined ? lc.has_stop_command : (Array.isArray(p.stop_command) && p.stop_command.length))
   }
-  const configured = hasStart || hasStop
+  const starting = lc.starting === true || p.starting === true
+  const configured = hasStart || hasStop || starting
   const running = lc.running === true || p.running === true
   if (!configured) {
-    return { configured: false, hasStart: false, hasStop: false, running: null, state: 'unset', label: '未設定' }
+    return { configured: false, hasStart: false, hasStop: false, running: null, starting: false, state: 'unset', label: '未設定' }
+  }
+  if (starting) {
+    return { configured: true, hasStart, hasStop, running: false, starting: true, state: 'starting', label: '起動中…' }
   }
   if (running) {
-    return { configured: true, hasStart, hasStop, running: true, state: 'running', label: '起動中' }
+    return { configured: true, hasStart, hasStop, running: true, starting: false, state: 'running', label: '起動中' }
   }
   return {
-    configured: true, hasStart, hasStop, running: false, state: 'stopped',
+    configured: true, hasStart, hasStop, running: false, starting: false, state: 'stopped',
     label: hasStart ? '停止中（必要時に起動）' : '停止中',
   }
 }
@@ -2304,11 +2305,13 @@ function ttsWillWaitStart(provider, form) {
   const p = provider || {}
   const lc = p.lifecycle || {}
   if (!p || (!p.id && !form)) return false
+  const running = lc.running === true || p.running === true
+  if ((lc.starting === true || p.starting === true) && !running) return true
   const hasStart = form
     ? String(form.start_command || '').trim() !== ''
     : Boolean(lc.has_start_command !== undefined ? lc.has_start_command : (Array.isArray(p.start_command) && p.start_command.length))
   if (!hasStart) return false
-  return !(lc.running === true || p.running === true)
+  return !running
 }
 
 function ttsWaitOrFallback(provider, form, fallback) {
@@ -2549,7 +2552,40 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
   const lastFocusBeforeConfirmRef = useRef(null)
   const prevWideRef = useRef(wide)
   const mountedRef = useRef(true)
-  useEffect(() => () => { mountedRef.current = false }, [])
+  const ttsPollRef = useRef({ voice: null, detail: null })
+  const cancelTtsPoll = (kind) => {
+    const key = kind || ''
+    const cancel = key ? ttsPollRef.current[key] : null
+    if (!cancel) return
+    ttsPollRef.current[key] = null
+    try { cancel() } catch (e) { /* noop */ }
+  }
+  const cancelAllTtsPolls = () => {
+    cancelTtsPoll('voice')
+    cancelTtsPoll('detail')
+  }
+  const scheduleTtsPoll = (kind, fn) => {
+    cancelTtsPoll(kind)
+    const run = () => {
+      ttsPollRef.current[kind] = null
+      fn()
+    }
+    if (ctx && typeof ctx.setTimeout === 'function') {
+      ttsPollRef.current[kind] = ctx.setTimeout(run, TTS_START_POLL_MS)
+    } else {
+      const id = setTimeout(run, TTS_START_POLL_MS)
+      ttsPollRef.current[kind] = () => clearTimeout(id)
+    }
+  }
+  useEffect(() => () => {
+    mountedRef.current = false
+    const c1 = ttsPollRef.current.voice
+    const c2 = ttsPollRef.current.detail
+    ttsPollRef.current.voice = null
+    ttsPollRef.current.detail = null
+    try { if (c1) c1() } catch (e) { /* noop */ }
+    try { if (c2) c2() } catch (e) { /* noop */ }
+  }, [])
 
   const panelFocusables = () => {
     const root = panelRef.current
@@ -2682,6 +2718,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
   useEffect(() => {
     if (lastDocKeyRef.current === docKey) return
     lastDocKeyRef.current = docKey
+    cancelAllTtsPolls()
     voiceSeqRef.current += 1
     detailSeqRef.current += 1
     setVoiceForm(ttsFormFromMeta(meta))
@@ -2764,6 +2801,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
 
   const updateVoice = (patch) => {
     stopVoiceAudio()
+    cancelTtsPoll('voice')
     voiceSeqRef.current += 1 // 以前の入力に対する遅延応答を採用しない
     setVoiceForm((f) => ({ ...f, ...patch }))
     setVoicePreview({ state: 'idle', message: '', url: '', playing: false }) // 入力変更で古いテスト結果を未確認へ戻す
@@ -2773,6 +2811,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
 
   const updateDetail = (patch) => {
     stopDetailAudio()
+    cancelTtsPoll('detail')
     detailSeqRef.current += 1 // 以前の入力に対する遅延応答（接続テスト/試聴/保存）を採用しない
     setDetailForm((f) => (f ? { ...f, ...patch } : f))
     setDetailTest({ state: 'idle', message: '未確認' }) // 入力変更で古いテスト結果を未確認へ戻す
@@ -2783,6 +2822,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
 
   const resetDetailForBase = () => {
     stopDetailAudio()
+    cancelTtsPoll('detail')
     detailSeqRef.current += 1
     const base = detailBaseRef.current
     if (base) {
@@ -2797,6 +2837,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
 
   const selectProvider = (pid) => {
     stopDetailAudio()
+    cancelTtsPoll('detail')
     detailSeqRef.current += 1
     const src = detailSourceFor(pid)
     setSelectedId(pid)
@@ -2842,6 +2883,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
 
   const applyTemplate = (pid) => {
     stopDetailAudio()
+    cancelTtsPoll('detail')
     detailSeqRef.current += 1
     setAdding(false)
     setSelectedId(pid)
@@ -2920,6 +2962,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
       return
     }
     // close
+    cancelAllTtsPolls()
     voiceSeqRef.current += 1
     stopVoiceAudio()
     onClose()
@@ -2985,10 +3028,143 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
     setProviders((list) => (Array.isArray(list) ? list.map((p) => {
       if (!p || p.id !== pid) return p
       const lc = { ...(p.lifecycle || {}), running: Boolean(running) }
+      if (running) { lc.starting = false; lc.start_error = '' }
       if (startedByUs !== null && startedByUs !== undefined) lc.started_by_us = Boolean(startedByUs)
       if (running && lc.has_start_command === undefined && Array.isArray(p.start_command)) lc.has_start_command = p.start_command.length > 0
-      return { ...p, running: Boolean(running), lifecycle: lc }
+      return {
+        ...p, running: Boolean(running), starting: running ? false : Boolean(p.starting),
+        start_error: running ? '' : String(p.start_error || ''), lifecycle: lc,
+      }
     }) : list))
+  }
+
+  const markProviderStarting = (pid, starting, startError) => {
+    if (!pid) return
+    setProviders((list) => (Array.isArray(list) ? list.map((p) => {
+      if (!p || p.id !== pid) return p
+      const prevLc = p.lifecycle || {}
+      const nextErr = startError !== undefined ? String(startError || '') : (starting ? '' : String(prevLc.start_error || p.start_error || ''))
+      const lc = { ...prevLc, starting: Boolean(starting), start_error: nextErr }
+      if (starting) {
+        lc.running = false
+        if (lc.has_start_command === undefined && Array.isArray(p.start_command)) lc.has_start_command = p.start_command.length > 0
+      }
+      return {
+        ...p, running: starting ? false : Boolean(p.running),
+        starting: Boolean(starting), start_error: nextErr, lifecycle: lc,
+      }
+    }) : list))
+  }
+
+  /** 停止中（lifecycle あり）なら POST /tts/start → GET /tts/providers を 1.5 秒間隔でポーリングし、
+   * running になったら本来の /tts/test・/tts/preview を実行する。単発リクエストで起動を待たない（60秒上限回避）。 */
+  const withProviderStarted = (opts) => {
+    const seqRef = opts.seqRef
+    const seq = opts.seq
+    const pid = opts.providerId || (opts.provider && opts.provider.id) || ''
+    const alive = () => mountedRef.current && seq === seqRef.current
+    if (!pid || !ttsWillWaitStart(opts.provider, opts.form || null)) {
+      opts.onReady()
+      return
+    }
+    const startTimeout = ttsStartTimeoutOf(opts.provider, opts.form || null)
+    const startedAt = Date.now()
+    markProviderStarting(pid, true, '')
+    const fail = (message, r) => {
+      if (!alive()) return
+      cancelTtsPoll(opts.kind)
+      const serr = r ? String(r.start_error || (r.state === 'start_failed' ? (r.message || '') : '')) : ''
+      markProviderStarting(pid, false, serr)
+      opts.onError(message, r || { state: 'unreachable' })
+    }
+    const poll = () => {
+      if (!alive()) return
+      scheduleTtsPoll(opts.kind, () => {
+        if (!alive()) return
+        Promise.resolve()
+          .then(() => ctx.rest('/tts/providers'))
+          .then((r) => {
+            if (!alive()) return
+            const list = r && Array.isArray(r.providers) ? r.providers : null
+            const p = list ? list.find((x) => x && x.id === pid) : null
+            const lc = (p && p.lifecycle) || {}
+            const running = Boolean(p && (p.running === true || lc.running === true))
+            const starting = p ? Boolean(p.starting === true || lc.starting === true) : false
+            const serr = p ? String(p.start_error || lc.start_error || '') : ''
+            if (list) {
+              // ポーリング中は対象プロバイダを「起動処理中」として保持する（サーバーが starting を返さない互換設定でも表示が揺れない）
+              const merged = list.map((x) => (x && x.id === pid && !running
+                ? { ...x, starting: true, lifecycle: { ...(x.lifecycle || {}), starting: true } }
+                : x))
+              setProviders(merged)
+              if (r && r.revision !== undefined) setProvidersRev(Number(r.revision || 0))
+            }
+            if (running) {
+              markProviderRunning(pid, true, null)
+              opts.onReady()
+              return
+            }
+            if (!starting && serr) {
+              fail(serr, { state: 'start_failed', start_error: serr })
+              return
+            }
+            if (Date.now() - startedAt >= startTimeout * 1000) {
+              const msg = serr || `起動コマンドを実行しましたが起動しませんでした（起動待ち ${startTimeout} 秒）`
+              fail(msg, { state: 'start_failed', start_error: serr })
+              return
+            }
+            poll()
+          })
+          .catch((e) => {
+            if (!alive()) return
+            if (Date.now() - startedAt >= startTimeout * 1000) {
+              fail('サーバーの起動状態を確認できませんでした: ' + describeError(e), { state: 'unreachable' })
+              return
+            }
+            poll()
+          })
+      })
+    }
+    Promise.resolve()
+      .then(() => ctx.rest('/tts/start', { method: 'POST', body: { provider: opts.provider } }))
+      .then((r) => {
+        if (!alive()) return
+        if (r && r.ok !== false && (r.state === 'running' || (r.running === true && !r.starting))) {
+          markProviderRunning(pid, true, r.started_by_us !== undefined ? Boolean(r.started_by_us) : null)
+          opts.onReady()
+          return
+        }
+        if (r && r.ok !== false && (r.state === 'starting' || r.starting === true || r.running === false)) {
+          poll()
+          return
+        }
+        fail(ttsErrorWithDetail(r, 'サーバーを起動できませんでした'), r)
+      })
+      .catch((e) => {
+        if (!alive()) return
+        fail('サーバーを起動できませんでした: ' + describeError(e), { state: 'unreachable' })
+      })
+  }
+
+  const doVoicePreview = (req, seq) => {
+    if (!mountedRef.current || seq !== voiceSeqRef.current) return
+    setVoicePreview({ state: 'loading', message: '試聴を合成中…', url: '', playing: false })
+    Promise.resolve()
+      .then(() => ctx.rest('/tts/preview', { method: 'POST', body: { provider: req.provider, tts: req.tts } }))
+      .then((r) => {
+        if (!mountedRef.current || seq !== voiceSeqRef.current) return // 入力変更後に遅れて返った応答は採用しない
+        if (r && r.ok && r.audio_base64) {
+          markProviderRunning(req.provider && req.provider.id, true, null)
+          setVoicePreview({ state: 'ready', message: '', url: `data:${r.mime || 'audio/wav'};base64,${r.audio_base64}`, playing: false })
+        } else {
+          if (r && (r.state === 'not_running' || r.state === 'start_failed')) markProviderRunning(req.provider && req.provider.id, false, null)
+          setVoicePreview({ state: 'error', message: ttsErrorWithDetail(r, '試聴を合成できませんでした'), url: '', playing: false })
+        }
+      })
+      .catch((e) => {
+        if (!mountedRef.current || seq !== voiceSeqRef.current) return
+        setVoicePreview({ state: 'error', message: '試聴を合成できませんでした: ' + describeError(e), url: '', playing: false })
+      })
   }
 
   const runVoicePreview = () => {
@@ -3017,25 +3193,12 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
     }
     const seq = voiceSeqRef.current
     setVoicePreview({ state: 'loading', message: ttsWaitOrFallback(req.provider, null, '試聴を合成中…'), url: '', playing: false })
-    Promise.resolve()
-      .then(() => ctx.rest('/tts/preview', {
-        method: 'POST', body: { provider: req.provider, tts: req.tts },
-        timeoutMs: ttsFetchTimeoutMs(req.provider), // 起動待ち start_timeout + 余裕
-      }))
-      .then((r) => {
-        if (!mountedRef.current || seq !== voiceSeqRef.current) return // 入力変更後に遅れて返った応答は採用しない
-        if (r && r.ok && r.audio_base64) {
-          markProviderRunning(req.provider && req.provider.id, true, null)
-          setVoicePreview({ state: 'ready', message: '', url: `data:${r.mime || 'audio/wav'};base64,${r.audio_base64}`, playing: false })
-        } else {
-          if (r && r.state === 'start_failed') markProviderRunning(req.provider && req.provider.id, false, null)
-          setVoicePreview({ state: 'error', message: ttsErrorWithDetail(r, '試聴を合成できませんでした'), url: '', playing: false })
-        }
-      })
-      .catch((e) => {
-        if (!mountedRef.current || seq !== voiceSeqRef.current) return
-        setVoicePreview({ state: 'error', message: '試聴を合成できませんでした: ' + describeError(e), url: '', playing: false })
-      })
+    withProviderStarted({
+      kind: 'voice', seq, seqRef: voiceSeqRef, provider: req.provider,
+      providerId: req.provider && req.provider.id,
+      onReady: () => doVoicePreview(req, seq),
+      onError: (msg) => setVoicePreview({ state: 'error', message: msg, url: '', playing: false }),
+    })
   }
 
   const applyVoice = () => {
@@ -3068,38 +3231,28 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
     setTestStatesById((m) => ({ ...m, [id]: { state, message, signature: sig } }))
   }
 
-  const runDetailTest = () => {
-    const f = detailFormRef.current
-    if (!f) return
-    const seq = detailSeqRef.current
-    const payload = ttsDetailPayload(f)
-    const sig = ttsProbeSignature(payload)
-    const uiProvider = providerById(f.id) || { id: f.id, kind: f.kind, lifecycle: {} }
-    const waitLabel = ttsWaitOrFallback(uiProvider, f, '接続を確認中…')
-    setDetailTest({ state: 'loading', message: waitLabel })
+  const doDetailTest = (f, payload, sig, seq) => {
+    if (!mountedRef.current || seq !== detailSeqRef.current) return
+    setDetailTest({ state: 'loading', message: '接続を確認中…' })
     Promise.resolve()
-      .then(() => ctx.rest('/tts/test', {
-        method: 'POST', body: { provider: payload },
-        timeoutMs: ttsFetchTimeoutMs(uiProvider, f),
-      }))
+      .then(() => ctx.rest('/tts/test', { method: 'POST', body: { provider: payload } }))
       .then((r) => {
         if (!mountedRef.current || seq !== detailSeqRef.current) return // 入力変更後に遅れて返った応答は採用しない
         if (r && r.ok) {
-          let msg = String(r.message || '接続OK・合成未確認')
-          if (r.started) msg += ` — サーバーを起動しました（${Number(r.waited_seconds || 0).toFixed(1)}秒）`
+          const msg = String(r.message || '接続OK・合成未確認')
           const probeState = r.state === 'reachable' ? 'reachable' : 'ok'
           setDetailTest({
             state: probeState, message: msg, serverState: r.state || 'ok', httpStatus: r.http_status || 0,
           })
           recordListProbe(f.id, sig, probeState, probeState === 'reachable' ? 'サーバーに到達・合成未確認' : '接続OK')
-          markProviderRunning(f.id, true, (r.started || r.start_attempted) ? Boolean(r.started_by_us) : null)
+          markProviderRunning(f.id, true, r.started_by_us !== undefined ? Boolean(r.started_by_us) : null)
         } else {
           const msg = ttsErrorWithDetail(r, '接続できません。URLとサーバーの起動状態を確認してください')
           setDetailTest({
             state: 'error', message: msg, serverState: (r && r.state) || 'server_error', httpStatus: (r && r.http_status) || 0,
           })
           recordListProbe(f.id, sig, 'error', '接続エラー')
-          if (r && (r.state === 'start_failed' || r.start_attempted)) markProviderRunning(f.id, false, false)
+          if (r && (r.state === 'not_running' || r.state === 'start_failed' || r.start_attempted)) markProviderRunning(f.id, false, false)
         }
       })
       .catch((e) => {
@@ -3107,6 +3260,48 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
         const msg = '接続できません。URLとサーバーの起動状態を確認してください（' + describeError(e) + '）'
         setDetailTest({ state: 'error', message: msg, serverState: 'unreachable', httpStatus: 0 })
         recordListProbe(f.id, sig, 'error', '接続エラー')
+      })
+  }
+
+  const runDetailTest = () => {
+    const f = detailFormRef.current
+    if (!f) return
+    const seq = detailSeqRef.current
+    const payload = ttsDetailPayload(f)
+    const sig = ttsProbeSignature(payload)
+    const uiProvider = providerById(f.id) || { id: f.id, kind: f.kind, lifecycle: {} }
+    setDetailTest({ state: 'loading', message: ttsWaitOrFallback(uiProvider, f, '接続を確認中…') })
+    withProviderStarted({
+      kind: 'detail', seq, seqRef: detailSeqRef, provider: payload, providerId: f.id, form: f,
+      onReady: () => doDetailTest(f, payload, sig, seq),
+      onError: (msg, r) => {
+        if (!mountedRef.current || seq !== detailSeqRef.current) return
+        setDetailTest({
+          state: 'error', message: msg, serverState: (r && r.state) || 'unreachable', httpStatus: (r && r.http_status) || 0,
+        })
+        recordListProbe(f.id, sig, 'error', '接続エラー')
+      },
+    })
+  }
+
+  const doDetailPreview = (f, p, probeMeta, seq) => {
+    if (!mountedRef.current || seq !== detailSeqRef.current) return
+    setDetailPreview({ state: 'loading', message: '試聴を合成中…', url: '', playing: false })
+    Promise.resolve()
+      .then(() => ctx.rest('/tts/preview', { method: 'POST', body: { provider: p, tts: probeMeta } }))
+      .then((r) => {
+        if (!mountedRef.current || seq !== detailSeqRef.current) return // 入力変更後に遅れて返った応答は採用しない
+        if (r && r.ok && r.audio_base64) {
+          markProviderRunning(f.id, true, null)
+          setDetailPreview({ state: 'ready', message: '', url: `data:${r.mime || 'audio/wav'};base64,${r.audio_base64}`, playing: false })
+        } else {
+          if (r && (r.state === 'not_running' || r.state === 'start_failed')) markProviderRunning(f.id, false, false)
+          setDetailPreview({ state: 'error', message: ttsErrorWithDetail(r, '試聴を合成できませんでした'), url: '', playing: false })
+        }
+      })
+      .catch((e) => {
+        if (!mountedRef.current || seq !== detailSeqRef.current) return
+        setDetailPreview({ state: 'error', message: '試聴を合成できませんでした: ' + describeError(e), url: '', playing: false })
       })
   }
 
@@ -3138,25 +3333,14 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
     const probeMeta = ttsDetailProbeMeta(f.kind, f, voicesState.providerId === f.id ? voicesState.voices : [])
     const uiProvider = providerById(f.id) || { id: f.id, kind: f.kind, lifecycle: {} }
     setDetailPreview({ state: 'loading', message: ttsWaitOrFallback(uiProvider, f, '試聴を合成中…'), url: '', playing: false })
-    Promise.resolve()
-      .then(() => ctx.rest('/tts/preview', {
-        method: 'POST', body: { provider: p, tts: probeMeta },
-        timeoutMs: ttsFetchTimeoutMs(uiProvider, f),
-      }))
-      .then((r) => {
-        if (!mountedRef.current || seq !== detailSeqRef.current) return // 入力変更後に遅れて返った応答は採用しない
-        if (r && r.ok && r.audio_base64) {
-          markProviderRunning(f.id, true, null)
-          setDetailPreview({ state: 'ready', message: '', url: `data:${r.mime || 'audio/wav'};base64,${r.audio_base64}`, playing: false })
-        } else {
-          if (r && r.state === 'start_failed') markProviderRunning(f.id, false, false)
-          setDetailPreview({ state: 'error', message: ttsErrorWithDetail(r, '試聴を合成できませんでした'), url: '', playing: false })
-        }
-      })
-      .catch((e) => {
+    withProviderStarted({
+      kind: 'detail', seq, seqRef: detailSeqRef, provider: p, providerId: f.id, form: f,
+      onReady: () => doDetailPreview(f, p, probeMeta, seq),
+      onError: (msg) => {
         if (!mountedRef.current || seq !== detailSeqRef.current) return
-        setDetailPreview({ state: 'error', message: '試聴を合成できませんでした: ' + describeError(e), url: '', playing: false })
-      })
+        setDetailPreview({ state: 'error', message: msg, url: '', playing: false })
+      },
+    })
   }
 
   const saveDetail = () => {
@@ -3551,7 +3735,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
         }, 'guide'),
         detailLifecycleInfo
           ? jsx('div', {
-              className: 'ce-tts-status ce-tts-life-status' + (detailLifecycleInfo.state === 'running' ? ' is-ok' : detailLifecycleInfo.state === 'stopped' ? ' is-pending' : ' is-idle'),
+              className: 'ce-tts-status ce-tts-life-status' + (detailLifecycleInfo.state === 'running' ? ' is-ok' : detailLifecycleInfo.state === 'stopped' || detailLifecycleInfo.state === 'starting' ? ' is-pending' : ' is-idle'),
               'data-ce-tts-lifecycle': detailLifecycleInfo.state,
               children: `起動状態: ${detailLifecycleInfo.label}`,
             }, 'life-status')
@@ -3619,7 +3803,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
               jsx(Input, {
                 id: 'ce-tts-d-startcmd', className: 'ce-tts-input', value: detailForm.start_command,
                 'aria-label': '起動コマンド', 'aria-describedby': 'ce-tts-d-startcmd-hint',
-                placeholder: '例: ["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@192.0.2.10","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","E:\\agents\\start.ps1","-Wait","-TimeoutSeconds","240"]',
+                placeholder: '例: ["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@192.0.2.10","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\start.ps1","-Wait","-TimeoutSeconds","240"]',
                 onChange: (e) => updateDetail({ start_command: e.target.value }),
               }, 'startcmd'),
               jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-startcmd-hint', children: '空なら無効。argv の JSON 配列または1行のコマンド文字列で指定します。先頭は ssh / powershell / pwsh / cmd / bash のみ（shell 経由では実行しません）。' }, 'h'),
@@ -3629,7 +3813,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
               jsx(Input, {
                 id: 'ce-tts-d-stopcmd', className: 'ce-tts-input', value: detailForm.stop_command,
                 'aria-label': '停止コマンド', 'aria-describedby': 'ce-tts-d-stopcmd-hint',
-                placeholder: '例: ["ssh","-o","BatchMode=yes","user@192.0.2.10","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","E:\\agents\\stop.ps1"]',
+                placeholder: '例: ["ssh","-o","BatchMode=yes","user@192.0.2.10","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\stop.ps1"]',
                 onChange: (e) => updateDetail({ stop_command: e.target.value }),
               }, 'stopcmd'),
               jsx('span', { className: 'ce-tts-hint', id: 'ce-tts-d-stopcmd-hint', children: '自動停止で使う停止コマンド（argv の JSON 配列または1行のコマンド文字列）。空なら自動停止しません。' }, 'h2'),

@@ -120,6 +120,26 @@ const ttsTestCalls = []
 const ttsSaveCalls = []
 const ttsPreviewCalls = []
 const ttsTimeoutCalls = []
+const ttsStartCalls = []
+let ttsProvidersGetCount = 0
+
+function applyProviderRuntime(pid, patch) {
+  ttsProviders = ttsProviders.map((x) => {
+    if (!x || x.id !== pid) return x
+    const lc = { ...(x.lifecycle || {}) }
+    for (const k of ['running', 'starting', 'start_error', 'started_by_us', 'has_start_command', 'has_stop_command', 'start_timeout_seconds', 'idle_stop_seconds']) {
+      if (patch[k] !== undefined) lc[k] = patch[k]
+    }
+    if (patch.starting === true) lc.running = false
+    if (lc.has_start_command === undefined) lc.has_start_command = Array.isArray(x.start_command) ? x.start_command.length > 0 : false
+    lc.configured = Boolean(lc.has_start_command || lc.has_stop_command)
+    const next = { ...x, ...patch, lifecycle: lc }
+    if (patch.running !== undefined) next.running = patch.running
+    if (patch.starting !== undefined) next.starting = Boolean(patch.starting)
+    if (patch.start_error !== undefined) next.start_error = patch.start_error
+    return next
+  })
+}
 let ttsRevision = 3
 let ttsProviders = [
   { id: 'irodori-openai', kind: 'irodori-openai', name: 'Irodori-TTS', base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', api_key_env: '', api_key_env_set: false, enabled: true, supports_speed: true, configured: true, coming_soon: false, updated_at: '2026-12-16T00:00:00Z' },
@@ -286,7 +306,36 @@ function fakeRest(pathname, opts = {}) {
       } : x)
       return Promise.resolve({ ok: true, schema: 1, revision: ttsRevision, providers: ttsProviders.map((x) => ({ ...x })) })
     }
+    ttsProvidersGetCount += 1
     return Promise.resolve({ ok: true, schema: 1, revision: ttsRevision, providers: ttsProviders.map((x) => ({ ...x })) })
+  }
+  if (pathname.startsWith('/tts/start')) {
+    const b = (opts && opts.body) || {}
+    ttsStartCalls.push(JSON.parse(JSON.stringify(b)))
+    const prov = (b.provider && typeof b.provider === 'object') ? b.provider : b
+    const cur = ttsProviders.find((x) => x && x.id === prov.id)
+    const cfg = { ...(cur || {}), ...prov }
+    const hasStart = Array.isArray(cfg.start_command) && cfg.start_command.length > 0
+    if (!hasStart) {
+      return Promise.resolve({ ok: false, state: 'unreachable', running: false, starting: false, started: false, message: '接続できません。URLとサーバーの起動状態を確認してください（起動コマンド未設定）' })
+    }
+    if (!cur) return Promise.resolve({ ok: false, state: 'invalid_config', message: 'プロバイダを選択してください' })
+    if (cur.running === true && !cur.starting) {
+      return Promise.resolve({ ok: true, state: 'running', running: true, starting: false, started: false, start_timeout_seconds: Number(cfg.start_timeout_seconds || 300) })
+    }
+    if (cur.starting === true) {
+      return Promise.resolve({ ok: true, state: 'starting', running: false, starting: true, started: false, already_starting: true, start_timeout_seconds: Number(cfg.start_timeout_seconds || 300) })
+    }
+    applyProviderRuntime(prov.id, { starting: true, running: false, start_error: '', started_by_us: false, has_start_command: true })
+    const baseUrl = String(cfg.base_url || '')
+    if (baseUrl.includes('slowstartfail')) {
+      // 起動しないまま（UI の start_timeout 経過フォールバック文言を検証）
+    } else if (baseUrl.includes('startfail')) {
+      setTimeout(() => applyProviderRuntime(prov.id, { starting: false, running: false, start_error: '起動コマンドを実行しましたが起動しませんでした（起動待ち 1 秒）', started_by_us: false }), 100)
+    } else {
+      setTimeout(() => applyProviderRuntime(prov.id, { starting: false, running: true, start_error: '', started_by_us: true }), 150)
+    }
+    return Promise.resolve({ ok: true, state: 'starting', running: false, starting: true, started: false, start_timeout_seconds: Number(cfg.start_timeout_seconds || 300) })
   }
   if (pathname.startsWith('/tts/voices')) {
     const p = new URL('http://x' + pathname).searchParams.get('providerId')
@@ -303,6 +352,11 @@ function fakeRest(pathname, opts = {}) {
     ttsTestCalls.push(JSON.parse(JSON.stringify(b)))
     const p = b.provider || b
     const url = String(p.base_url || '')
+    const savedT = ttsProviders.find((x) => x && x.id === p.id) || null
+    const hasLcT = Array.isArray(p.start_command) && p.start_command.length > 0
+    if (hasLcT && savedT && savedT.configured && savedT.running !== true) {
+      return Promise.resolve({ ok: false, state: 'not_running', message: 'サーバーが停止しています。起動してから接続テストしてください', running: false, starting: Boolean(savedT.starting), started: false, start_attempted: false, waited_seconds: 0 })
+    }
     const mkTest = () => {
       let res
       if (url.includes('unauth')) {
@@ -313,9 +367,9 @@ function fakeRest(pathname, opts = {}) {
       else if (!/^https?:\/\//.test(url)) res = { ok: false, state: 'invalid_config', message: 'ベースURLは http:// または https:// で始まる URL を指定してください' }
       else if (url.includes('reachable')) res = { ok: true, state: 'reachable', http_status: 405, message: 'サーバーに到達・合成未確認' }
       else res = { ok: true, state: 'ok', http_status: 200, message: '接続OK・合成未確認' }
-      if (Array.isArray(p.start_command) && p.start_command.length) {
-        if (res.ok) res = { ...res, started: true, start_attempted: true, waited_seconds: 2.4, started_by_us: true, running: true }
-        else res = { ...res, start_attempted: true, started: false, started_by_us: false, running: false }
+      if (hasLcT) {
+        if (res.ok) res = { ...res, started: false, start_attempted: false, waited_seconds: 0, started_by_us: true, running: true, starting: false }
+        else res = { ...res, start_attempted: false, started: false, started_by_us: true, running: false, starting: false }
       }
       return res
     }
@@ -339,6 +393,10 @@ function fakeRest(pathname, opts = {}) {
     }
     // 合成中表示（試聴を合成中…）を観察できるようわずかに遅らせる。slowpreview は遅延応答の破棄検証用
     const hasLc = Array.isArray(b.provider && b.provider.start_command) && b.provider.start_command.length > 0
+    const savedP = hasLc ? ttsProviders.find((x) => x && x.id === b.provider.id) : null
+    if (hasLc && savedP && savedP.configured && savedP.running !== true) {
+      return Promise.resolve({ ok: false, state: 'not_running', message: 'サーバーが停止しています。起動してから試聴してください', running: false, starting: Boolean(savedP.starting) })
+    }
     const delay = String((b.provider && b.provider.base_url) || '').includes('slowpreview') ? 95 : (hasLc ? 70 : 25)
     return new Promise((resolve) => setTimeout(() => resolve({ ok: true, mime: 'audio/wav', audio_base64: 'UklGRg==', bytes: 6 }), delay))
   }
@@ -2182,8 +2240,16 @@ async function waitLoaded() {
   assert.equal(rootEl.querySelector('.ce-tts'), null, 'closes after ref mode apply')
 
 
-  /* ---- lifecycle: オンデマンド起動・自動停止の UI ---- */
+  /* ---- lifecycle: オンデマンド起動は非同期（POST /tts/start → GET /tts/providers ポーリング） ---- */
   const lifeStatus = () => rootEl.querySelector('.ce-tts-life-status')
+  const waitFor = async (cond, timeout = 4500, step = 50) => {
+    const end = Date.now() + timeout
+    while (Date.now() < end) {
+      if (cond()) return true
+      await flush(step)
+    }
+    return Boolean(cond())
+  }
   await openTts()
   await ensureDetail('irodori-openai')
   assert.ok(lifeStatus() && lifeStatus().getAttribute('data-ce-tts-lifecycle') === 'unset', 'lifecycle initial status 未設定')
@@ -2221,51 +2287,133 @@ async function waitLoaded() {
   const lcListTxt = await readProviderStatus('irodori-openai')
   assert.ok(lcListTxt.includes('起動: 停止中（必要時に起動）'), 'provider list shows stopped status: ' + lcListTxt)
 
-  // 接続テスト待ち: 停止中プロバイダは「サーバーを起動中…（最大120秒）」、成功で起動報告
+  // 接続テスト: 停止中 → /tts/start 即時 starting → 「起動中…」→ 1.5s ポーリング → running → /tts/test 実行
   await setInput(ttsInput('ベースURL'), 'http://127.0.0.1:8088/slowtest')
   await flush(20)
-  const testToBefore = ttsTimeoutCalls.length
+  const testStartBefore = ttsStartCalls.length
+  const testCallBefore = ttsTestCalls.length
+  const testGetBefore = ttsProvidersGetCount
   await click(ttsBtn('接続テスト', detailPane()))
-  await flush(8)
+  await flush(15)
   assert.equal(detailTestEl().getAttribute('data-ce-tts-test'), 'loading', 'detail test loading state')
   assert.ok(detailTestEl().textContent.includes('サーバーを起動中…（最大120秒）'), 'detail test loading shows server starting wait label: ' + detailTestEl().textContent)
-  await flush(120)
-  assert.equal(detailTestEl().getAttribute('data-ce-tts-test'), 'ok', 'test success after start')
-  assert.ok(detailTestEl().textContent.includes('接続OK・合成未確認') && detailTestEl().textContent.includes('サーバーを起動しました') && detailTestEl().textContent.includes('2.4秒'), 'started result shown: ' + detailTestEl().textContent)
-  const testTo = ttsTimeoutCalls.slice(testToBefore).find((c) => c.path.startsWith('/tts/test'))
-  assert.ok(testTo && testTo.timeoutMs >= 150000, 'detail test fetch timeout >= start_timeout(120)+30s: ' + JSON.stringify(testTo))
+  assert.equal(ttsStartCalls.length, testStartBefore + 1, 'POST /tts/start called once')
+  assert.equal(ttsTestCalls.length, testCallBefore, '/tts/test not called before running')
+  await flush(80)
+  assert.equal(lifeStatus().getAttribute('data-ce-tts-lifecycle'), 'starting', 'detail lifecycle shows starting during async start')
+  assert.ok(lifeStatus().textContent.includes('起動中…'), 'starting label 起動中…: ' + lifeStatus().textContent)
+  assert.equal(ttsTestCalls.length, testCallBefore, '/tts/test still not called while starting')
+  const testOk = await waitFor(() => detailTestEl() && detailTestEl().getAttribute('data-ce-tts-test') === 'ok', 4500)
+  assert.ok(testOk, 'detail test succeeds after polling running')
+  assert.ok(detailTestEl().textContent.includes('接続OK・合成未確認'), 'test success message: ' + detailTestEl().textContent)
+  assert.ok(ttsProvidersGetCount > testGetBefore, 'GET /tts/providers polled')
+  assert.equal(ttsTestCalls.length, testCallBefore + 1, '/tts/test called once after running')
+  assert.equal(detailTestEl().getAttribute('data-ce-tts-test'), 'ok')
+  const testTo = ttsTimeoutCalls.slice(testStartBefore).find((c) => c.path.startsWith('/tts/test'))
+  assert.ok(!testTo || testTo.timeoutMs === 0, 'no extended timeoutMs for /tts/test: ' + JSON.stringify(testTo))
   await setInput(ttsInput('ベースURL'), 'http://127.0.0.1:8088')
   await flush(20)
   const runningListTxt = await readProviderStatus('irodori-openai')
   assert.ok(runningListTxt.includes('起動: 起動中'), 'provider list shows 起動中 after started: ' + runningListTxt)
   await closeNoConfirm()
+  applyProviderRuntime('irodori-openai', { running: false, starting: false, started_by_us: false, start_error: '' })
 
-  // 声の試聴待ち: 停止中プロバイダは起動待ち文言。timeoutMs も start_timeout+余裕
+  // 声の試聴: 停止中 → /tts/start → 起動待ち文言 → ポーリングで running → 自動で /tts/preview
   await openTts()
-  const voiceToBefore = ttsTimeoutCalls.length
+  const voiceStartBefore = ttsStartCalls.length
+  const voicePrevBefore = ttsPreviewCalls.length
   await click(ttsBtn('試聴'))
-  await flush(8)
+  await flush(15)
   assert.ok(ttsViewEl().textContent.includes('サーバーを起動中…（最大120秒）'), 'voice preview loading shows server starting wait label')
-  await flush(140)
-  assert.ok(rootEl.querySelector('audio[data-ce-tts-audio="voice"]') || ttsBtn('試聴を再生'), 'voice preview completes after auto-start')
-  const voiceTo = ttsTimeoutCalls.slice(voiceToBefore).find((c) => c.path.startsWith('/tts/preview'))
-  assert.ok(voiceTo && voiceTo.timeoutMs >= 150000, 'voice preview fetch timeout >= start_timeout+30s: ' + JSON.stringify(voiceTo))
+  assert.equal(ttsStartCalls.length, voiceStartBefore + 1, 'voice preview POST /tts/start called')
+  assert.equal(ttsPreviewCalls.length, voicePrevBefore, 'voice /tts/preview waits for running')
+  const voiceOk = await waitFor(() => rootEl.querySelector('audio[data-ce-tts-audio="voice"]') || ttsBtn('試聴を再生'), 4500)
+  assert.ok(voiceOk, 'voice preview completes after poll running + auto preview')
+  assert.equal(ttsPreviewCalls.length, voicePrevBefore + 1, 'voice /tts/preview called once after running')
+  const voiceTo = ttsTimeoutCalls.slice(voiceStartBefore).find((c) => c.path.startsWith('/tts/preview'))
+  assert.ok(!voiceTo || voiceTo.timeoutMs === 0, 'no extended timeoutMs for voice /tts/preview: ' + JSON.stringify(voiceTo))
   await closeNoConfirm()
+  applyProviderRuntime('irodori-openai', { running: false, starting: false, started_by_us: false, start_error: '' })
 
-  // 詳細のサンプル試聴待ち: 起動待ち文言と横溢れなし（DOM/CSS）
+  // 詳細のサンプル試聴: 停止中 → /tts/start → 起動待ち文言 → ポーリング → 自動で /tts/preview
   await openTts()
   await ensureDetail('irodori-openai')
   await flush(20)
-  const detailToBefore = ttsTimeoutCalls.length
+  const lcDetailStartBefore = ttsStartCalls.length
+  const lcDetailPrevBefore = ttsPreviewCalls.length
   await click(ttsBtn('サンプル音声で試聴', detailPane()))
-  await flush(8)
+  await flush(15)
   const dprevLoading = rootEl.querySelector('#ce-tts-d-preview')
   assert.ok(dprevLoading && dprevLoading.textContent.includes('サーバーを起動中…（最大120秒）'), 'detail preview loading shows server starting wait label: ' + (dprevLoading && dprevLoading.textContent))
-  await flush(130)
-  assert.ok(rootEl.querySelector('audio[data-ce-tts-audio="detail"]'), 'detail preview completes after auto-start')
-  const detailTo = ttsTimeoutCalls.slice(detailToBefore).find((c) => c.path.startsWith('/tts/preview'))
-  assert.ok(detailTo && detailTo.timeoutMs >= 150000, 'detail preview fetch timeout >= start_timeout+30s: ' + JSON.stringify(detailTo))
+  assert.equal(ttsStartCalls.length, lcDetailStartBefore + 1, 'detail preview POST /tts/start called')
+  assert.equal(ttsPreviewCalls.length, lcDetailPrevBefore, 'detail /tts/preview waits for running')
+  const dprevOk = await waitFor(() => rootEl.querySelector('audio[data-ce-tts-audio="detail"]'), 4500)
+  assert.ok(dprevOk, 'detail preview completes after poll running + auto preview')
+  assert.equal(ttsPreviewCalls.length, lcDetailPrevBefore + 1, 'detail /tts/preview called once after running')
+  const detailTo = ttsTimeoutCalls.slice(lcDetailStartBefore).find((c) => c.path.startsWith('/tts/preview'))
+  assert.ok(!detailTo || detailTo.timeoutMs === 0, 'no extended timeoutMs for detail /tts/preview: ' + JSON.stringify(detailTo))
   await closeNoConfirm()
+  applyProviderRuntime('irodori-openai', { running: false, starting: false, started_by_us: false, start_error: '' })
+
+  // start_error の表示（起動スレッド失敗 → ポーリングで start_error を拾ってエラー表示）
+  await openTts()
+  await ensureDetail('irodori-openai')
+  await flush(20)
+  const errStartBefore = ttsStartCalls.length
+  const errTestBefore = ttsTestCalls.length
+  await setInput(ttsInput('ベースURL'), 'http://127.0.0.1:8088/startfail')
+  await flush(20)
+  await click(ttsBtn('接続テスト', detailPane()))
+  await flush(15)
+  assert.equal(ttsStartCalls.length, errStartBefore + 1, 'start called for start_error flow')
+  const errShown = await waitFor(() => detailTestEl() && detailTestEl().getAttribute('data-ce-tts-test') === 'error' && detailTestEl().textContent.includes('起動コマンドを実行しましたが起動しませんでした（起動待ち 1 秒）'), 4500)
+  assert.ok(errShown, 'start_error message shown: ' + (detailTestEl() && detailTestEl().textContent))
+  assert.equal(ttsTestCalls.length, errTestBefore, 'no /tts/test after start_error')
+  await setInput(ttsInput('ベースURL'), 'http://127.0.0.1:8088')
+  await flush(20)
+  await closeNoConfirm()
+  applyProviderRuntime('irodori-openai', { running: false, starting: false, started_by_us: false, start_error: '' })
+
+  // timeout: ポーリングが start_timeout_seconds を超えたらフォールバック文言を表示
+  await openTts()
+  await ensureDetail('irodori-openai')
+  await flush(20)
+  await setInput(rootEl.querySelector('#ce-tts-d-starttimeout'), '1')
+  await flush(20)
+  await click(ttsBtn('設定を保存', detailPane()))
+  await flush(70)
+  await setInput(ttsInput('ベースURL'), 'http://127.0.0.1:8088/slowstartfail')
+  await flush(20)
+  await click(ttsBtn('接続テスト', detailPane()))
+  await flush(15)
+  assert.ok(detailTestEl().textContent.includes('サーバーを起動中…（最大1秒）'), 'timeout flow wait label uses start_timeout=1: ' + detailTestEl().textContent)
+  const timeoutShown = await waitFor(() => detailTestEl() && detailTestEl().getAttribute('data-ce-tts-test') === 'error' && detailTestEl().textContent.includes('起動コマンドを実行しましたが起動しませんでした（起動待ち 1 秒）'), 4500)
+  assert.ok(timeoutShown, 'client timeout fallback message shown: ' + (detailTestEl() && detailTestEl().textContent))
+  await setInput(ttsInput('ベースURL'), 'http://127.0.0.1:8088')
+  await flush(20)
+  await closeNoConfirm()
+  applyProviderRuntime('irodori-openai', { running: false, starting: false, started_by_us: false, start_error: '' })
+
+  // 途中キャンセル: ポーリング中に入力変更/画面遷移したらポーリングと preview を止め、古い結果を採用しない
+  await openTts()
+  await ensureDetail('irodori-openai')
+  await flush(20)
+  const cancelStartBefore = ttsStartCalls.length
+  const cancelPrevBefore = ttsPreviewCalls.length
+  await setInput(ttsInput('ベースURL'), 'http://127.0.0.1:8088/slowstartfail')
+  await flush(20)
+  await click(ttsBtn('サンプル音声で試聴', detailPane()))
+  await flush(30)
+  assert.equal(ttsStartCalls.length, cancelStartBefore + 1, 'start called before cancellation')
+  const cancelGetBefore = ttsProvidersGetCount
+  await setInput(ttsInput('ベースURL'), 'http://127.0.0.1:8088')
+  await flush(30)
+  await flush(1700)
+  assert.equal(ttsPreviewCalls.length, cancelPrevBefore, 'preview not called after polling canceled')
+  assert.equal(ttsProvidersGetCount, cancelGetBefore, 'GET /tts/providers polling stopped after cancel')
+  assert.equal(rootEl.querySelector('audio[data-ce-tts-audio="detail"]'), null, 'no stale preview audio after cancel')
+  await closeNoConfirm()
+  applyProviderRuntime('irodori-openai', { running: false, starting: false, started_by_us: false, start_error: '' })
 
   // 狭幅でも横スクロールしないための CSS（幅 100%・min-width 0・760px 以上で 240px+詳細の 2 カラム）
   const cssText = document.head.querySelector('style').textContent

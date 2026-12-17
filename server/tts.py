@@ -116,12 +116,13 @@ for _tpl in TEMPLATES.values():
 
 
 class TtsError(Exception):
-    def __init__(self, state: str, message: str, http_status: int | None = None, detail: str = ""):
+    def __init__(self, state: str, message: str, http_status: int | None = None, detail: str = "", extra: dict | None = None):
         super().__init__(message)
         self.state = state
         self.message = message
         self.http_status = http_status
         self.detail = detail
+        self.extra = dict(extra or {})
 
     def as_dict(self) -> dict:
         out = {"ok": False, "state": self.state, "message": self.message}
@@ -129,6 +130,8 @@ class TtsError(Exception):
             out["http_status"] = self.http_status
         if self.detail:
             out["detail"] = self.detail[:300]
+        if self.extra:
+            out.update(self.extra)
         return out
 
 
@@ -418,7 +421,9 @@ def sanitize_provider(raw: dict, *, require_id: bool = True) -> dict:
         "stop_command": stop_command,
         "start_timeout_seconds": start_timeout,
         "idle_stop_seconds": idle_stop,
-        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        # 保存済み設定の解決時は保存時の updated_at を保つ（キャッシュ digest を安定させる）。
+        # 新規保存・更新時は save_providers 側で現在時刻に更新する。
+        "updated_at": str(raw.get("updated_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
     }
 
 
@@ -434,7 +439,11 @@ def _public_provider(pid: str, saved: dict | None) -> dict:
         st = _state_snapshot(pid)
         has_lifecycle = bool(start_cmd or stop_cmd)
         if has_lifecycle:
-            running = _cached_running(pid, cfg)
+            # 起動スレッド実行中は追加の health 確認をせず、スレッドが記録した状態を返す（GET を軽量に保つ）
+            if st.get("starting"):
+                running = bool(st.get("running"))
+            else:
+                running = _cached_running(pid, cfg)
         else:
             running = _recent_running(pid)
         lifecycle = {
@@ -444,6 +453,8 @@ def _public_provider(pid: str, saved: dict | None) -> dict:
             "start_timeout_seconds": start_timeout,
             "idle_stop_seconds": idle_stop,
             "running": running,
+            "starting": bool(st.get("starting")),
+            "start_error": str(st.get("start_error") or ""),
             "started_by_us": bool(st.get("started_by_us")),
             "last_used": st.get("last_used"),
         }
@@ -462,11 +473,17 @@ def _public_provider(pid: str, saved: dict | None) -> dict:
             "start_timeout_seconds": start_timeout,
             "idle_stop_seconds": idle_stop,
             "running": running,
+            "starting": bool(st.get("starting")),
+            "start_error": str(st.get("start_error") or ""),
             "lifecycle": lifecycle,
             "configured": True,
             "coming_soon": bool(tpl["coming_soon"]),
             "updated_at": saved.get("updated_at") or "",
         }
+    st_u = _state_snapshot(pid)
+    running_u = _recent_running(pid)
+    starting_u = bool(st_u.get("starting"))
+    serr_u = str(st_u.get("start_error") or "")
     return {
         "id": pid,
         "kind": tpl["kind"],
@@ -481,16 +498,20 @@ def _public_provider(pid: str, saved: dict | None) -> dict:
         "stop_command": [],
         "start_timeout_seconds": DEFAULT_START_TIMEOUT,
         "idle_stop_seconds": DEFAULT_IDLE_STOP,
-        "running": None,
+        "running": running_u,
+        "starting": starting_u,
+        "start_error": serr_u,
         "lifecycle": {
             "configured": False,
             "has_start_command": False,
             "has_stop_command": False,
             "start_timeout_seconds": DEFAULT_START_TIMEOUT,
             "idle_stop_seconds": DEFAULT_IDLE_STOP,
-            "running": None,
-            "started_by_us": False,
-            "last_used": None,
+            "running": running_u,
+            "starting": starting_u,
+            "start_error": serr_u,
+            "started_by_us": bool(st_u.get("started_by_us")),
+            "last_used": st_u.get("last_used"),
         },
         "configured": False,
         "coming_soon": bool(tpl["coming_soon"]),
@@ -526,6 +547,7 @@ def save_providers(payload: dict, path: Path | None = None) -> dict:
     touched = False
     for raw in items:
         cfg = sanitize_provider(raw)
+        cfg["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         saved[cfg["id"]] = cfg
         touched = True
     if not touched:
@@ -885,6 +907,7 @@ _provider_locks: dict[str, threading.Lock] = {}
 _monitor_guard = threading.Lock()
 _monitor_event: threading.Event | None = None
 _monitor_thread: threading.Thread | None = None
+_start_threads: dict[str, threading.Thread] = {}
 
 
 def _now() -> float:
@@ -902,6 +925,8 @@ def _state_snapshot(pid: str) -> dict:
             "started_by_us": bool(st.get("started_by_us")),
             "running": st.get("running"),
             "running_checked_at": st.get("running_checked_at"),
+            "starting": bool(st.get("starting")),
+            "start_error": str(st.get("start_error") or ""),
             "started_at": st.get("started_at"),
             "stopped_at": st.get("stopped_at"),
             "last_probe_ok": st.get("last_probe_ok"),
@@ -1073,52 +1098,176 @@ def ensure_ready(provider: dict, purpose: str = "unknown", *, probe_timeout: flo
         }
 
 
-def test_provider(raw: dict, *, timeout: float | None = None) -> dict:
-    """保存前の入力でも実行できる接続テスト（合成はしない）。停止中で start_command があれば起動する。"""
+def _sanitize_provider_request(raw: dict) -> dict:
+    if raw.get("id") in (None, "") and raw.get("kind") in ALLOWED_IDS:
+        raw = {**raw, "id": raw.get("kind")}
+    base = TEMPLATES.get(str(raw.get("id") or ""), {})
+    merged = {**base, **raw} if base else dict(raw)
+    if merged.get("id") == "voicevox":
+        raise ValueError("VOICEVOX は今後対応予定です")
+    if merged.get("id") not in ALLOWED_IDS:
+        raise ValueError("プロバイダを選択してください")
+    if "base_url" not in raw or not str(raw.get("base_url") or "").strip():
+        raise ValueError("ベースURLを入力してください")
+    return sanitize_provider(merged)
+
+
+def start_provider(raw: dict) -> dict:
+    """非同期起動を要求する（即時返却）。
+
+    - health OK: {ok:true, state:"running", running:true, started:false}
+    - health NG + start_command: バックグラウンドスレッドで起動＋health ポーリング開始し、
+      即座に {ok:true, state:"starting", running:false, starting:true}
+    - health NG + start_command なし: {ok:false, state:"unreachable", message:"...（起動コマンド未設定）"}
+    進捗は GET /api/tts/providers の running / starting / start_error / lifecycle で確認する。
+    """
     try:
-        if raw.get("id") in (None, "") and raw.get("kind") in ALLOWED_IDS:
-            raw = {**raw, "id": raw.get("kind")}
-        # テンプレート既定値を補って検証（未保存フォームでも base_url は必須）
-        base = TEMPLATES.get(str(raw.get("id") or ""), {})
-        merged = {**base, **raw} if base else dict(raw)
-        if merged.get("id") == "voicevox":
-            raise ValueError("VOICEVOX は今後対応予定です")
-        if merged.get("id") not in ALLOWED_IDS:
-            raise ValueError("プロバイダを選択してください")
-        if "base_url" not in raw or not str(raw.get("base_url") or "").strip():
-            raise ValueError("ベースURLを入力してください")
-        provider = sanitize_provider(merged)
+        provider = _sanitize_provider_request(raw if isinstance(raw, dict) else {})
+    except ValueError as exc:
+        return {"ok": False, "state": "invalid_config", "message": str(exc), "running": False, "starting": False, "started": False}
+    pid = provider["id"]
+    st = _state_snapshot(pid)
+    if st.get("starting"):
+        return {
+            "ok": True, "state": "starting", "running": bool(st.get("running")), "starting": True,
+            "started": False, "already_starting": True, "providerId": pid,
+            "start_timeout_seconds": int(provider.get("start_timeout_seconds") or DEFAULT_START_TIMEOUT),
+        }
+    probe = _probe_provider(provider, timeout=_probe_timeout())
+    if probe.get("ok"):
+        now = _now()
+        st = _update_lifecycle(
+            pid, running=True, running_checked_at=now, last_used=now, last_probe_ok=True,
+            starting=False, start_error="", last_start_error="",
+        )
+        return {
+            "ok": True, "state": "running", "running": True, "starting": False, "started": False,
+            "started_by_us": bool(st.get("started_by_us")), "providerId": pid,
+            "start_timeout_seconds": int(provider.get("start_timeout_seconds") or DEFAULT_START_TIMEOUT),
+        }
+    if not provider.get("start_command"):
+        _update_lifecycle(pid, running=False, running_checked_at=_now(), last_probe_ok=False, starting=False, start_error="")
+        return {
+            "ok": False, "state": "unreachable", "running": False, "starting": False, "started": False,
+            "message": "接続できません。URLとサーバーの起動状態を確認してください（起動コマンド未設定）",
+            "providerId": pid,
+        }
+    with _lifecycle_guard:
+        st = _state_snapshot(pid)
+        if st.get("starting"):
+            return {
+                "ok": True, "state": "starting", "running": False, "starting": True,
+                "started": False, "already_starting": True, "providerId": pid,
+                "start_timeout_seconds": int(provider.get("start_timeout_seconds") or DEFAULT_START_TIMEOUT),
+            }
+        _lifecycle_state.setdefault(pid, {}).update({
+            "starting": True, "start_error": "", "last_start_error": "",
+            "running": False, "running_checked_at": _now(),
+        })
+
+        def _worker() -> None:
+            try:
+                res = ensure_ready(provider, "start")
+                if res.get("ok"):
+                    now = _now()
+                    _update_lifecycle(
+                        pid, starting=False, start_error="", last_start_error="",
+                        running=True, running_checked_at=now, last_probe_ok=True,
+                    )
+                else:
+                    msg = str(res.get("message") or "起動コマンドを実行しましたが起動しませんでした")
+                    _update_lifecycle(
+                        pid, starting=False, start_error=msg, last_start_error=msg,
+                        running=False, running_checked_at=_now(), started_by_us=False,
+                    )
+            except Exception:  # noqa: BLE001
+                msg = "起動コマンドを実行しましたが起動しませんでした"
+                _update_lifecycle(
+                    pid, starting=False, start_error=msg, last_start_error=msg,
+                    running=False, running_checked_at=_now(), started_by_us=False,
+                )
+            finally:
+                with _lifecycle_guard:
+                    _start_threads.pop(pid, None)
+
+        th = threading.Thread(target=_worker, name=f"cutline-tts-start-{pid}", daemon=True)
+        _start_threads[pid] = th
+        th.start()
+    return {
+        "ok": True, "state": "starting", "running": False, "starting": True, "started": False,
+        "providerId": pid, "start_timeout_seconds": int(provider.get("start_timeout_seconds") or DEFAULT_START_TIMEOUT),
+    }
+
+
+# 旧名の別名（呼び出し側の互換用）
+start_async = start_provider
+
+
+def test_provider(raw: dict, *, timeout: float | None = None) -> dict:
+    """接続テスト（合成はしない）。起動は待たない。
+
+    health OK ならテスト結果を返す。停止中（health NG かつ start_command あり）は
+    同期起動せず state:"not_running" を即返す（ゲートウェイの 60 秒上限を超えないため）。
+    start_command 未設定は従来どおり到達不可/エラーを返す。
+    """
+    try:
+        provider = _sanitize_provider_request(raw if isinstance(raw, dict) else {})
     except ValueError as exc:
         return {"ok": False, "state": "invalid_config", "message": str(exc)}
-    res = ensure_ready(provider, "test", probe_timeout=timeout)
-    probe = res.get("check") or {}
-    if res.get("ok"):
+    pid = provider["id"]
+    has_start = bool(provider.get("start_command"))
+    probe = _probe_provider(provider, timeout=timeout if timeout is not None else _probe_timeout())
+    now = _now()
+    start_timeout = int(provider.get("start_timeout_seconds") or DEFAULT_START_TIMEOUT)
+    if probe.get("ok"):
+        st = _update_lifecycle(
+            pid, last_used=now, running=True, running_checked_at=now,
+            last_probe_ok=True, start_error="", last_start_error="",
+        )
         out = dict(probe)
         out["ok"] = True
         out.setdefault("state", "ok")
         out.setdefault("message", _MSG_OK_TEST)
-    else:
-        out = {
-            "ok": False,
-            "state": res.get("state") or probe.get("state") or "unreachable",
-            "message": res.get("message") or probe.get("message") or _MSG_UNREACHABLE,
-        }
-        hs = res.get("http_status")
-        if hs is None and out["state"] != "start_failed":
-            hs = probe.get("http_status")
-        if hs is not None:
-            out["http_status"] = hs
-        dt = res.get("detail") or probe.get("detail")
-        if dt:
-            out["detail"] = dt
+        out.update({
+            "started": False, "start_attempted": False, "waited_seconds": 0.0,
+            "start_timeout_seconds": start_timeout, "running": True,
+            "starting": bool(st.get("starting")), "started_by_us": bool(st.get("started_by_us")),
+            "has_start_command": has_start,
+        })
+        return out
+    if has_start:
+        st = _update_lifecycle(pid, last_used=now, running=False, running_checked_at=now, last_probe_ok=False)
+        starting = bool(st.get("starting"))
+        if starting:
+            msg = "サーバーを起動中です。起動完了までお待ちください"
+        else:
+            msg = "サーバーが停止しています。起動してから接続テストしてください"
+        out = {"ok": False, "state": "not_running", "message": msg}
+        if st.get("start_error"):
+            out["start_error"] = st["start_error"]
+        out.update({
+            "started": False, "start_attempted": False, "waited_seconds": 0.0,
+            "start_timeout_seconds": start_timeout, "running": False, "starting": starting,
+            "started_by_us": bool(st.get("started_by_us")), "has_start_command": True,
+        })
+        return out
+    st = _update_lifecycle(pid, last_used=now, running=False, running_checked_at=now, last_probe_ok=False)
+    out = {
+        "ok": False,
+        "state": probe.get("state") or "unreachable",
+        "message": probe.get("message") or _MSG_UNREACHABLE,
+    }
+    hs = probe.get("http_status")
+    if hs is not None:
+        out["http_status"] = hs
+    dt = probe.get("detail")
+    if dt:
+        out["detail"] = dt
     out.update({
-        "started": bool(res.get("started")),
-        "start_attempted": bool(res.get("start_attempted")),
-        "waited_seconds": res.get("waited_seconds", 0.0),
-        "start_timeout_seconds": int(provider.get("start_timeout_seconds") or DEFAULT_START_TIMEOUT),
-        "running": bool(res.get("running", res.get("ok"))),
-        "started_by_us": bool(res.get("started_by_us", False)),
-        "has_start_command": bool(provider.get("start_command")),
+        "started": False, "start_attempted": False, "waited_seconds": 0.0,
+        "start_timeout_seconds": start_timeout, "running": False,
+        "starting": bool(st.get("starting")), "started_by_us": bool(st.get("started_by_us")),
+        "has_start_command": False,
     })
     return out
 
@@ -1295,7 +1444,28 @@ def preview(raw_provider: dict, raw_tts: dict, *, timeout: float | None = None) 
         raise TtsError("invalid_config", "参照音声のパスを入力してください")
     if provider["kind"] != "qwen3tts" and mode == "id" and not tts["voice"].strip():
         raise TtsError("invalid_config", "声IDを入力してください")
-    _ensure_ready_or_raise(provider, "preview")
+    pid = provider["id"]
+    has_start = bool(provider.get("start_command"))
+    probe = _probe_provider(provider, timeout=_probe_timeout())
+    if not probe.get("ok"):
+        now = _now()
+        if has_start:
+            st = _update_lifecycle(pid, last_used=now, running=False, running_checked_at=now, last_probe_ok=False)
+            starting = bool(st.get("starting"))
+            msg = ("サーバーを起動中です。起動完了までお待ちください" if starting
+                   else "サーバーが停止しています。起動してから試聴してください")
+            extra = {"running": False, "starting": starting, "started_by_us": bool(st.get("started_by_us"))}
+            if st.get("start_error"):
+                extra["start_error"] = st["start_error"]
+            raise TtsError("not_running", msg, extra=extra)
+        _update_lifecycle(pid, last_used=now, running=False, running_checked_at=now, last_probe_ok=False)
+        raise TtsError(
+            probe.get("state") or "unreachable",
+            probe.get("message") or _MSG_UNREACHABLE,
+            http_status=probe.get("http_status"),
+            detail=probe.get("detail") or "",
+        )
+    _update_lifecycle(pid, last_used=_now(), running=True, running_checked_at=_now(), last_probe_ok=True)
     raw = synthesize(provider, tts, PREVIEW_TEXT, timeout=timeout if timeout is not None else PREVIEW_TIMEOUT, _skip_ready=True)
     if raw[:4] != b"RIFF":
         raw = _normalize_wav(raw)

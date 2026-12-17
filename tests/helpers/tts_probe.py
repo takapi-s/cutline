@@ -597,9 +597,9 @@ if mode == '_serve':
     srv = socketserver.TCPServer(('127.0.0.1', port), H)
     srv.serve_forever()
 elif mode == 'start':
-    with open(flag('start_called'), 'w') as f: f.write('1')
+    with open(flag('start_called'), 'a') as f: f.write('1\\n')
     subprocess.Popen([sys.executable, __file__, '_serve', str(port), sd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
-    time.sleep(0.05)
+    time.sleep(0.2)
 elif mode == 'stop':
     with open(flag('stop_called'), 'w') as f: f.write('1')
     p = flag('started')
@@ -627,6 +627,21 @@ elif mode == 'stop':
         old_sleep = tts._sleep
         tts._POLL_INTERVAL = 0.05
         tts.reset_lifecycle_state()
+
+        def wait_provider(pid, pred, timeout_s=6.0):
+            """GET /api/tts/providers をポーリングして条件を満たす provider を返す。"""
+            end = time.time() + timeout_s
+            last = None
+            while time.time() < end:
+                r = client.get("/api/tts/providers")
+                if r.status_code == 200:
+                    ps = r.json().get("providers") or []
+                    last = next((x for x in ps if x and x.get("id") == pid), None)
+                    if last is not None and pred(last):
+                        return last
+                time.sleep(0.05)
+            return last
+
         try:
             # (d) コマンド検証: shell 禁止・危険な先頭トークン拒否・文字列/Windowsパス・既定値
             def bad_cmd(cmd) -> bool:
@@ -667,6 +682,9 @@ elif mode == 'stop':
             check("lifecycle: defaults start_timeout=300 / idle_stop=600 / commands empty",
                   base_prov["start_timeout_seconds"] == 300 and base_prov["idle_stop_seconds"] == 600
                   and base_prov["start_command"] == [] and base_prov["stop_command"] == [], base_prov)
+            persist_probe = tts.sanitize_provider({"id": "irodori-openai", "base_url": "http://127.0.0.1:8088", "model": "irodori-tts", "updated_at": "2020-01-01T00:00:00Z"})
+            check("lifecycle: sanitize preserves stored updated_at (cache digest stable across time)",
+                  persist_probe.get("updated_at") == "2020-01-01T00:00:00Z", persist_probe.get("updated_at"))
             idle0 = tts.sanitize_provider({"id": "irodori-openai", "base_url": "http://127.0.0.1:8088", "model": "irodori-tts", "idle_stop_seconds": 0})
             check("lifecycle: idle_stop_seconds=0 allowed (no auto stop)", idle0["idle_stop_seconds"] == 0)
 
@@ -711,49 +729,113 @@ elif mode == 'stop':
                   and j.get("started") is False and j.get("start_attempted") is False
                   and j.get("has_start_command") is False, j)
 
-            # (a) health NG -> start -> ready -> 接続テスト成功 -> 合成成功
-            r = client.post("/api/tts/test", json={"provider": lf_cfg})
-            j = r.json()
-            check("lifecycle: test starts stopped server and reports started/waited",
-                  r.status_code == 200 and j.get("ok") is True and j.get("started") is True
-                  and j.get("start_attempted") is True and j.get("state") == "ok"
-                  and j.get("running") is True and j.get("started_by_us") is True
-                  and float(j.get("waited_seconds", 0)) >= 0.0,
-                  j)
-            check("lifecycle: start_command actually ran (flag + health)",
-                  (data_dir / "start_called").is_file() and (data_dir / "started").is_file(), "flags")
-            r = client.post("/api/tts/preview?format=json", json={
+            # (a) 停止中の test/preview は同期起動せず即 not_running → /api/tts/start 非同期起動 → ready → test/preview 成功
+            t0 = time.time()
+            j_nr = client.post("/api/tts/test", json={"provider": lf_cfg}).json()
+            j_pr = client.post("/api/tts/preview?format=json", json={
                 "provider": lf_cfg, "tts": {"voice_mode": "id", "voice": "none", "style_caption": "ゆっくり"},
-            })
-            jp = r.json()
-            check("lifecycle: synthesis succeeds after auto-start (WAV RIFF)",
+            }).json()
+            elapsed_nr = time.time() - t0
+            check("lifecycle: stopped test/preview return not_running immediately (no synchronous start)",
+                  j_nr.get("ok") is False and j_nr.get("state") == "not_running"
+                  and j_pr.get("ok") is False and j_pr.get("state") == "not_running"
+                  and not (data_dir / "start_called").exists() and elapsed_nr < 1.0,
+                  (j_nr, j_pr, elapsed_nr, (data_dir / "start_called").exists()))
+            t0 = time.time()
+            r = client.post("/api/tts/start", json={"provider": lf_cfg})
+            j = r.json()
+            start_latency = time.time() - t0
+            check("lifecycle: POST /tts/start returns starting immediately (not waiting for server)",
+                  r.status_code == 200 and j.get("ok") is True and j.get("state") == "starting"
+                  and j.get("starting") is True and j.get("running") is False and j.get("started") is False
+                  and start_latency < 1.0, (j, start_latency))
+            # 二重 start は既存起動に相乗りし、起動コマンドは1回だけ
+            r2 = client.post("/api/tts/start", json={"provider": lf_cfg}).json()
+            check("lifecycle: second /tts/start during starting joins existing start (single-flight)",
+                  r2.get("ok") is True and r2.get("state") == "starting" and r2.get("already_starting") is True, r2)
+            pub_running = wait_provider("irodori-openai", lambda p: p.get("running") is True and p.get("starting") is False)
+            check("lifecycle: provider poll transitions to running after background start",
+                  pub_running is not None and pub_running.get("running") is True
+                  and pub_running.get("starting") is False
+                  and pub_running.get("lifecycle", {}).get("running") is True
+                  and pub_running.get("lifecycle", {}).get("started_by_us") is True
+                  and pub_running.get("lifecycle", {}).get("starting") is False
+                  and pub_running.get("lifecycle", {}).get("start_error") == "",
+                  pub_running and pub_running.get("lifecycle"))
+            wait_flag = False
+            for _ in range(30):
+                if (data_dir / "start_called").is_file():
+                    wait_flag = True
+                    break
+                time.sleep(0.05)
+            calls = (data_dir / "start_called").read_text().splitlines() if (data_dir / "start_called").is_file() else []
+            check("lifecycle: start_command ran once (single-flight, flag + health)",
+                  wait_flag and len(calls) == 1 and (data_dir / "started").is_file(), (wait_flag, calls))
+            jt = client.post("/api/tts/test", json={"provider": lf_cfg}).json()
+            check("lifecycle: /tts/test succeeds when already running without starting",
+                  jt.get("ok") is True and jt.get("state") == "ok"
+                  and jt.get("started") is False and jt.get("start_attempted") is False
+                  and float(jt.get("waited_seconds", 0)) == 0.0 and jt.get("running") is True,
+                  jt)
+            jp = client.post("/api/tts/preview?format=json", json={
+                "provider": lf_cfg, "tts": {"voice_mode": "id", "voice": "none", "style_caption": "ゆっくり"},
+            }).json()
+            check("lifecycle: synthesis succeeds after async start (WAV RIFF; no sync wait)",
                   jp.get("ok") is True and base64.b64decode(jp.get("audio_base64", "")).startswith(b"RIFF"), list(jp.keys()))
-            # GET/POST providers expose lifecycle + running
+            r3 = client.post("/api/tts/start", json={"provider": lf_cfg}).json()
+            calls3 = (data_dir / "start_called").read_text().splitlines() if (data_dir / "start_called").is_file() else []
+            check("lifecycle: /tts/start when health OK returns running immediately (no extra start)",
+                  r3.get("ok") is True and r3.get("state") == "running" and r3.get("running") is True
+                  and r3.get("started") is False and r3.get("starting") is False and len(calls3) == 1, (r3, calls3))
+            # GET/POST providers expose lifecycle + running + starting/start_error
             saved_lc = tts.save_providers({"provider": lf_cfg})
             pub_lc = [p for p in saved_lc["providers"] if p["id"] == "irodori-openai"][0]
-            check("lifecycle: public provider exposes lifecycle + commands + running",
+            check("lifecycle: public provider exposes lifecycle + commands + running/starting/start_error",
                   pub_lc.get("lifecycle", {}).get("has_start_command") is True
                   and pub_lc.get("lifecycle", {}).get("has_stop_command") is True
                   and pub_lc.get("lifecycle", {}).get("idle_stop_seconds") == 60
                   and pub_lc.get("lifecycle", {}).get("started_by_us") is True
                   and pub_lc.get("lifecycle", {}).get("running") is True
-                  and pub_lc.get("running") is True
+                  and pub_lc.get("lifecycle", {}).get("starting") is False
+                  and pub_lc.get("lifecycle", {}).get("start_error") == ""
+                  and pub_lc.get("running") is True and pub_lc.get("starting") is False and pub_lc.get("start_error") == ""
                   and pub_lc.get("start_command") == start_cmd and pub_lc.get("stop_command") == stop_cmd
                   and pub_lc.get("start_timeout_seconds") == 5, pub_lc.get("lifecycle"))
-            # 事前停止状態で起動待ち失敗（start_timeout 1秒 + 終了コード + ログ非漏洩）
+            # /tts/start で起動コマンド未設定は即 unreachable（起動コマンド未設定）
             closed_lf2 = free_port()
+            bad_no_cmd = {
+                "id": "openai", "kind": "openai", "base_url": f"http://127.0.0.1:{closed_lf2}", "model": "tts-1",
+            }
+            jnc = client.post("/api/tts/start", json={"provider": bad_no_cmd}).json()
+            check("lifecycle: /tts/start without start_command returns unreachable with unset note",
+                  jnc.get("ok") is False and jnc.get("state") == "unreachable"
+                  and "起動コマンド未設定" in jnc.get("message", "") and jnc.get("starting") is False, jnc)
+            # 非同期起動失敗: starting → start_error（起動待ち1秒 + 終了コード、コマンド内容は漏らさない）
             bad_lf = {
                 "id": "openai", "kind": "openai", "base_url": f"http://127.0.0.1:{closed_lf2}", "model": "tts-1",
                 "start_command": ["bash", "-c", "echo SECRET_TOKEN; exit 7"], "start_timeout_seconds": 1,
                 "idle_stop_seconds": 0,
             }
-            jb = client.post("/api/tts/test", json={"provider": bad_lf}).json()
-            check("lifecycle: start_failed message (timeout + exit code, no command content leaked)",
-                  jb.get("ok") is False and jb.get("state") == "start_failed" and jb.get("started") is False
-                  and jb.get("start_attempted") is True
-                  and "起動コマンドを実行しましたが起動しませんでした" in jb.get("message", "")
-                  and "起動待ち 1 秒" in jb.get("message", "") and "終了コード 7" in jb.get("message", "")
-                  and "SECRET_TOKEN" not in json.dumps(jb), jb)
+            tts.save_providers({"provider": bad_lf})
+            tbs0 = time.time()
+            jbs = client.post("/api/tts/start", json={"provider": bad_lf}).json()
+            tbs = time.time() - tbs0
+            pub_starting = wait_provider("openai", lambda p: p.get("starting") is True)
+            pub_failed = wait_provider("openai", lambda p: p.get("starting") is False and bool(p.get("start_error")), timeout_s=5.0)
+            serr = (pub_failed or {}).get("start_error") or (pub_failed or {}).get("lifecycle", {}).get("start_error") or ""
+            check("lifecycle: async start failure returns starting fast, exposes start_error after timeout",
+                  jbs.get("ok") is True and jbs.get("state") == "starting" and tbs < 1.0
+                  and (pub_starting is None or pub_starting.get("starting") is True)
+                  and pub_failed is not None and pub_failed.get("running") is False
+                  and pub_failed.get("starting") is False
+                  and "起動コマンドを実行しましたが起動しませんでした" in serr
+                  and "起動待ち 1 秒" in serr and "終了コード 7" in serr
+                  and "SECRET_TOKEN" not in serr,
+                  (jbs, tbs, serr))
+            # 元の openai 設定へ戻す
+            tts.save_providers({"provider": {"id": "openai", "base_url": base + "/v1", "model": "tts-1", "enabled": True,
+                                             "start_command": [], "stop_command": [], "start_timeout_seconds": 300,
+                                             "idle_stop_seconds": 600}})
 
             # (c) idle_stop_seconds 経過 + 短い tick の monitor で stop_command 実行 → 状態リセット
             fake_now = {"t": time.time() + 61.0}

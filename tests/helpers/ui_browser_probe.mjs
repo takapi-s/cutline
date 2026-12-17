@@ -308,6 +308,19 @@ let ttsProviders = [
   { id: 'openai', kind: 'openai', name: 'OpenAI互換カスタム', base_url: 'http://127.0.0.1:8000/v1', model: 'tts-1', api_key_env: '', enabled: false, supports_speed: false, configured: false, coming_soon: false },
   { id: 'voicevox', kind: 'voicevox', name: 'VOICEVOX', base_url: '', model: '', api_key_env: '', enabled: false, supports_speed: false, configured: false, coming_soon: true },
 ]
+function applyBrowserRuntime(pid, patch) {
+  ttsProviders = ttsProviders.map((x) => {
+    if (!x || x.id !== pid) return x
+    const lc = { ...(x.lifecycle || {}) }
+    for (const k of ['running', 'starting', 'start_error', 'started_by_us', 'has_start_command', 'has_stop_command']) {
+      if (patch[k] !== undefined) lc[k] = patch[k]
+    }
+    if (patch.starting === true) lc.running = false
+    if (lc.has_start_command === undefined) lc.has_start_command = Array.isArray(x.start_command) ? x.start_command.length > 0 : false
+    lc.configured = Boolean(lc.has_start_command || lc.has_stop_command)
+    return { ...x, ...patch, lifecycle: lc }
+  })
+}
 const blankDoc = (scriptPath, projectDir) => {
   const src = media[0]
   return {
@@ -355,6 +368,25 @@ function fakeRest(pathname, opts) {
     return Promise.resolve({ ok: true, schema: 1, revision: 1, providers: ttsProviders })
   }
   if (p.startsWith('/tts/voices')) return Promise.resolve({ ok: true, supported: true, voices: [{ id: 'none', name: '指定なし（none）' }, { id: 'calm-low-f', name: '落ち着いた低めの女性' }] })
+  if (p.startsWith('/tts/start')) {
+    const b = (opts && opts.body) || {}
+    const prov = (b.provider && typeof b.provider === 'object') ? b.provider : {}
+    const cur = ttsProviders.find((x) => x && x.id === prov.id) || {}
+    const cfg = { ...cur, ...prov }
+    const hasStart = Array.isArray(cfg.start_command) && cfg.start_command.length > 0
+    if (!hasStart) {
+      return Promise.resolve({ ok: false, state: 'unreachable', running: false, starting: false, started: false, message: '接続できません。URLとサーバーの起動状態を確認してください（起動コマンド未設定）' })
+    }
+    if (cur.running === true && !cur.starting) {
+      return Promise.resolve({ ok: true, state: 'running', running: true, starting: false, started: false })
+    }
+    if (cur.starting === true) {
+      return Promise.resolve({ ok: true, state: 'starting', running: false, starting: true, started: false, already_starting: true })
+    }
+    applyBrowserRuntime(prov.id, { starting: true, running: false, start_error: '', started_by_us: false, has_start_command: true })
+    setTimeout(() => applyBrowserRuntime(prov.id, { starting: false, running: true, start_error: '', started_by_us: true }), 150)
+    return Promise.resolve({ ok: true, state: 'starting', running: false, starting: true, started: false, start_timeout_seconds: Number(cfg.start_timeout_seconds || 300) })
+  }
   if (p.startsWith('/tts/test')) {
     const b = (opts && opts.body) || {}
     const prov = (b.provider && typeof b.provider === 'object') ? b.provider : {}
@@ -366,8 +398,12 @@ function fakeRest(pathname, opts) {
     if (bu.includes('/timeout')) return Promise.resolve({ ok: false, state: 'timeout', message: '接続がタイムアウトしました' })
     if (bu.includes('/reachable')) return Promise.resolve({ ok: true, state: 'reachable', http_status: 405, message: 'サーバーに到達・合成未確認' })
     const hasLc = Array.isArray(prov.start_command) && prov.start_command.length > 0
+    const savedT = hasLc ? ttsProviders.find((x) => x && x.id === prov.id) : null
+    if (hasLc && savedT && savedT.running !== true) {
+      return Promise.resolve({ ok: false, state: 'not_running', message: 'サーバーが停止しています。起動してから接続テストしてください', running: false, starting: Boolean(savedT.starting), started: false, started_by_us: false })
+    }
     if (hasLc) {
-      return new Promise((resolve) => setTimeout(() => resolve({ ok: true, state: 'ok', message: '接続OK・合成未確認', started: true, start_attempted: true, waited_seconds: 2.4, started_by_us: true, running: true }), 90))
+      return new Promise((resolve) => setTimeout(() => resolve({ ok: true, state: 'ok', message: '接続OK・合成未確認', started: false, start_attempted: false, waited_seconds: 0, started_by_us: true, running: true }), 90))
     }
     return Promise.resolve({ ok: true, state: 'ok', message: '接続OK・合成未確認' })
   }
@@ -375,6 +411,10 @@ function fakeRest(pathname, opts) {
     const b = (opts && opts.body) || {}
     const prov = (b.provider && typeof b.provider === 'object') ? b.provider : {}
     const hasLc = Array.isArray(prov.start_command) && prov.start_command.length > 0
+    const savedP = hasLc ? ttsProviders.find((x) => x && x.id === prov.id) : null
+    if (hasLc && savedP && savedP.running !== true) {
+      return Promise.resolve({ ok: false, state: 'not_running', message: 'サーバーが停止しています。起動してから試聴してください', running: false, starting: Boolean(savedP.starting) })
+    }
     const delay = hasLc ? 80 : 25
     return new Promise((resolve) => setTimeout(() => resolve({ ok: true, mime: 'audio/wav', audio_base64: 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==', bytes: 6 }), delay))
   }
@@ -1112,14 +1152,14 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
     check('browser tts lifecycle 300: starting wait text fits without horizontal overflow', waitState.text.includes('サーバーを起動中…（最大120秒）') && waitState.rect && waitState.rect.w <= 285 && waitState.overflow && waitState.overflow.ow[0] <= waitState.overflow.ow[1] + 1 && waitState.overflow.vw[0] <= waitState.overflow.vw[1] + 1 && waitState.overflow.bw[0] <= waitState.overflow.bw[1] + 1, waitState)
     await page.waitForFunction(() => {
       const el = document.querySelector('[data-ce-tts-test]')
-      return el && el.getAttribute('data-ce-tts-test') === 'ok' && el.textContent.includes('サーバーを起動しました')
-    }, { timeout: 3000 })
+      return el && el.getAttribute('data-ce-tts-test') === 'ok' && el.textContent.includes('接続OK・合成未確認')
+    }, { timeout: 6000 })
     const okState = await page.evaluate(() => {
       const el = document.querySelector('[data-ce-tts-test]')
       const body = document.querySelector('.ce-tts-body')
       return { text: el ? el.textContent : '', bw: body ? [body.scrollWidth, body.clientWidth] : null }
     })
-    check('browser tts lifecycle 300: test succeeds after auto-start and stays within 300px', okState.text.includes('接続OK・合成未確認') && okState.text.includes('サーバーを起動しました') && okState.bw && okState.bw[0] <= okState.bw[1] + 1, okState)
+    check('browser tts lifecycle 300: test succeeds after async start/poll and stays within 300px', okState.text.includes('接続OK・合成未確認') && okState.bw && okState.bw[0] <= okState.bw[1] + 1, okState)
     await page.locator('.ce-tts-stepbar button').first().click()
     await page.waitForTimeout(100)
     await page.locator('.ce-tts-stepbar button').first().click()

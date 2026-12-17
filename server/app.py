@@ -768,10 +768,29 @@ def tts_providers_post(payload: dict = Body(...)) -> dict:
         raise HTTPException(400, str(exc)) from None
 
 
+@app.post("/api/tts/start")
+def tts_start(payload: dict = Body(...)) -> dict:
+    """オンデマンド起動を非同期で開始する（即時返却）。進捗は GET /api/tts/providers で確認する。"""
+    if isinstance(payload.get("provider"), dict):
+        provider = payload["provider"]
+    elif payload.get("providerId"):
+        provider = _tts_provider_for_request(payload)
+    else:
+        provider = payload
+    if not isinstance(provider, dict):
+        raise HTTPException(400, "provider が必要です")
+    return tts_registry.start_provider(provider)
+
+
 @app.post("/api/tts/test")
 def tts_test(payload: dict = Body(...)) -> dict:
-    """未保存の入力でも実行できる接続テスト（合成はしない）。"""
-    provider = payload.get("provider") if isinstance(payload.get("provider"), dict) else payload
+    """未保存の入力でも実行できる接続テスト（合成はしない・起動は待たない）。"""
+    if isinstance(payload.get("provider"), dict):
+        provider = payload["provider"]
+    elif payload.get("providerId"):
+        provider = _tts_provider_for_request(payload)
+    else:
+        provider = payload
     if not isinstance(provider, dict):
         raise HTTPException(400, "provider が必要です")
     return tts_registry.test_provider(provider)

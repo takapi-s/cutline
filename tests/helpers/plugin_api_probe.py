@@ -119,6 +119,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"job_id": "abc123", "out": "/o.mp4", "log": "/l"})
         if u.path == "/api/tts/providers":
             return self._json(200, {"ok": True, "revision": 3, "saved": body})
+        if u.path == "/api/tts/start":
+            return self._json(200, {"ok": True, "state": "starting", "running": False, "starting": True, "started": False, "echo": body})
         if u.path == "/api/tts/test":
             return self._json(200, {"ok": True, "state": "ok", "message": "接続OK・合成未確認", "echo": body})
         if u.path == "/api/tts/preview":
@@ -296,6 +298,10 @@ def main() -> int:
     r = client.post(f"{base}/tts/test", json={"provider": {"id": "irodori-openai", "base_url": "http://127.0.0.1:8088"}})
     check("tts test POST proxy", r.status_code == 200 and r.json().get("message") == "接続OK・合成未確認"
           and r.json().get("echo", {}).get("provider", {}).get("base_url") == "http://127.0.0.1:8088", r.text[:200])
+    r = client.post(f"{base}/tts/start", json={"provider": {"id": "irodori-openai", "base_url": "http://127.0.0.1:8088"}})
+    check("tts start POST proxy (async start relay)", r.status_code == 200 and r.json().get("state") == "starting"
+          and r.json().get("starting") is True and r.json().get("echo", {}).get("provider", {}).get("id") == "irodori-openai", r.text[:200])
+    # test/preview は起動を待たないため通常の上流 timeout（延長しない）
     seen_to = {}
     orig_ac = plugin_api.httpx.AsyncClient
 
@@ -306,14 +312,12 @@ def main() -> int:
 
     plugin_api.httpx.AsyncClient = _AC
     try:
-        r = client.post(f"{base}/tts/test", json={"provider": {"id": "irodori-openai", "base_url": "http://127.0.0.1:8088", "start_timeout_seconds": 120}})
+        r = client.post(f"{base}/tts/test", json={"provider": {"id": "irodori-openai", "base_url": "http://127.0.0.1:8088", "start_timeout_seconds": 300}})
     finally:
         plugin_api.httpx.AsyncClient = orig_ac
-    check("tts test proxy waits start_timeout+余裕 (backend timeout)", r.status_code == 200 and seen_to.get("timeout") is not None and float(seen_to["timeout"]) >= 150.0, seen_to)
-    check("tts wait timeout helper uses start_timeout + margin",
-          plugin_api._tts_wait_timeout({"provider": {"start_timeout_seconds": 120}}) >= 150.0
-          and plugin_api._tts_wait_timeout({"provider": {"start_timeout_seconds": 300}}) >= 330.0
-          and plugin_api._tts_wait_timeout({"provider": {"start_timeout_seconds": "bad"}}) >= 330.0, plugin_api._tts_wait_timeout({"provider": {"start_timeout_seconds": 120}}))
+    check("tts test proxy does not extend timeout for start wait (normal gateway timeout)",
+          r.status_code == 200 and seen_to.get("timeout") is not None and float(seen_to["timeout"]) <= float(plugin_api.TIMEOUT), seen_to)
+    check("tts wait timeout helper removed (no start_timeout-based extension)", not hasattr(plugin_api, "_tts_wait_timeout"))
     r = client.get(f"{base}/tts/voices", params={"providerId": "irodori-openai", "base_url": "http://x"})
     check("tts voices GET proxy forwards params", r.status_code == 200 and r.json()["voices"][0]["id"] == "v1"
           and r.json()["echo"].get("base_url") == "http://x", r.text[:200])
