@@ -246,7 +246,7 @@ def test_plugin_api_autostart_probe():
     assert r.returncode == 0, f"autostart probe failed\nstdout={r.stdout}\nstderr={r.stderr}"
     data = json.loads(r.stdout.strip().splitlines()[-1])
     assert data["ok"] is True, data
-    assert data["total"] >= 15 and data["passed"] == data["total"], data
+    assert data["total"] >= 25 and data["passed"] == data["total"], data
 
 
 def test_tts_probe():

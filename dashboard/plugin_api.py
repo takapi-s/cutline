@@ -16,7 +16,10 @@ Cutline（動画編集プラグイン）のバックエンド。エディタサ�
   ``<base_url>/api/plugins/cutline``）。UI の ``<video>/<audio>`` が読む URL で、同じオリジンの
   ``/api/plugins/cutline/{media,line_audio,bgm_audio,rendered}`` 中継（Range 透過）にそのまま繋がる。
   別値（エディタ直 URL 等）を opt-in したい場合だけ設定する。
-- ``CUTLINE_DATA_DIR`` (既定 ``~/.hermes/cutline``): scripts/ projects/ logs/ を自動作成
+- ``CUTLINE_DATA_DIR`` (既定 ``~/.hermes/cutline``): scripts/ projects/ logs/ を自動作成。
+  自動起動時はこの値から ``CUTLINE_PROJECTS_DIR`` / ``CUTLINE_PROJECT_ROOTS`` /
+  ``CUTLINE_MEDIA_ROOTS`` / ``CUTLINE_AUDIO_ROOTS`` / ``CUTLINE_MEDIA_BASE`` の既定値を導出して
+  子プロセスへ渡す（明示環境変数は上書きしない）
 - ``CUTLINE_PROJECTS_DIR`` (既定 ``<DATA_DIR>/projects``)
 - ``CUTLINE_MEDIA_ROOTS`` / ``CUTLINE_PROJECT_ROOTS`` / ``CUTLINE_AUDIO_ROOTS``: 追加ルート（os.pathsep 区切り）
 - ``CUTLINE_EDITOR_PYTHON`` (既定 ``sys.executable``) / ``CUTLINE_EDITOR_AUTOSTART`` (既定 1)
@@ -150,6 +153,55 @@ def _read_pid(path: Path) -> int | None:
         return None
 
 
+def _editor_env() -> dict[str, str]:
+    """エディタ自動起動に渡す自己完結した env を作る。
+
+    CUTLINE_DATA_DIR（既定 ~/.hermes/cutline）から既定値を導出し、既に明示されている
+    CUTLINE_* 環境変数は上書きしない（os.environ.copy() の値を尊重する）。
+    エディタ側 server/app.py の既定 allowlist（DATA_DIR 配下の scripts/・projects/）と整合させる。
+    """
+    data_dir = DATA_DIR.expanduser()
+    projects_dir = PROJECTS_DIR.expanduser()
+    scripts_dir = data_dir / "scripts"
+    port = _editor_port()
+    env = os.environ.copy()
+    env["EDITOR_HOST"] = "127.0.0.1"
+    env["EDITOR_PORT"] = str(port)
+    env["CUTLINE_DATA_DIR"] = str(data_dir)
+    env["CUTLINE_PROJECTS_DIR"] = str(projects_dir)
+    # 明示 env が無い/空のときだけ DATA_DIR から既定値を導出する
+    roots: list[str] = []
+    for p in (data_dir, scripts_dir, projects_dir):
+        sp = str(p)
+        if sp not in roots:
+            roots.append(sp)
+    defaults = {
+        "CUTLINE_PROJECT_ROOTS": os.pathsep.join(roots),
+        "CUTLINE_MEDIA_ROOTS": str(data_dir),
+        "CUTLINE_AUDIO_ROOTS": os.pathsep.join([str(data_dir / "bgm"), str(data_dir / "music")]),
+        "CUTLINE_MEDIA_BASE": f"http://127.0.0.1:{port}",
+    }
+    for key, value in defaults.items():
+        if not env.get(key):
+            env[key] = value
+    env["PYTHONPATH"] = str(SERVER_DIR) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    return env
+
+
+def _port_listening(port: int, timeout: float = 0.25) -> bool:
+    """EDITOR_BASE のループバックホスト:port が既に listen しているか（healthy とは限らない）。"""
+    import socket
+
+    try:
+        host = urlsplit(EDITOR_BASE).hostname or "127.0.0.1"
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def _spawn_editor(env: dict[str, str]) -> subprocess.Popen:
     log_dir = DATA_DIR / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -201,14 +253,17 @@ def _launch_if_needed() -> None:
                 if not APP_PY.is_file():
                     _START_STATE = {"error": f"bundled editor not found: {APP_PY}", "pid": None, "at": time.time()}
                     return
-                env = os.environ.copy()
-                env["EDITOR_HOST"] = "127.0.0.1"
-                env["EDITOR_PORT"] = str(_editor_port())
-                env["CUTLINE_DATA_DIR"] = str(data_dir)
-                env["CUTLINE_PROJECTS_DIR"] = str(PROJECTS_DIR)
-                env["PYTHONPATH"] = str(SERVER_DIR) + (
-                    os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
-                )
+                port = _editor_port()
+                if _port_listening(port):
+                    # 別プロセス（systemd / 起動中の editor 等）が既にポートを掴んでいる。
+                    # 二重起動・bind 競合を避け、ensure_editor の health 待ちに任せる。
+                    _START_STATE = {
+                        "error": f"editor port {port} is already in use; waiting for the existing editor",
+                        "pid": _read_pid(pid_path),
+                        "at": time.time(),
+                    }
+                    return
+                env = _editor_env()
                 proc = _spawn_editor(env)
                 try:
                     pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")

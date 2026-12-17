@@ -129,11 +129,14 @@ node tests/helpers/plugin_render_probe.mjs
   （`start_new_session=True`、stdout/stderr は `<DATA_DIR>/logs/editor.log`）。起動後 `CUTLINE_EDITOR_START_TIMEOUT`
   秒まで health をポーリング（0.15 秒間隔）。
 - 多重起動防止: health 確認 → `<DATA_DIR>/editor.autostart.lock` の `flock(LOCK_EX|LOCK_NB)` →
-  `<DATA_DIR>/editor.pid` の生きたプロセス確認、の順に排他。別リクエストが起動中なら spawn せず health を待つ。
+  `<DATA_DIR>/editor.pid` の生きたプロセス確認 → 対象ポートが既に listen していないかの確認、の順に排他。別リクエストが起動中なら spawn せず health を待つ。既に healthy な editor（systemd 等）が居る場合は spawn しない。ポートが別プロセスに掴まれている場合は spawn せず、healthy になるのを待って成功扱いにする（bind 競合・失敗ループを避ける）。
 - 自動起動を無効にする: `CUTLINE_EDITOR_AUTOSTART=0`（外部の systemd 等で常時起動する場合）。ループバック以外の
   `CUTLINE_EDITOR_BASE` では自動起動しない。
-- 起動したエディタへは現在の環境変数（`CUTLINE_MEDIA_ROOTS` 等）と `EDITOR_HOST=127.0.0.1`・
-  `EDITOR_PORT=<EDITOR_BASE のポート>`・`CUTLINE_DATA_DIR`・`CUTLINE_PROJECTS_DIR` を渡す。
+- 起動したエディタへ渡す環境変数は自己完結: `CUTLINE_DATA_DIR`（既定 `~/.hermes/cutline`）から
+  `CUTLINE_PROJECTS_DIR`（既定 `<DATA_DIR>/projects`）、`CUTLINE_PROJECT_ROOTS`（`DATA_DIR`・`scripts`・`projects`）、
+  `CUTLINE_MEDIA_ROOTS`（`DATA_DIR`）、`CUTLINE_AUDIO_ROOTS`（`<DATA_DIR>/bgm`・`<DATA_DIR>/music`）、
+  `CUTLINE_MEDIA_BASE`（`http://127.0.0.1:<EDITOR_PORT>`）を既定値として導出し、`EDITOR_HOST=127.0.0.1`・
+  `EDITOR_PORT=<EDITOR_BASE のポート>` を設定する。既に明示されている `CUTLINE_*` 環境変数は上書きしない。
 - エディタ自体は単体でも起動できる: `python server/app.py`（`EDITOR_HOST`/`EDITOR_PORT`、既定 127.0.0.1:8770）。
   既存の systemd unit 等が 8770 で動いている場合はそのまま使われる（二重起動しない）。
 
