@@ -10,15 +10,26 @@ import sys
 import wave
 
 
+def _mtime_key(path: Path) -> tuple[int, str]:
+    try:
+        return (path.stat().st_mtime_ns, path.name)
+    except OSError:
+        return (-1, path.name)
+
+
 def line_audio_path(project_dir: Path, index: int) -> Path | None:
-    """行 index（0始まり）の音声 wav を lines/NNN-*.wav から探す。無ければ None。"""
+    """行 index（0始まり）の音声 wav を lines/NNN-*.wav から探す。無ければ None。
+
+    テキスト変更や voice 設定変更で同 index に旧・新のハッシュ違い wav が併存し得るため、
+    名前順ではなく **mtime が最新のもの**を返す（古い音声を再生/計測しない）。
+    """
     if index < 0:
         return None
     lines_dir = Path(project_dir) / "lines"
     if not lines_dir.is_dir():
         return None
-    matches = sorted(lines_dir.glob(f"{index + 1:03d}-*.wav"))
-    return matches[0] if matches else None
+    matches = list(lines_dir.glob(f"{index + 1:03d}-*.wav"))
+    return max(matches, key=_mtime_key) if matches else None
 
 
 def wav_seconds(path: Path) -> float | None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import wave
@@ -264,6 +265,23 @@ def test_line_durations_reads_wav_length_and_falls_back_to_estimate(tmp_path):
     durations = pf.line_durations(tmp_path, script)
     assert durations[0] == pytest.approx(2.5, abs=1e-3)
     assert durations[1] == pytest.approx(pf.estimate_duration("かきくけこ"))
+
+
+def test_line_audio_path_prefers_newest_mtime_when_old_and_new_coexist(tmp_path):
+    pf = _load_project_files()
+    lines_dir = tmp_path / "lines"
+    lines_dir.mkdir()
+    old = lines_dir / "001-aaaa.wav"
+    new = lines_dir / "001-zzzz.wav"
+    _write_wav(old, 1.0)
+    _write_wav(new, 2.5)
+    os.utime(old, ns=(1_000_000_000, 1_000_000_000))
+    os.utime(new, ns=(2_000_000_000, 2_000_000_000))
+    # 名前順では old が先だが、mtime が新しい new を返す
+    assert pf.line_audio_path(tmp_path, 0) == new
+    script = {"lines": [{"at": 0, "text": "新しい文面"}]}
+    assert pf.line_audio_ready(tmp_path, script) == [True]
+    assert pf.line_durations(tmp_path, script)[0] == pytest.approx(2.5, abs=1e-3)
 
 
 def test_line_audio_ready_detects_generated_wavs_per_line(tmp_path):

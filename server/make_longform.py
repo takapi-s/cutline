@@ -67,6 +67,29 @@ def wav_seconds(raw: bytes, path: Path) -> float:
         return w.getnframes() / w.getframerate()
 
 
+def prune_stale_line_audio(lines_dir: Path, index: int, keep: Path) -> list[Path]:
+    """同 index の行音声 wav を keep の1本だけにする（旧テキスト/旧 voice の古い wav を削除）。
+
+    テキスト・voice 設定を変えて再レンダーすると、ハッシュ違いのファイルが同 index に
+    併存し得る。古いファイルが残っても line_audio_path は最新 mtime を返すが、
+    キャッシュを増やさず一意にするため、新 wav を書いた側で他の同 index を片付ける。
+    """
+    removed: list[Path] = []
+    try:
+        keep_resolved = keep.resolve()
+    except OSError:
+        keep_resolved = keep
+    for cand in lines_dir.glob(f"{index:03d}-*.wav"):
+        try:
+            if cand == keep or cand.resolve() == keep_resolved:
+                continue
+            cand.unlink()
+            removed.append(cand)
+        except OSError:
+            pass
+    return removed
+
+
 def configured_tts(text: str, cfg: dict, *, timeout: int = 150, retries: int = 3) -> bytes:
     """プロバイダ設定（meta.tts / 旧 Qwen 互換）で 1 行を音声化する。"""
     last: Exception | None = None
@@ -119,6 +142,7 @@ def build_voice_track(lines: list[dict], out: Path, *, speaker: str,
         p = cache / f"{i:03d}-{key}.wav"
         if p.is_file():
             dur = wav_seconds(p.read_bytes(), p)
+            prune_stale_line_audio(cache, i, p)
             print(f"  [{i:02d}/{len(lines)}] {dur:5.2f}s  (cache) {line['text'][:30]}", flush=True)
         else:
             try:
@@ -145,6 +169,7 @@ def build_voice_track(lines: list[dict], out: Path, *, speaker: str,
                 continue
             failures = 0
             dur = wav_seconds(raw, p)
+            prune_stale_line_audio(cache, i, p)
             print(f"  [{i:02d}/{len(lines)}] {dur:5.2f}s  {line['text'][:34]}", flush=True)
         rendered.append({**line, "wav": p, "dur": dur})
     total = max(r["at"] + r["dur"] for r in rendered) + 5
@@ -208,7 +233,8 @@ def probe_wav_seconds(lines_dir: Path, line: dict, index: int, preferred_key: st
         direct = lines_dir / f"{index:03d}-{preferred_key}.wav"
         if direct.is_file():
             cands.append(direct)
-    cands.extend(lines_dir.glob(f"{index:03d}-*.wav"))
+    cands.extend(sorted(lines_dir.glob(f"{index:03d}-*.wav"),
+                        key=lambda p: (p.stat().st_mtime_ns if p.exists() else -1, p.name), reverse=True))
     for cand in cands:
         try:
             with wave.open(str(cand), "rb") as w:

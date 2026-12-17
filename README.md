@@ -422,7 +422,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 ### レンダー（`server/make_longform.py`）
 
 - プロバイダ dispatch: `qwen3tts` / `irodori-openai` / `openai`（将来 `voicevox`）。Irodori/OpenAI の wav は 24kHz mono PCM16 に変換して `voice.wav` 組立に載せる。
-- 行音声キャッシュ（`lines/NNN-<key>.wav`）のキーに **本文＋providerId＋設定リビジョン＋API モデル＋声ID/キャプション/参照素材/話し方＋速度＋音声形式** を含む（旧台本は従来式）。声設定や `tts.json` の保存で digest が変わり、`--mix-only` でも古い `voice.wav` を再利用せず再生成する（`voice.meta.json` の署名と不一致なら再生成）。台本 `meta.tts` 保存で `render.mp4` より新しくなり「再レンダーが必要」バッジも出る。既存 `meta.audio`（音量・BGM）の挙動は不変。
+- 行音声キャッシュ（`lines/NNN-<key>.wav`）のキーに **本文＋providerId＋設定リビジョン＋API モデル＋声ID/キャプション/参照素材/話し方＋速度＋音声形式** を含む（旧台本は従来式）。**テキスト変更→再レンダーで旧行音声は置き換わる**: `make_longform` は新しい行 wav を書いたとき（またはキャッシュヒット時）に同 index の旧ハッシュ wav を削除して `lines/NNN-*.wav` を1本に保ち、`project_files.line_audio_path()` は複数候補が残っていても **mtime が最新の wav** を返す（`line_audio_ready`・`durations`・プレーヤーの同期再生/個別再生も常に最新ファイル基準）。声設定や `tts.json` の保存で digest が変わり、`--mix-only` でも古い `voice.wav` を再利用せず再生成する（`voice.meta.json` の署名と不一致なら再生成）。台本 `meta.tts` 保存で `render.mp4` より新しくなり「再レンダーが必要」バッジも出る。既存 `meta.audio`（音量・BGM）の挙動は不変。
 
 ### UI（デスクトップ）
 

@@ -964,10 +964,12 @@ elif mode == 'stop':
         synth_calls_2 = [x for x in state.requests if x["path"].endswith("/v1/audio/speech")]
         cache_files_2 = list((outdir / "lines").glob("*.wav"))
         check("render: voice change invalidates cache key and mix-only regenerates",
-              len(synth_calls_2) == 2 and len(cache_files_2) == 4
+              len(synth_calls_2) == 2 and len(cache_files_2) == 2
               and synth_calls_2[0]["body"].get("irodori", {}).get("style_caption") == "早口め", (len(synth_calls_2), len(cache_files_2)))
         new_keys = sorted(p.name.split("-", 1)[1] for p in cache_files_2)
-        check("render: cache keys include voice settings", set(keys_a).issubset(set(new_keys)) and len(set(new_keys)) == 4, new_keys)
+        check("render: cache keys include voice settings and old line wavs are removed (one wav per index)",
+              len(set(new_keys)) == 2 and set(keys_a).isdisjoint(set(new_keys))
+              and sorted(p.name[:3] for p in cache_files_2) == ["001", "002"], new_keys)
 
         # mix-only again -> reuse
         reset_req()
