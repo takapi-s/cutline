@@ -330,6 +330,9 @@ const media = Array.from({ length: 48 }, (_, i) => ({
 }))
 const scripts = [{ path: '/data/scripts/demo-script.json', name: 'demo-script.json' }]
 let currentDurations = [4]
+let currentLineAudio = [true]
+let currentLineState = 'ready'
+let browserSynthStatus = { running: false, queued: 0, done: 0, total: 0, currentIndex: null, errors: {}, startedAt: null, finishedAt: null, providerId: '' }
 let projectFetchCount = 0
 let ttsProviders = [
   { id: 'irodori-openai', kind: 'irodori-openai', name: 'Irodori-TTS', base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', api_key_env: '', enabled: true, supports_speed: true, configured: true, coming_soon: false },
@@ -357,10 +360,11 @@ const blankDoc = (scriptPath, projectDir) => {
     script_path: scriptPath || scripts[0].path,
     project_dir: projectDir || '/data/projects/demo-render',
     revision: 1,
-    script: { meta: { audio: {} }, lines: [{ id: 'L0001', at: 0.2, text: 'テスト行', dur: dur0, locked: false }] },
+    script: { meta: { audio: {} }, lines: [{ id: 'L0001', at: 0.2, text: 'テスト行', dur: dur0, locked: false, audio_state: currentLineState }] },
     durations: currentDurations.slice(),
-    line_audio: [true],
+    line_audio: currentLineAudio.slice(),
     peaks: [[0.2, 0.7, 0.3, 0.8, 0.1, 0.6, 0.4, 0.9]],
+    synth: { ...browserSynthStatus, errors: { ...(browserSynthStatus.errors || {}) } },
     video: { path: src.path, url: '/media?path=' + encodeURIComponent(src.path), width: 1280, height: 720, duration: 60 },
     render_stale: false,
   }
@@ -379,6 +383,7 @@ function fakeRest(pathname, opts) {
     d.video.url = '/media?path=' + encodeURIComponent(srcq)
     return Promise.resolve(d)
   }
+  if (p.startsWith('/synth_status')) return Promise.resolve({ ...browserSynthStatus, errors: { ...(browserSynthStatus.errors || {}) } })
   if (p.startsWith('/revision')) return Promise.resolve({ script_path: q.get('script_path') || scripts[0].path, revision: 1, lines: 1, mtime: 0 })
   if (p.startsWith('/history')) return Promise.resolve({ script_path: q.get('script_path') || scripts[0].path, revision: 1, entries: [] })
   if (p.startsWith('/audio_files')) return Promise.resolve({ files: [{ path: '/data/music/bgm.mp3', name: 'bgm.mp3' }] })
@@ -483,6 +488,13 @@ window.__ceTestSetLineDurations = (arr) => {
   return currentDurations.slice()
 }
 window.__ceTestProjectFetchCount = () => projectFetchCount
+window.__ceTestSetSynth = (opts = {}) => {
+  if (Array.isArray(opts.durations)) currentDurations = opts.durations.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+  if (Array.isArray(opts.lineAudio)) currentLineAudio = opts.lineAudio.map(Boolean)
+  if (typeof opts.lineState === 'string') currentLineState = opts.lineState
+  if (opts.status && typeof opts.status === 'object') browserSynthStatus = { ...browserSynthStatus, ...opts.status, errors: { ...(opts.status.errors || {}) } }
+  return { durations: currentDurations.slice(), lineAudio: currentLineAudio.slice(), lineState: currentLineState, status: { ...browserSynthStatus } }
+}
 window.__ceRemount = (opts = {}) => {
   const old = document.getElementById('ce-root')
   const w = opts.width || (old && old.style.width) || '1240px'
@@ -1692,6 +1704,107 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
       check('browser durations: after re-render (old dur 4.0 -> new 7.0) line audio keeps playing past old 4.0s boundary instead of pausing early',
         durPlay.videoT > atAfter + 4.05 && durPlay.audioPaused === false && String(durPlay.src).includes('index=0') && durPlay.plays >= 1,
         { atAfter, durPlay })
+
+      // 行音声の生成状態バッジ（ready「♪」→ missing「♩未」→ generating「…」→ ready「♪」→ error「!」）と進捗表示
+      {
+        const tabList2 = page.locator('.ce-tabs button', { hasText: '行一覧' })
+        if (await tabList2.count()) { await tabList2.first().click(); await page.waitForTimeout(180) }
+        const badgeSnap = () => page.evaluate(() => {
+          const b = document.querySelector('.ce-linerow .ce-laud')
+          const row = document.querySelector('.ce-linerow')
+          const txt = document.querySelector('.ce-linerow .ce-ltxt')
+          const root = document.querySelector('.ce-root')
+          const work = document.querySelector('.ce-work')
+          const prog = document.querySelector('.ce-synth-progress')
+          return {
+            exists: Boolean(b),
+            state: b ? (b.dataset.ceAudioState || '') : '',
+            cls: b ? b.className : '',
+            text: b ? b.textContent : '',
+            aria: b ? (b.getAttribute('aria-label') || '') : '',
+            title: b ? (b.getAttribute('title') || '') : '',
+            rect: b ? { w: b.getBoundingClientRect().width, h: b.getBoundingClientRect().height } : null,
+            rowW: row ? row.getBoundingClientRect().width : 0,
+            txtW: txt ? txt.getBoundingClientRect().width : 0,
+            rootW: root ? root.clientWidth : 0,
+            workScrollW: work ? work.scrollWidth : 0,
+            workW: work ? work.clientWidth : 0,
+            progress: prog ? prog.textContent : '',
+            progressVisible: Boolean(prog),
+          }
+        })
+        const b0 = await badgeSnap()
+        check('browser synth badge: initial line shows ready badge ♪ with aria/title and data state ready',
+          b0.exists && b0.state === 'ready' && b0.text === '♪' && b0.aria === '音声: 生成済み' && b0.title.includes('生成済み') && b0.cls.includes('is-ready'),
+          b0)
+
+        await page.evaluate(() => window.__ceTestSetSynth({
+          lineState: 'missing', lineAudio: [false],
+          status: { running: true, queued: 1, done: 0, total: 1, currentIndex: null, errors: {}, startedAt: Date.now() / 1000, providerId: 'irodori-openai' },
+        }))
+        await page.waitForFunction(() => {
+          const b = document.querySelector('.ce-linerow .ce-laud')
+          return b && b.dataset.ceAudioState === 'missing' && Boolean(document.querySelector('.ce-synth-progress'))
+        }, null, { timeout: 6000 }).catch(() => {})
+        const b1 = await badgeSnap()
+        check('browser synth badge: missing shows ♩未 (grey), aria 未生成, and progress 音声生成中 0/1',
+          b1.exists && b1.state === 'missing' && b1.text.includes('♩') && b1.text.includes('未') && b1.aria === '音声: 未生成'
+          && b1.cls.includes('is-missing') && b1.progressVisible && b1.progress.includes('音声生成中 0/1'), b1)
+
+        await page.evaluate(() => window.__ceTestSetSynth({
+          lineState: 'generating',
+          status: { running: true, queued: 1, done: 0, total: 1, currentIndex: 0, errors: {}, startedAt: 100, providerId: 'irodori-openai' },
+        }))
+        await page.waitForFunction(() => {
+          const b = document.querySelector('.ce-linerow .ce-laud')
+          return b && b.dataset.ceAudioState === 'generating'
+        }, null, { timeout: 6000 }).catch(() => {})
+        const b2 = await badgeSnap()
+        check('browser synth badge: generating shows … and aria 生成中',
+          b2.exists && b2.state === 'generating' && b2.text === '…' && b2.aria === '音声: 生成中' && b2.cls.includes('is-generating') && b2.progress.includes('音声生成中 0/1'), b2)
+
+        await page.evaluate(() => window.__ceTestSetSynth({
+          lineState: 'ready', lineAudio: [true], durations: [7],
+          status: { running: false, queued: 0, done: 1, total: 1, currentIndex: null, errors: {}, startedAt: 100, providerId: 'irodori-openai' },
+        }))
+        await page.waitForFunction(() => {
+          const b = document.querySelector('.ce-linerow .ce-laud')
+          return b && b.dataset.ceAudioState === 'ready' && !document.querySelector('.ce-synth-progress')
+        }, null, { timeout: 6000 }).catch(() => {})
+        const b3 = await badgeSnap()
+        check('browser synth badge: completion refreshes project and badge returns to ready ♪ with progress hidden',
+          b3.exists && b3.state === 'ready' && b3.text === '♪' && b3.aria === '音声: 生成済み' && b3.cls.includes('is-ready') && !b3.progressVisible, b3)
+
+        await page.evaluate(() => window.__ceTestSetSynth({
+          lineState: 'error', lineAudio: [false],
+          status: { running: false, queued: 0, done: 0, total: 1, currentIndex: null, errors: { 0: 'TTS 500 test error' }, startedAt: 100, providerId: 'irodori-openai' },
+        }))
+        await page.waitForFunction(() => {
+          const b = document.querySelector('.ce-linerow .ce-laud')
+          return b && b.dataset.ceAudioState === 'error'
+        }, null, { timeout: 6000 }).catch(() => {})
+        const bErr = await badgeSnap()
+        check('browser synth badge: error shows red ! with aria 生成エラー and title includes message',
+          bErr.exists && bErr.state === 'error' && bErr.text === '!' && bErr.aria === '音声: 生成エラー' && bErr.cls.includes('is-error') && bErr.title.includes('TTS 500 test error'), bErr)
+
+        // 300px 狭幅でもバッジは小さく右端に出て、行テキストに幅が残り横 overflow しない
+        await page.evaluate(() => window.__ceTestSetSynth({
+          lineState: 'ready', lineAudio: [true], durations: [7],
+          status: { running: false, queued: 0, done: 0, total: 0, currentIndex: null, errors: {}, startedAt: null, providerId: '' },
+        }))
+        await page.waitForFunction(() => {
+          const b = document.querySelector('.ce-linerow .ce-laud')
+          return b && b.dataset.ceAudioState === 'ready' && !b.classList.contains('is-error')
+        }, null, { timeout: 6000 }).catch(() => {})
+        await page.evaluate(() => { const r = document.getElementById('ce-root'); if (r) { r.style.width = '300px'; r.style.height = '1400px' } })
+        await page.waitForTimeout(420)
+        const b300 = await badgeSnap()
+        check('browser synth badge 300px: badge stays small and row text keeps readable width without x-scroll',
+          b300.exists && b300.state === 'ready' && b300.rect && b300.rect.w <= 36 && b300.txtW >= 90 && b300.rowW <= b300.rootW + 1 && b300.workScrollW <= b300.workW + 1,
+          b300)
+        await page.evaluate(() => { const r = document.getElementById('ce-root'); if (r) { r.style.width = '1240px'; r.style.height = '800px' } })
+        await page.waitForTimeout(360)
+      }
 
       // 後始末: 動画を先頭へ戻す
       await page.evaluate(() => {

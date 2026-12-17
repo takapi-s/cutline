@@ -24,6 +24,7 @@ from pathlib import Path
 import audio_settings
 import subtitle_style
 import tts as tts_registry
+from line_audio_cache import line_cache_key, line_tts_cfg, line_wav_name, prune_stale_line_audio
 
 TTS_URL = os.environ.get("CUTLINE_QWEN_TTS_URL") or "http://127.0.0.1:8140/v1/tts"
 SR = 24000  # Qwen3-TTS の出力は 24kHz/mono/pcm_s16le
@@ -67,29 +68,6 @@ def wav_seconds(raw: bytes, path: Path) -> float:
         return w.getnframes() / w.getframerate()
 
 
-def prune_stale_line_audio(lines_dir: Path, index: int, keep: Path) -> list[Path]:
-    """同 index の行音声 wav を keep の1本だけにする（旧テキスト/旧 voice の古い wav を削除）。
-
-    テキスト・voice 設定を変えて再レンダーすると、ハッシュ違いのファイルが同 index に
-    併存し得る。古いファイルが残っても line_audio_path は最新 mtime を返すが、
-    キャッシュを増やさず一意にするため、新 wav を書いた側で他の同 index を片付ける。
-    """
-    removed: list[Path] = []
-    try:
-        keep_resolved = keep.resolve()
-    except OSError:
-        keep_resolved = keep
-    for cand in lines_dir.glob(f"{index:03d}-*.wav"):
-        try:
-            if cand == keep or cand.resolve() == keep_resolved:
-                continue
-            cand.unlink()
-            removed.append(cand)
-        except OSError:
-            pass
-    return removed
-
-
 def configured_tts(text: str, cfg: dict, *, timeout: int = 150, retries: int = 3) -> bytes:
     """プロバイダ設定（meta.tts / 旧 Qwen 互換）で 1 行を音声化する。"""
     last: Exception | None = None
@@ -109,20 +87,6 @@ def configured_tts(text: str, cfg: dict, *, timeout: int = 150, retries: int = 3
     raise RuntimeError(f"TTS failed after {retries} attempts: {last}")
 
 
-def line_cache_key(cfg: dict, text: str, speaker: str | None = None,
-                   instruct: str | None = None) -> str:
-    """行音声キャッシュのキー。
-
-    - 旧台本（meta.tts なし）は従来式 speaker|instruct|text（既存キャッシュ互換）。
-    - meta.tts ありは provider/設定リビジョン/モデル/声（ID・キャプション・参照音声）/速度/形式を含む digest + text。
-    """
-    if cfg.get("cache_legacy"):
-        sp = speaker if speaker is not None else (cfg.get("tts") or {}).get("voice", "Ono_Anna")
-        ins = instruct if instruct is not None else ((cfg.get("tts") or {}).get("instruct") or None)
-        return hashlib.sha1(f"{sp}|{ins}|{text}".encode("utf-8")).hexdigest()[:16]
-    return hashlib.sha1(f"{cfg['digest']}|{text}".encode("utf-8")).hexdigest()[:16]
-
-
 def build_voice_track(lines: list[dict], out: Path, *, speaker: str,
                       instruct: str | None, tmpdir: Path,
                       tts_cfg: dict | None = None) -> list[dict]:
@@ -138,8 +102,7 @@ def build_voice_track(lines: list[dict], out: Path, *, speaker: str,
     rendered: list[dict] = []
     failures = 0
     for i, line in enumerate(lines, 1):
-        key = line_cache_key(cfg, line["text"], speaker=speaker, instruct=instruct)
-        p = cache / f"{i:03d}-{key}.wav"
+        p = cache / line_wav_name(cfg, line, i - 1, speaker=speaker, instruct=instruct)
         if p.is_file():
             dur = wav_seconds(p.read_bytes(), p)
             prune_stale_line_audio(cache, i, p)

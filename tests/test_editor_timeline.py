@@ -240,6 +240,15 @@ def _write_wav(path: Path, seconds: float, rate: int = 24000) -> None:
         w.writeframes(b"\x00\x00" * int(seconds * rate))
 
 
+def _expected_line_path(pf, project_dir: Path, script: dict, index: int) -> Path:
+    """現在のテキスト＋TTS設定から期待される行 wav のパス（存在しなくても返す）。"""
+    cfg = pf.lac.line_tts_cfg(script)
+    assert cfg is not None
+    speaker, instruct = pf.lac.line_audio_params(script)
+    line = script["lines"][index]
+    return Path(project_dir) / "lines" / pf.lac.line_wav_name(cfg, line, index, speaker=speaker, instruct=instruct)
+
+
 def test_line_audio_path_finds_numbered_wav(tmp_path):
     pf = _load_project_files()
     _write_wav(tmp_path / "lines" / "001-aaaa.wav", 1.0)
@@ -260,8 +269,8 @@ def test_line_audio_path_returns_none_when_missing_or_invalid(tmp_path):
 
 def test_line_durations_reads_wav_length_and_falls_back_to_estimate(tmp_path):
     pf = _load_project_files()
-    _write_wav(tmp_path / "lines" / "001-aaaa.wav", 2.5)
     script = {"lines": [{"at": 0, "text": "あいうえお"}, {"at": 3, "text": "かきくけこ"}]}
+    _write_wav(_expected_line_path(pf, tmp_path, script, 0), 2.5)
     durations = pf.line_durations(tmp_path, script)
     assert durations[0] == pytest.approx(2.5, abs=1e-3)
     assert durations[1] == pytest.approx(pf.estimate_duration("かきくけこ"))
@@ -277,9 +286,13 @@ def test_line_audio_path_prefers_newest_mtime_when_old_and_new_coexist(tmp_path)
     _write_wav(new, 2.5)
     os.utime(old, ns=(1_000_000_000, 1_000_000_000))
     os.utime(new, ns=(2_000_000_000, 2_000_000_000))
-    # 名前順では old が先だが、mtime が新しい new を返す
+    # script 無しの互換参照: 名前順では old が先だが、mtime が新しい new を返す
     assert pf.line_audio_path(tmp_path, 0) == new
+    # script ありの厳密参照: 現在のテキストの期待ハッシュと一致する wav だけを返す
     script = {"lines": [{"at": 0, "text": "新しい文面"}]}
+    expected = _expected_line_path(pf, tmp_path, script, 0)
+    _write_wav(expected, 2.5)
+    assert pf.line_audio_path(tmp_path, 0, script) == expected
     assert pf.line_audio_ready(tmp_path, script) == [True]
     assert pf.line_durations(tmp_path, script)[0] == pytest.approx(2.5, abs=1e-3)
 
@@ -289,8 +302,59 @@ def test_line_audio_ready_detects_generated_wavs_per_line(tmp_path):
     script = {"lines": [{"at": 0, "text": "ある行"}, {"at": 3, "text": "ない行"}]}
     assert pf.line_audio_ready(tmp_path, script) == [False, False]
     (tmp_path / "lines").mkdir()
-    _write_wav(tmp_path / "lines" / "001-aaaa.wav", 1.0)
+    _write_wav(_expected_line_path(pf, tmp_path, script, 0), 1.0)
     assert pf.line_audio_ready(tmp_path, script) == [True, False]
+
+
+def test_line_audio_ignores_stale_wav_for_changed_text(tmp_path):
+    """旧テキスト/旧TTS設定の wav が残っていても、今の台本の期待ハッシュと不一致なら未生成扱い。"""
+    pf = _load_project_files()
+    script = {"meta": {"tts": None}, "lines": [{"at": 0, "text": "新しいテキスト"}]}
+    lines_dir = tmp_path / "lines"
+    stale = lines_dir / "001-deadbeef.wav"
+    _write_wav(stale, 2.5)
+    assert pf.line_audio_path(tmp_path, 0, script) is None
+    assert pf.line_audio_ready(tmp_path, script) == [False]
+    assert pf.line_durations(tmp_path, script)[0] == pytest.approx(pf.estimate_duration("新しいテキスト"))
+    assert pf.line_peaks(tmp_path, script, 8) == [[]]
+    # 期待ハッシュの wav を追加すれば一致する（古い wav が残っていてもOK）
+    good = _expected_line_path(pf, tmp_path, script, 0)
+    _write_wav(good, 1.25)
+    assert pf.line_audio_path(tmp_path, 0, script) == good
+    assert pf.line_audio_ready(tmp_path, script) == [True]
+    assert pf.line_durations(tmp_path, script)[0] == pytest.approx(1.25, abs=1e-3)
+
+
+def test_line_audio_stale_after_tts_meta_change(tmp_path):
+    pf = _load_project_files()
+    tts_cfg = {"providerId": "irodori-openai", "model": "irodori-tts", "voice_mode": "id", "voice": "none"}
+    old_script = {"meta": {"tts": {**tts_cfg, "style_caption": "ゆっくり"}}, "lines": [{"at": 0, "text": "同じ文面"}]}
+    new_script = {"meta": {"tts": {**tts_cfg, "style_caption": "早口"}}, "lines": [{"at": 0, "text": "同じ文面"}]}
+    # llm音声設定の解決には登録済みプロバイダが必要なので、登録簿を用意してから比較する
+    import json as _json
+    store = tmp_path / "tts.json"
+    store.write_text(_json.dumps({"schema": 1, "revision": 1, "providers": {
+        "irodori-openai": {"id": "irodori-openai", "kind": "irodori-openai", "name": "Irodori",
+                           "base_url": "http://127.0.0.1:1", "model": "irodori-tts", "enabled": True}
+    }}), encoding="utf-8")
+    import os as _os
+    old_env = _os.environ.get("CUTLINE_DATA_DIR")
+    _os.environ["CUTLINE_DATA_DIR"] = str(tmp_path)
+    try:
+        assert pf.lac.line_tts_cfg(old_script) is not None
+        assert pf.lac.line_tts_cfg(new_script) is not None
+        old_path = _expected_line_path(pf, tmp_path, old_script, 0)
+        new_path = _expected_line_path(pf, tmp_path, new_script, 0)
+        assert old_path.name != new_path.name
+        _write_wav(old_path, 2.0)
+        assert pf.line_audio_ready(tmp_path, new_script) == [False], 'tts設定が変わったら旧hashのwavは一致しない'
+        _write_wav(new_path, 1.0)
+        assert pf.line_audio_ready(tmp_path, new_script) == [True]
+    finally:
+        if old_env is None:
+            _os.environ.pop("CUTLINE_DATA_DIR", None)
+        else:
+            _os.environ["CUTLINE_DATA_DIR"] = old_env
 
 
 def test_wav_peaks_normalizes_each_line_by_its_own_max(tmp_path):
@@ -333,8 +397,8 @@ def test_wav_peaks_returns_empty_for_missing_or_bad_file(tmp_path):
 
 def test_line_peaks_maps_each_line_and_misses_empty(tmp_path):
     pf = _load_project_files()
-    _write_wav(tmp_path / "lines" / "001-aaaa.wav", 0.5)
     script = {"lines": [{"at": 0, "text": "a"}, {"at": 1, "text": "b"}]}
+    _write_wav(_expected_line_path(pf, tmp_path, script, 0), 0.5)
     peaks = pf.line_peaks(tmp_path, script, 8)
     assert len(peaks) == 2
     assert len(peaks[0]) == 8

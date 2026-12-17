@@ -190,6 +190,9 @@ function fakeRest(pathname, opts = {}) {
     ttsTimeoutCalls.push({ path: String(pathname), timeoutMs: Number(opts && opts.timeoutMs) || 0 })
   }
   if (QUERIES[pathname]) return Promise.resolve(QUERIES[pathname]())
+  if (pathname.startsWith('/synth_status')) {
+    return Promise.resolve({ running: false, queued: 0, done: 0, total: 0, currentIndex: null, errors: {}, startedAt: null, finishedAt: null, providerId: '' })
+  }
   if (pathname.startsWith('/revision')) {
     return Promise.resolve({ script_path: '/repo/scripts/kain30-script.json', revision: serverRevision, lines: serverLines.length, mtime: 0 })
   }

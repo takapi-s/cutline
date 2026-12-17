@@ -9,6 +9,20 @@ from pathlib import Path
 import sys
 import wave
 
+_SERVER_DIR = Path(__file__).resolve().parent
+if str(_SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(_SERVER_DIR))
+try:  # パッケージとして import された場合
+    from . import line_audio_cache as lac
+except ImportError:  # 単体ロード（テスト・CLI）時
+    import line_audio_cache as lac
+
+# 参照側からも共有ヘルパを直接使えるように再公開（make_longform と同じ関数）
+line_tts_cfg = lac.line_tts_cfg
+line_audio_params = lac.line_audio_params
+line_cache_key = lac.line_cache_key
+line_wav_name = lac.line_wav_name
+
 
 def _mtime_key(path: Path) -> tuple[int, str]:
     try:
@@ -17,14 +31,17 @@ def _mtime_key(path: Path) -> tuple[int, str]:
         return (-1, path.name)
 
 
-def line_audio_path(project_dir: Path, index: int) -> Path | None:
+def line_audio_path(project_dir: Path, index: int, script: dict | None = None) -> Path | None:
     """行 index（0始まり）の音声 wav を lines/NNN-*.wav から探す。無ければ None。
 
-    テキスト変更や voice 設定変更で同 index に旧・新のハッシュ違い wav が併存し得るため、
-    名前順ではなく **mtime が最新のもの**を返す（古い音声を再生/計測しない）。
+    - script が渡された場合: 現在の行テキスト＋TTS設定から期待されるハッシュの wav **だけ**を返す。
+      一致しなければ None（旧テキスト・旧設定の wav は無視して再生/計測しない）。
+    - script が None の場合（互換）: 従来どおり同 index の最新 mtime wav を返す。
     """
     if index < 0:
         return None
+    if script is not None:
+        return lac.expected_line_wav(Path(project_dir), script, index)
     lines_dir = Path(project_dir) / "lines"
     if not lines_dir.is_dir():
         return None
@@ -47,19 +64,16 @@ def estimate_duration(text: str) -> float:
 
 
 def line_audio_ready(project_dir: Path, script: dict) -> list[bool]:
-    """行ごとの音声 wav（lines/NNN-*.wav）が生成済みかどうか。UI の同期再生・未生成注記用。"""
-    out: list[bool] = []
-    for i in range(len(script.get("lines", []))):
-        path = line_audio_path(project_dir, i)
-        out.append(bool(path and path.is_file()))
-    return out
+    """行ごとの音声 wav が **現在のテキスト/TTS設定に一致して** 生成済みかどうか。"""
+    return [bool(p) for p in lac.expected_line_wavs(Path(project_dir), script)]
 
 
 def line_durations(project_dir: Path, script: dict) -> list[float]:
-    """台本の行ごとの実尺（秒）。lines/ の wav を優先し、無ければ推定。"""
+    """台本の行ごとの実尺（秒）。現在のテキストに一致する wav を優先し、無ければ推定。"""
+    expected = lac.expected_line_wavs(Path(project_dir), script)
     out: list[float] = []
     for i, line in enumerate(script.get("lines", [])):
-        path = line_audio_path(project_dir, i)
+        path = expected[i] if i < len(expected) else None
         dur = wav_seconds(path) if path else None
         out.append(dur if dur else estimate_duration(line.get("text", "")))
     return out
@@ -98,12 +112,9 @@ def wav_peaks(path: Path, buckets: int = 40) -> list[float]:
 
 
 def line_peaks(project_dir: Path, script: dict, buckets: int = 40) -> list[list[float]]:
-    """台本の行ごとの波形ピーク。音声が無い行は空リスト。"""
-    out: list[list[float]] = []
-    for i in range(len(script.get("lines", []))):
-        path = line_audio_path(project_dir, i)
-        out.append(wav_peaks(path, buckets) if path else [])
-    return out
+    """台本の行ごとの波形ピーク（現在のテキストに一致する wav のみ）。無い行は空リスト。"""
+    expected = lac.expected_line_wavs(Path(project_dir), script)
+    return [wav_peaks(p, buckets) if p else [] for p in expected]
 
 
 AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".ogg")

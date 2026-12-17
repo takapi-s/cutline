@@ -41,9 +41,11 @@ if str(ROOT) not in sys.path:
 try:  # パッケージとして import された場合
     from . import cutline_collab as collab
     from . import project_files
+    from . import synth_worker
 except ImportError:  # `python server/app.py` / spec ロード時は server/ が sys.path に入る
     import cutline_collab as collab
     import project_files
+    import synth_worker
 
 import audio_settings
 import tts as tts_registry
@@ -187,6 +189,13 @@ class SavePayload(BaseModel):
     by: str | None = None
 
 
+class SynthPayload(BaseModel):
+    """行音声の順次生成を開始（POST /api/synth_lines）。"""
+    script_path: str
+    project_dir: str
+    force: bool = False
+
+
 class NewScriptPayload(BaseModel):
     """新規台本 JSON 作成（POST /api/new_script）。"""
     name: str
@@ -265,6 +274,51 @@ def projects() -> dict:
     return {"media": media, "scripts": scripts, "data_dir": str(DATA_DIR), "projects_dir": str(PROJECTS_DIR)}
 
 
+def _find_script_for_project(pd: Path) -> Path | None:
+    """project_dir の meta.project_dir を持つ台本を探す（line_audio の script 省略時互換用）。"""
+    best: tuple[int, Path] | None = None
+    target = str(pd)
+    seen: set[str] = set()
+    for root in PROJECT_ROOTS:
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*.json"):
+            if not (p.name.endswith("-script.json") or p.name.startswith("script") or p.name.endswith("script.json")):
+                continue
+            rp = str(p.resolve())
+            if rp in seen:
+                continue
+            seen.add(rp)
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                meta = raw.get("meta") if isinstance(raw, dict) else None
+                mpd = meta.get("project_dir") if isinstance(meta, dict) else None
+                if isinstance(mpd, str) and mpd and str(Path(mpd).resolve()) == target:
+                    st = p.stat()
+                    if best is None or st.st_mtime_ns > best[0]:
+                        best = (st.st_mtime_ns, p)
+            except (OSError, ValueError):
+                continue
+    return best[1] if best else None
+
+
+def _line_audio_states(audio_ready: list[bool], synth: dict) -> list[str]:
+    errors = synth.get("errors") or {}
+    running = bool(synth.get("running"))
+    cur = synth.get("currentIndex")
+    out: list[str] = []
+    for i, ready in enumerate(audio_ready):
+        if ready:
+            out.append("ready")
+        elif str(i) in errors:
+            out.append("error")
+        elif running and cur == i:
+            out.append("generating")
+        else:
+            out.append("missing")
+    return out
+
+
 @app.get("/api/project")
 def project(script_path: str = Query(...), project_dir: str = Query(...),
             source_video: str = Query(...)) -> dict:
@@ -275,16 +329,19 @@ def project(script_path: str = Query(...), project_dir: str = Query(...),
     durations = _line_durations(pd, script)
     audio_ready = project_files.line_audio_ready(pd, script)
     peaks = project_files.line_peaks(pd, script)
+    synth = synth_worker.manager.get_status(pd)
+    states = _line_audio_states(audio_ready, synth)
     size = _probe_size(sv)
     lines = []
     for i, line in enumerate(script["lines"]):
-        lines.append({**line, "dur": round(durations[i], 3)})
+        lines.append({**line, "dur": round(durations[i], 3), "audio_state": states[i]})
     return {
         "script": {"meta": script.get("meta", {}), "lines": lines},
         "revision": script["revision"],
         "durations": [round(d, 3) for d in durations],
         "line_audio": audio_ready,
         "peaks": peaks,
+        "synth": synth,
         "video": {"path": str(sv), "url": f"/media?path={quote(str(sv))}", **size},
         "project_dir": str(pd),
         "script_path": str(sp),
@@ -342,10 +399,25 @@ def media(path: str = Query(...)) -> FileResponse:
 
 
 @app.get("/api/line_audio")
-def line_audio(project_dir: str = Query(...), index: int = Query(...)) -> FileResponse:
-    """その行の音声 wav（lines/NNN-*.wav）を返す。無ければ404。"""
+def line_audio(project_dir: str = Query(...), index: int = Query(...),
+               script_path: str | None = Query(None)) -> FileResponse:
+    """その行の音声 wav を返す。台本の現在テキスト/TTS設定に一致しなければ（stale）404。"""
     pd = _safe(project_dir, OUTPUT_ROOTS)
-    p = project_files.line_audio_path(pd, index)
+    script: dict | None = None
+    sp: Path | None = None
+    if script_path:
+        sp = _safe(script_path, PROJECT_ROOTS)
+        if sp.is_file():
+            script = _load(sp)
+    else:
+        sp = _find_script_for_project(pd)
+        if sp is not None and sp.is_file():
+            script = _load(sp)
+    if script is not None:
+        p = project_files.line_audio_path(pd, index, script)
+    else:
+        # 台本が見つからない旧クライアント互換（script 不明時のみ index の最新 wav）
+        p = project_files.line_audio_path(pd, index)
     if p is None or not p.is_file():
         raise HTTPException(404, f"no audio for line {index}")
     return FileResponse(p, media_type="audio/wav")
@@ -566,10 +638,12 @@ def _commit_script(
                 out = {"ok": True, "saved": str(sp), "unchanged": True, "meta_updated": True,
                        "lines": len(script["lines"]), "revision": script["revision"], "changed": 0}
                 out.update(extra)
+                _auto_kick_synth(sp)
                 return out
             out = {"ok": True, "saved": str(sp), "unchanged": True, "lines": len(script["lines"]),
                    "revision": script["revision"], "changed": 0}
             out.update(extra)
+            _auto_kick_synth(sp)
             return out
         backup = sp.parent / f"{sp.stem}.bak-{time.strftime('%Y%m%d-%H%M%S')}{sp.suffix}"
         if sp.is_file():
@@ -579,6 +653,7 @@ def _commit_script(
         out = {"ok": True, "saved": str(sp), "lines": len(script["lines"]), "revision": script["revision"],
                "changed": len(entry["changes"]), "by": entry["by"], "at": entry["at"]}
         out.update(extra)
+        _auto_kick_synth(sp)
         return out
 
 
@@ -846,6 +921,48 @@ def tts_preview(payload: dict = Body(...), format: str = Query("audio")):
         import base64 as _b64
         return {"ok": True, "mime": "audio/wav", "audio_base64": _b64.b64encode(audio).decode("ascii"), "bytes": len(audio)}
     return Response(content=audio, media_type="audio/wav")
+
+
+@app.post("/api/synth_lines")
+def synth_lines(payload: SynthPayload) -> dict:
+    """未生成（テキスト/TTS設定不一致を含む）の行音声をバックグラウンドで順次生成開始。"""
+    sp = _safe(payload.script_path, PROJECT_ROOTS)
+    pd = _safe(payload.project_dir, OUTPUT_ROOTS)
+    if not sp.is_file():
+        raise HTTPException(404, "no such script")
+    res = synth_worker.manager.start(pd, str(sp), force=bool(payload.force))
+    return {"ok": True, **res}
+
+
+@app.get("/api/synth_status")
+def synth_status(project_dir: str = Query(...)) -> dict:
+    pd = _safe(project_dir, OUTPUT_ROOTS)
+    return synth_worker.manager.get_status(pd)
+
+
+def _auto_synth_enabled() -> bool:
+    raw = os.environ.get("CUTLINE_AUTO_SYNTH", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _auto_kick_synth(sp: Path, project_dir: str | Path | None = None) -> None:
+    if not _auto_synth_enabled():
+        return
+    try:
+        if not sp.is_file():
+            return
+        script = collab.normalize_script(_load(sp))
+        meta = script.get("meta") if isinstance(script.get("meta"), dict) else {}
+        pd_raw = str(project_dir or meta.get("project_dir") or "")
+        if not pd_raw:
+            return
+        pd = _safe(pd_raw, OUTPUT_ROOTS)
+        ready = project_files.line_audio_ready(pd, script)
+        if all(ready):
+            return
+        synth_worker.manager.start(pd, str(sp))
+    except Exception:  # noqa: BLE001 — 保存自体は成功させる（生成は後から再試行可能）
+        pass
 
 
 @app.post("/api/render")

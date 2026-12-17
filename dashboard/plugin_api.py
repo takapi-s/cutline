@@ -461,6 +461,20 @@ async def new_script(request: Request) -> JSONResponse:
     return await _proxy_json("POST", "/api/new_script", body=body)
 
 
+@router.post("/synth_lines")
+async def synth_lines(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=400, content={"error": "bad_request", "detail": str(exc)[:200]})
+    return await _proxy_json("POST", "/api/synth_lines", body=body)
+
+
+@router.get("/synth_status")
+async def synth_status(project_dir: str = Query(...)) -> JSONResponse:
+    return await _proxy_json("GET", "/api/synth_status", params={"project_dir": project_dir})
+
+
 @router.post("/render")
 async def render(request: Request) -> JSONResponse:
     try:
@@ -567,8 +581,12 @@ async def media(request: Request, path: str = Query(...)) -> Any:
 
 
 @router.get("/line_audio")
-async def line_audio(request: Request, project_dir: str = Query(...), index: int = Query(...)) -> Any:
-    return await _proxy_stream(request, "/api/line_audio", {"project_dir": project_dir, "index": index})
+async def line_audio(request: Request, project_dir: str = Query(...), index: int = Query(...),
+                     script_path: str | None = Query(None)) -> Any:
+    params = {"project_dir": project_dir, "index": index}
+    if script_path:
+        params["script_path"] = script_path
+    return await _proxy_stream(request, "/api/line_audio", params)
 
 
 @router.get("/bgm_audio")

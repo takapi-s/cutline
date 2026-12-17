@@ -65,6 +65,8 @@ def test_package_layout_is_a_root_plugin_package():
         "server/audio_settings.py",
         "server/subtitle_style.py",
         "server/make_longform.py",
+        "server/line_audio_cache.py",
+        "server/synth_worker.py",
         "server/static/index.html",
         "server/static/timeline.js",
         "skills/script-generation/SKILL.md",
@@ -232,6 +234,19 @@ def test_tts_probe():
     data = json.loads(r.stdout.strip().splitlines()[-1])
     assert data["ok"] is True, data
     assert data["total"] >= 45 and data["passed"] == data["total"], data
+
+
+def test_synth_probe():
+    """行音声の text照合・自動順次生成（/api/save→ワーカー）・再保存・失敗・無効化を実サーバー＋ダミーTTSで検証。"""
+    py = _fastapi_python()
+    if py is None:
+        pytest.skip("fastapi が import できる Python が見つかりません")
+    probe = ROOT / "tests" / "helpers" / "synth_probe.py"
+    r = subprocess.run([py, str(probe)], capture_output=True, text=True, timeout=240, cwd=str(ROOT))
+    assert r.returncode == 0, f"synth probe failed\nstdout={r.stdout[-3000:]}\nstderr={r.stderr[-2000:]}"
+    data = json.loads(r.stdout.strip().splitlines()[-1])
+    assert data["ok"] is True, data
+    assert data["total"] >= 15 and data["passed"] == data["total"], data
 
 
 def test_thumb_probe():

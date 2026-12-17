@@ -98,6 +98,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._bytes(200, MEDIA_BYTES, "video/mp4", {"Accept-Ranges": "bytes"})
         if u.path == "/api/line_audio":
             return self._bytes(200, b"RIFFwav", "audio/wav")
+        if u.path == "/api/synth_status":
+            return self._json(200, {"running": False, "queued": 0, "done": 0, "total": 0,
+                                    "currentIndex": None, "errors": {}, "startedAt": None,
+                                    "providerId": "", "echo": {k: v[0] for k, v in q.items()}})
         if u.path == "/api/bgm_audio":
             return self._bytes(200, b"ID3mp3", "audio/mpeg")
         if u.path == "/rendered":
@@ -117,6 +121,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "saved": body.get("script_path"), "lines": len(body.get("lines", []))})
         if u.path == "/api/render":
             return self._json(200, {"job_id": "abc123", "out": "/o.mp4", "log": "/l"})
+        if u.path == "/api/synth_lines":
+            return self._json(200, {"ok": True, "started": True, "alreadyRunning": False,
+                                    "running": True, "queued": 1, "done": 0, "total": 1,
+                                    "currentIndex": None, "errors": {}, "echo": body})
         if u.path == "/api/tts/providers":
             return self._json(200, {"ok": True, "revision": 3, "saved": body})
         if u.path == "/api/tts/start":
@@ -283,10 +291,22 @@ def main() -> int:
           f"{r.status_code} {dict(r.headers)}")
     r = client.get(f"{base}/line_audio", params={"project_dir": "/p", "index": 3})
     check("line_audio stream", r.status_code == 200 and r.content == b"RIFFwav" and r.headers.get("content-type", "").startswith("audio/wav"), r.text[:100])
+    r = client.get(f"{base}/line_audio", params={"project_dir": "/p", "index": 3, "script_path": "/s.json"})
+    last_la = [c for c in CALLS if c[0] == "GET" and c[1] == "/api/line_audio"][-1]
+    check("line_audio forwards script_path", r.status_code == 200 and last_la[2].get("script_path") == "/s.json", last_la)
     r = client.get(f"{base}/bgm_audio", params={"path": "/m/a.mp3"})
     check("bgm_audio stream", r.status_code == 200 and r.content == b"ID3mp3" and r.headers.get("content-type", "").startswith("audio/mpeg"), r.text[:100])
     r = client.get(f"{base}/rendered", params={"path": "/o.mp4"})
     check("rendered 404 passthrough", r.status_code == 404 and r.json()["error"] == "editor_error", r.text[:200])
+
+    # --- synth proxy routes
+    r = client.get(f"{base}/synth_status", params={"project_dir": "/p"})
+    check("synth_status GET proxy", r.status_code == 200 and r.json().get("running") is False
+          and r.json().get("echo", {}).get("project_dir") == "/p", r.text[:200])
+    r = client.post(f"{base}/synth_lines", json={"script_path": "/s.json", "project_dir": "/p", "force": False})
+    check("synth_lines POST proxy", r.status_code == 200 and r.json().get("ok") is True
+          and r.json().get("started") is True
+          and r.json().get("echo", {}).get("script_path") == "/s.json", r.text[:200])
 
     # --- TTS proxy routes
     r = client.get(f"{base}/tts/providers")

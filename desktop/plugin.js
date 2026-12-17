@@ -153,8 +153,14 @@ const CSS = `
 .ce-sync-note{flex:none;padding:2px 10px 4px;font-size:10.5px;line-height:1.35;color:var(--ui-text-secondary);overflow-wrap:anywhere}
 .ce-sync-audio{display:none}
 .ce-live-bgm-audio{display:none}
-.ce-linerow .ce-laud{flex:none;font-size:10px;color:var(--ui-accent);opacity:.9}
-.ce-linerow .ce-laud.is-missing{color:var(--ui-text-quaternary);opacity:.55}
+.ce-linerow .ce-laud{flex:none;display:inline-flex;align-items:center;gap:1px;font-size:10px;line-height:1;color:var(--ui-accent);opacity:.95;white-space:nowrap;max-width:36px;overflow:hidden}
+.ce-linerow .ce-laud.is-ready{color:var(--ui-accent)}
+.ce-linerow .ce-laud.is-missing{color:var(--ui-text-quaternary);opacity:.75}
+.ce-linerow .ce-laud.is-generating{color:var(--ui-yellow);opacity:.95}
+.ce-linerow .ce-laud.is-error{color:var(--ui-red);opacity:.95;font-weight:700}
+.ce-linerow .ce-laud-lbl{font-size:8px;line-height:1;letter-spacing:-.02em}
+.ce-linerow .ce-laud-missing{display:inline-flex;align-items:center;gap:1px}
+.ce-synth-progress{color:var(--ui-yellow)}
 .ce-root.is-ultra .ce-sync-note{padding:2px 8px 3px;font-size:10px}
 .ce-time{font-variant-numeric:tabular-nums;color:var(--ui-text-secondary);min-width:130px;font-size:12px}
 .ce-checkrow{display:flex;align-items:center;gap:6px;color:var(--ui-text-secondary);font-size:11px}
@@ -4362,6 +4368,8 @@ function EditorPage({ ctx }) {
   const [search, setSearch] = useState('')
   const [dragInfo, setDragInfo] = useState(null)
   const [statusMsg, setStatusMsg] = useState('読み込み待ち')
+  const [synthLive, setSynthLive] = useState(null)
+  const synthPrevRef = useRef({ running: false, done: 0, total: 0, currentIndex: null, startedAt: null })
   const forceReloadRef = useRef(false)
 
   /** /project の再取得結果から、未保存の本文を上書きせずに実測尺(durations / lines[].dur)と波形 peaks だけを反映する。 */
@@ -4450,6 +4458,8 @@ function EditorPage({ ctx }) {
     setTime(0)
     setJobId(null)
     setJobOut('')
+    setSynthLive(null)
+    synthPrevRef.current = { running: false, done: 0, total: 0, currentIndex: null, startedAt: null }
   }, [st.docKey])
 
   const docRef = useRef(null)
@@ -4461,6 +4471,14 @@ function EditorPage({ ctx }) {
   const projectLineAudio = projectQ.data
     ? (Array.isArray(projectQ.data.line_audio) ? projectQ.data.line_audio : (Array.isArray(projectQ.data.audio_ready) ? projectQ.data.audio_ready : null))
     : null
+  const projectAudioStates = projectQ.data && projectQ.data.script && Array.isArray(projectQ.data.script.lines)
+    ? projectQ.data.script.lines.map((l) => (l && typeof l.audio_state === 'string' ? l.audio_state : null))
+    : null
+  const synthInfo = synthLive || (projectQ.data && projectQ.data.synth) || null
+  const synthRunning = Boolean(synthInfo && synthInfo.running)
+  const synthDone = Number((synthInfo && synthInfo.done) || 0)
+  const synthTotal = Number((synthInfo && synthInfo.total) || 0)
+  const synthErrorCount = synthInfo && synthInfo.errors && typeof synthInfo.errors === 'object' ? Object.keys(synthInfo.errors).length : 0
   const lines = doc ? doc.lines : []
   const linesRef = useRef(lines)
   linesRef.current = lines
@@ -4755,6 +4773,63 @@ function EditorPage({ ctx }) {
             // 未保存の人の編集あり → 黙って上書きしない。バナーで「外部で更新された」を出す
             sharedDocStore.setExternal({ revision: serverRev, baseRevision: mine, reason: 'external_update' })
           }
+        })
+        .catch(() => {})
+        .then(() => {
+          if (state.alive) state.cancel = ctx.setTimeout(tick, REV_POLL_MS)
+        })
+    }
+    state.cancel = ctx.setTimeout(tick, REV_POLL_MS)
+    return () => {
+      state.alive = false
+      if (state.cancel) {
+        try {
+          state.cancel()
+        } catch (e) {
+          /* noop */
+        }
+      }
+    }
+  }, [pollKey])
+
+  /* ---------- 行音声の自動生成（/api/synth_status）を短周期で確認し、進捗/完了で /project を再取得 ---------- */
+  useEffect(() => {
+    if (!pollKey) return undefined
+    const state = { alive: true, cancel: null }
+    const tick = () => {
+      if (!state.alive) return
+      const cur = sharedDocStore.get()
+      const d0 = cur.doc
+      if (!d0 || !d0.project_dir) return
+      Promise.resolve()
+        .then(() => ctx.rest('/synth_status?project_dir=' + encodeURIComponent(d0.project_dir)))
+        .then((info) => {
+          if (!state.alive || !info || typeof info !== 'object') return
+          const next = {
+            running: Boolean(info.running),
+            queued: Number(info.queued || 0),
+            done: Number(info.done || 0),
+            total: Number(info.total || 0),
+            currentIndex: info.currentIndex === undefined ? null : info.currentIndex,
+            errors: info.errors && typeof info.errors === 'object' ? info.errors : {},
+            startedAt: info.startedAt === undefined ? null : info.startedAt,
+            finishedAt: info.finishedAt === undefined ? null : info.finishedAt,
+            providerId: String(info.providerId || ''),
+          }
+          setSynthLive((prev) => {
+            if (!prev) return next
+            const same = prev.running === next.running && prev.queued === next.queued && prev.done === next.done && prev.total === next.total &&
+              String(prev.currentIndex) === String(next.currentIndex) && JSON.stringify(prev.errors) === JSON.stringify(next.errors) &&
+              prev.startedAt === next.startedAt && prev.providerId === next.providerId
+            return same ? prev : next
+          })
+          const prev = synthPrevRef.current
+          const stNext = { running: next.running, done: next.done, total: next.total, currentIndex: next.currentIndex, startedAt: next.startedAt }
+          const changed = prev.running !== stNext.running || prev.done !== stNext.done || prev.total !== stNext.total ||
+            String(prev.currentIndex) !== String(stNext.currentIndex) || String(prev.startedAt) !== String(stNext.startedAt)
+          synthPrevRef.current = stNext
+          // 進捗・完了・リセットなど synth_status の変化を検知したら /project を再取得する
+          if (changed) setReloadNonce((n) => n + 1)
         })
         .catch(() => {})
         .then(() => {
@@ -5109,13 +5184,19 @@ function EditorPage({ ctx }) {
     applyAudioMix()
   }
 
+  function lineAudioUrlFor(d, index) {
+    let u = `${mediaUrl(mediaBaseRef.current, '/api/line_audio')}?project_dir=${encodeURIComponent(d.project_dir)}&index=${index}`
+    if (d.script_path) u += `&script_path=${encodeURIComponent(d.script_path)}`
+    return u
+  }
+
   function startSyncedLineAudio(index, offset, force) {
     const a = syncAudioRef.current
     const d = docRef.current
     if (!a || !d || index < 0) return
     const line = d.lines ? d.lines[index] : null
     if (!line) return
-    const url = `${mediaUrl(mediaBaseRef.current, '/api/line_audio')}?project_dir=${encodeURIComponent(d.project_dir)}&index=${index}`
+    const url = lineAudioUrlFor(d, index)
     if (syncLineRef.current !== index || force) {
       try { a.pause() } catch (e) { /* noop */ }
     }
@@ -5300,7 +5381,7 @@ function EditorPage({ ctx }) {
     const d = docRef.current
     if (!a || !d || index < 0) return
     const base = mediaBaseRef.current
-    a.src = `${mediaUrl(base, '/api/line_audio')}?project_dir=${encodeURIComponent(d.project_dir)}&index=${index}`
+    a.src = `${mediaUrl(base, '/api/line_audio')}?project_dir=${encodeURIComponent(d.project_dir)}&index=${index}` + (d.script_path ? `&script_path=${encodeURIComponent(d.script_path)}` : '')
     try {
       a.currentTime = 0
     } catch (e) {
@@ -5974,8 +6055,24 @@ function EditorPage({ ctx }) {
     if (!Array.isArray(projectLineAudio) || i < 0 || i >= projectLineAudio.length) return null
     return Boolean(projectLineAudio[i])
   }
+  const lineAudioErrorAt = (i) => {
+    const errs = (synthInfo && synthInfo.errors) || {}
+    return errs[String(i)] || errs[i] || ''
+  }
+  const lineAudioStateAt = (i) => {
+    const err = lineAudioErrorAt(i)
+    if (err) return 'error'
+    const curIdx = synthInfo && synthInfo.currentIndex !== null && synthInfo.currentIndex !== undefined ? Number(synthInfo.currentIndex) : -1
+    if (synthRunning && curIdx === i) return 'generating'
+    const ps = projectAudioStates && projectAudioStates[i]
+    if (ps === 'ready' || ps === 'generating' || ps === 'error' || ps === 'missing') return ps
+    const ready = lineAudioReadyAt(i)
+    if (ready === true) return 'ready'
+    if (ready === false) return 'missing'
+    return null
+  }
   const missingAudioCount = doc && Array.isArray(projectLineAudio)
-    ? doc.lines.reduce((n, _l, i) => n + (lineAudioReadyAt(i) === false ? 1 : (i >= projectLineAudio.length ? 1 : 0)), 0)
+    ? doc.lines.reduce((n, _l, i) => n + (lineAudioStateAt(i) === 'missing' ? 1 : 0), 0)
     : 0
 
   const clipEls = clipLayout.items.map((item) => {
@@ -5995,8 +6092,11 @@ function EditorPage({ ctx }) {
       {
         className: cls,
         title: `#${item.index + 1}${line.locked ? ' 🔒ロック中' : ''}  ${Number(line.at || 0).toFixed(2)}s  +${Number(line.dur || 0).toFixed(2)}s\n${line.text}` +
-          (lineAudioReadyAt(item.index) === true ? '\n♪ 行音声あり'
-            : lineAudioReadyAt(item.index) === false ? '\n♪ 行音声未生成（再レンダーで生成）' : ''),
+          (lineAudioStateAt(item.index) === 'ready' ? '\n♪ 行音声あり'
+            : lineAudioStateAt(item.index) === 'missing' ? '\n♪ 行音声未生成（保存で自動生成）'
+              : lineAudioStateAt(item.index) === 'generating' ? '\n… 行音声を生成中'
+                : lineAudioStateAt(item.index) === 'error' ? '\n⚠ 行音声の生成エラー: ' + lineAudioErrorAt(item.index)
+                  : ''),
         style: {
           left: item.left + 'px',
           width: item.width + 'px',
@@ -6054,7 +6154,8 @@ function EditorPage({ ctx }) {
   }
 
   const listRows = lines.map((line, i) => {
-    const audioReady = lineAudioReadyAt(i)
+    const audioState = lineAudioStateAt(i)
+    const audioErr = lineAudioErrorAt(i)
     return jsxs(
       'div',
       {
@@ -6082,13 +6183,21 @@ function EditorPage({ ctx }) {
             children: Number(line.at || 0).toFixed(2) + 's',
           }, 'a'),
           jsx('span', { className: 'ce-ltxt', children: line.text }, 't'),
-          audioReady === null
+          audioState === null
             ? null
             : jsx('span', {
-                className: 'ce-laud' + (audioReady ? '' : ' is-missing'),
-                title: audioReady ? '行音声あり（動画再生時に同期再生）' : '行音声未生成（再レンダーで生成）',
-                'aria-label': audioReady ? '行音声あり' : '行音声未生成',
-                children: '♪',
+                className: 'ce-laud' +
+                  (audioState === 'ready' ? ' is-ready' : audioState === 'generating' ? ' is-generating' : audioState === 'error' ? ' is-error' : ' is-missing'),
+                title: audioState === 'ready'
+                  ? '音声: 生成済み（動画再生時に同期再生）'
+                  : audioState === 'generating'
+                    ? '音声: 生成中…'
+                    : audioState === 'error'
+                      ? '音声: 生成エラー' + (audioErr ? ' — ' + audioErr : '')
+                      : '音声: 未生成（保存すると自動生成されます）',
+                'aria-label': audioState === 'ready' ? '音声: 生成済み' : audioState === 'generating' ? '音声: 生成中' : audioState === 'error' ? '音声: 生成エラー' : '音声: 未生成',
+                'data-ce-audio-state': audioState,
+                children: audioState === 'ready' ? '♪' : audioState === 'generating' ? '…' : audioState === 'error' ? '!' : '♩未',
               }, 'aud'),
         ],
       },
@@ -7153,11 +7262,19 @@ function EditorPage({ ctx }) {
                           },
                           'transport'
                         ),
+                        doc && synthRunning
+                          ? jsx('div', {
+                              className: 'ce-sync-note ce-synth-progress',
+                              role: 'status',
+                              'data-ce-synth': 'running',
+                              children: `音声生成中 ${synthDone}/${synthTotal}${synthErrorCount > 0 ? `（失敗 ${synthErrorCount}行）` : ''}`,
+                            }, 'synth-note')
+                          : null,
                         doc && missingAudioCount > 0
                           ? jsx('div', {
                               className: 'ce-sync-note',
                               role: 'status',
-                              title: '行音声（lines/*.wav）が未生成の行があります。再レンダーで生成されます。',
+                              title: '行音声（lines/*.wav）が未生成の行があります。保存すると自動生成されます（再レンダーでも生成）。',
                               children: `行音声: 音声未生成の行があります（再レンダーで生成） — ${missingAudioCount}行`,
                             }, 'sync-note')
                           : null,

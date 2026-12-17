@@ -141,6 +141,7 @@ hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git 
 | `CUTLINE_EDITOR_AUTOSTART` | `1` | `0` で自動起動を無効化 |
 | `CUTLINE_EDITOR_START_TIMEOUT` | `20` | 自動起動の health 待ち秒数 |
 | `CUTLINE_EDITOR_TIMEOUT` | `90` | プロキシの upstream timeout 秒 |
+| `CUTLINE_AUTO_SYNTH` | `1` | `0`/`false`/`off` で保存後の行音声自動生成を無効化（手動 `/api/synth_lines` は可） |
 | `CUTLINE_FFMPEG` | `ffmpeg` | サムネイル抽出・フレーム輝度判定に使う ffmpeg |
 | `CUTLINE_FFPROBE` | `ffprobe` | サムネイルの黒フレーム再試行位置（尺の 25%）用の ffprobe |
 
@@ -324,7 +325,7 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
 
 ### 実ブラウザでの UI 回帰検証
 
-`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、138 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
+`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、144 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
 `DialogContent` 相当の shell/body 構造・半透明 `--ui-bg-*` を再現した環境で、計算後の CSS 値とレイアウトを検証する
 （`pytest tests/test_plugin_desktop.py::test_ui_browser_probe` から実行）。確認項目: 新規台本モーダルのカード不透明
 （背景 alpha=1）・濃いスクリム（alpha>=0.4）・コントラスト・入力欄高さ・Esc・フォーカス、Dialog の 2 カラム
@@ -419,10 +420,20 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 - `POST /api/tts/preview` body `{provider:{...}, tts:{...}}`（**未保存の入力でも可**）→ 短い固定例文（台本文は送らない）を合成。既定は WAV バイナリ（`audio/wav`）、`?format=json` は `{ok, mime, audio_base64, bytes}`、失敗時は `{ok:false,state,message}`（JSON 中継は 200 で返す）。既存の行音声・字幕・台本は**上書きしない**。
 - ゲートウェイ `dashboard/plugin_api.py` が `/tts/providers`（GET/POST）`/tts/test` `/tts/voices` `/tts/preview`（既定 JSON、`?format=audio` で WAV バイナリ）を中継する。
 
+### 行音声の自動生成（`server/synth_worker.py`・`/api/synth_*`）
+
+- **text照合（必須）**: 行音声のファイル名 `NNN-<hash>.wav` は `line_audio_cache.line_cache_key`（meta.tts は provider/設定リビジョン/モデル/声/速度/形式の digest + text、旧台本は `speaker|instruct|text`）で決まり、`make_longform` と参照側が共有する。`project_files.line_audio_path(project_dir, index, script)` は script が渡されたとき **現在の行テキスト＋TTS設定から期待される hash の wav だけ**を返し、一致しなければ None（旧テキスト/旧設定の stale wav は無視）。`line_audio_ready` / `line_durations` / `line_peaks` も同様。未生成行の durations は文字数推定（`estimate_duration`）。
+- **API**:
+  - `POST /api/synth_lines` body `{script_path, project_dir, force?:false}` → `{ok:true, started, alreadyRunning?, running, queued, done, total, currentIndex, errors, startedAt, finishedAt?, providerId}`。プロジェクトごとに1本だけ直列実行し、台本順に未生成（text/TTS設定不一致）の行だけを `tts.synthesize`（内部で ensure_ready のオンデマンド起動）で生成。`force:true` は一致済み行も再生成。
+  - `GET /api/synth_status?project_dir=...` → `{running, queued, done, total, currentIndex, errors:{index:message}, startedAt, finishedAt, providerId}`。
+  - `/api/project` は同内容を `synth` に載せ、各行に `audio_state: "ready"|"missing"|"generating"|"error"` を付与。`line_audio`/`durations`/`peaks` は text照合ベース。`/api/line_audio` は `script_path` を受け取り（省略時は `project_dir` から台本を探索）、stale/未生成なら **404**。ゲートウェイは `/synth_lines`・`/synth_status` を中継し、`/line_audio` の `script_path` も転送する。
+  - `POST /api/save`（および add_lines / replace_block）で未生成行があれば自動でワーカーを開始（`CUTLINE_AUTO_SYNTH=0` で無効化）。実行中に再保存された場合は次ループで最新台本を読み直して対象を再評価し、生成結果を書く直前に最新テキストの期待 hash と照合して古ければ破棄する。書き込みは一時ファイル→`os.replace` の原子書込み、成功後に同 index の旧 wav を整理。失敗行は `errors[index]` に記録して続行し、ワーカーは落ちない。
+- **UI**: 行一覧の各行右端に状態バッジ（生成済み `♪` アクセント色 / 未生成 `♩未` グレー / 生成中 `…` 黄色 / エラー `!` 赤）を出し、`data-ce-audio-state`・`aria-label`（「音声: 生成済み」「音声: 未生成」「音声: 生成中」「音声: 生成エラー」）・`title` を付与。タイムラインクリップの title も最新状態。1.5秒周期で `/synth_status` を確認し、進捗や完了を検知したら `/project` を再取得（`mergeProjectAudioMeta` で未保存本文を壊さず durations/peaks をマージ）。生成中は「音声生成中 done/total」を表示。プレーヤー同期再生は未生成/404 行で無音のまま、生成完了後はその行から再生される。
+
 ### レンダー（`server/make_longform.py`）
 
 - プロバイダ dispatch: `qwen3tts` / `irodori-openai` / `openai`（将来 `voicevox`）。Irodori/OpenAI の wav は 24kHz mono PCM16 に変換して `voice.wav` 組立に載せる。
-- 行音声キャッシュ（`lines/NNN-<key>.wav`）のキーに **本文＋providerId＋設定リビジョン＋API モデル＋声ID/キャプション/参照素材/話し方＋速度＋音声形式** を含む（旧台本は従来式）。**テキスト変更→再レンダーで旧行音声は置き換わる**: `make_longform` は新しい行 wav を書いたとき（またはキャッシュヒット時）に同 index の旧ハッシュ wav を削除して `lines/NNN-*.wav` を1本に保ち、`project_files.line_audio_path()` は複数候補が残っていても **mtime が最新の wav** を返す（`line_audio_ready`・`durations`・プレーヤーの同期再生/個別再生も常に最新ファイル基準）。声設定や `tts.json` の保存で digest が変わり、`--mix-only` でも古い `voice.wav` を再利用せず再生成する（`voice.meta.json` の署名と不一致なら再生成）。台本 `meta.tts` 保存で `render.mp4` より新しくなり「再レンダーが必要」バッジも出る。既存 `meta.audio`（音量・BGM）の挙動は不変。
+- 行音声キャッシュ（`lines/NNN-<key>.wav`）のキーに **本文＋providerId＋設定リビジョン＋API モデル＋声ID/キャプション/参照素材/話し方＋速度＋音声形式** を含む（旧台本は従来式）。参照側は `line_audio_path(..., script)` で **現在テキスト/TTS設定の期待 hash と一致する wav だけ**を採用する（旧 mtime 優先は script 省略時の互換動作のみ）。`make_longform` は新しい行 wav を書いたとき（またはキャッシュヒット時）に同 index の旧ハッシュ wav を削除して `lines/NNN-*.wav` を1本に保ち、`synth_worker` も同じ規則で原子書込み＋旧 wav 整理を行う。声設定や `tts.json` の保存で digest が変わり、`--mix-only` でも古い `voice.wav` を再利用せず再生成する（`voice.meta.json` の署名と不一致なら再生成）。台本 `meta.tts` 保存で `render.mp4` より新しくなり「再レンダーが必要」バッジも出る。既存 `meta.audio`（音量・BGM）の挙動は不変。
 
 ### UI（デスクトップ）
 
