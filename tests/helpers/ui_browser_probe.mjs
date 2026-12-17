@@ -329,6 +329,8 @@ const media = Array.from({ length: 48 }, (_, i) => ({
   mtime: 1000 - i,
 }))
 const scripts = [{ path: '/data/scripts/demo-script.json', name: 'demo-script.json' }]
+let currentDurations = [4]
+let projectFetchCount = 0
 let ttsProviders = [
   { id: 'irodori-openai', kind: 'irodori-openai', name: 'Irodori-TTS', base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', api_key_env: '', enabled: true, supports_speed: true, configured: true, coming_soon: false },
   { id: 'qwen3tts', kind: 'qwen3tts', name: 'Qwen3-TTS（ローカル）', base_url: 'http://127.0.0.1:8140/v1/tts', model: '', api_key_env: '', enabled: true, supports_speed: false, configured: true, coming_soon: false },
@@ -350,12 +352,13 @@ function applyBrowserRuntime(pid, patch) {
 }
 const blankDoc = (scriptPath, projectDir) => {
   const src = media[0]
+  const dur0 = Number(currentDurations[0]) > 0 ? Number(currentDurations[0]) : 4
   return {
     script_path: scriptPath || scripts[0].path,
     project_dir: projectDir || '/data/projects/demo-render',
     revision: 1,
-    script: { meta: { audio: {} }, lines: [{ id: 'L0001', at: 0.2, text: 'テスト行', dur: 4, locked: false }] },
-    durations: [4],
+    script: { meta: { audio: {} }, lines: [{ id: 'L0001', at: 0.2, text: 'テスト行', dur: dur0, locked: false }] },
+    durations: currentDurations.slice(),
     line_audio: [true],
     peaks: [[0.2, 0.7, 0.3, 0.8, 0.1, 0.6, 0.4, 0.9]],
     video: { path: src.path, url: '/media?path=' + encodeURIComponent(src.path), width: 1280, height: 720, duration: 60 },
@@ -369,6 +372,7 @@ function fakeRest(pathname, opts) {
   if (p.startsWith('/info')) return Promise.resolve({ version: '0.2.0', editor_base: 'http://127.0.0.1:8770', media_base: '/api/plugins/cutline', data_dir: '/data', projects_dir: '/data/projects', scratch_dir: '/data', reachable: true, autostart: true })
   if (p.startsWith('/projects')) return Promise.resolve({ media, scripts, data_dir: '/data', projects_dir: '/data/projects' })
   if (p.startsWith('/project')) {
+    projectFetchCount += 1
     const srcq = q.get('source_video') || media[0].path
     const d = blankDoc(q.get('script_path'), q.get('project_dir'))
     d.video.path = srcq
@@ -474,6 +478,11 @@ let ceRoot = createRoot(document.getElementById('ce-root'))
 ceRoot.render(page.render())
 window.__ceBooted = true
 window.__ceStorageStore = store
+window.__ceTestSetLineDurations = (arr) => {
+  currentDurations = (Array.isArray(arr) ? arr : []).map(Number).filter((n) => Number.isFinite(n) && n > 0)
+  return currentDurations.slice()
+}
+window.__ceTestProjectFetchCount = () => projectFetchCount
 window.__ceRemount = (opts = {}) => {
   const old = document.getElementById('ce-root')
   const w = opts.width || (old && old.style.width) || '1240px'
@@ -553,7 +562,7 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
     for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(Math.sin((i / rate) * 2 * Math.PI * 440) * 6000), 44 + i * 2)
     return b
   }
-  const lineWav = makeLineWav()
+  const lineWav = makeLineWav(8.0)
   await page.route('**/line_audio?**', (route) => route.fulfill({ status: 200, contentType: 'audio/wav', body: lineWav }))
   await page.route('**/bgm_audio?**', (route) => route.fulfill({ status: 200, contentType: 'audio/wav', body: lineWav }))
   await page.route('**/thumb?**', (route) => route.fulfill({ status: 404, contentType: 'text/plain', body: 'no thumb' }))
@@ -1252,7 +1261,7 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
           const orig = HTMLMediaElement.prototype.play
           HTMLMediaElement.prototype.play = function () {
             if (this.dataset && this.dataset.ceLineAudioSync === '1') {
-              const rec = { src: this.getAttribute('src') || '', ct: this.currentTime, err: '' }
+              const rec = { src: this.getAttribute('src') || '', ct: this.currentTime, vtime: (document.querySelector('.ce-stage video') || {}).currentTime, err: '' }
               window.__ceLinePlays.push(rec)
               const p = orig.apply(this, arguments)
               if (p && p.catch) p.catch((e) => { rec.err = String((e && e.message) || e) })
@@ -1589,6 +1598,100 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
       } else {
         check('browser timeline: clip exists for drag regression', false, 'missing .ce-clip')
       }
+
+      // 後始末（後続の検証で再生するため一時停止状態へ）
+      await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = 0 } catch (e) {} }
+      })
+      await page.waitForTimeout(120)
+
+      // 再生中に rAF が行の at を跨いで offset=0 で開始する（timeupdate 4Hz の頭欠け防止）
+      const rafInfo = await page.evaluate(() => {
+        const c = document.querySelector('.ce-clip')
+        const title = c ? (c.title || '') : ''
+        const m = title.match(/(\d+\.\d+)s\s+\+4\.00s/)
+        return { at: m ? Number(m[1]) : 0.2, title }
+      })
+      const rafStartT = Math.max(0, rafInfo.at - 0.14)
+      await page.evaluate(({ startT }) => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = startT } catch (e) {} }
+        window.__ceLinePlays = []
+      }, { startT: rafStartT })
+      await page.waitForTimeout(150)
+      await page.locator('.ce-transport button').first().click()
+      await page.waitForTimeout(520)
+      const rafStart = await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        const a = document.querySelector('audio[data-ce-line-audio-sync="1"]')
+        return {
+          plays: (window.__ceLinePlays || []).filter((p) => String(p.src).includes('index=0')),
+          videoT: v ? v.currentTime : null,
+          audioPaused: a ? a.paused : null,
+          audioCt: a ? a.currentTime : null,
+        }
+      })
+      await page.locator('.ce-transport button').first().click()
+      await page.waitForTimeout(180)
+      const rafRec = rafStart.plays.length ? rafStart.plays[rafStart.plays.length - 1] : null
+      check('browser sync rAF: starting before line at crosses it and starts line audio with offset ~0 (no timeupdate head cut)',
+        rafRec && Math.abs(Number(rafRec.ct)) < 0.035 && rafStart.videoT >= rafInfo.at + 0.1 && rafRec.vtime !== undefined && rafRec.vtime !== null && rafRec.vtime >= rafInfo.at - 0.006 && rafRec.vtime < rafInfo.at + 0.14 && rafStart.audioPaused === false,
+        { rafInfo, rafRec, rafStart })
+
+      // 再レンダー完了後に /project を再取得し、リロードなしで実測尺と line.dur を更新する
+      const durState0 = await page.evaluate(() => ({
+        clipTitle: (document.querySelector('.ce-clip') || {}).title || '',
+        fetches: window.__ceTestProjectFetchCount ? window.__ceTestProjectFetchCount() : -1,
+      }))
+      await page.evaluate(() => { window.__ceTestSetLineDurations([7.0]) })
+      const renderBtn = page.locator('.ce-header button', { hasText: '再レンダー' })
+      await renderBtn.first().click()
+      await page.waitForFunction(() => {
+        const c = document.querySelector('.ce-clip')
+        return c && String(c.title || '').includes('+7.00s')
+      }, null, { timeout: 12000 }).catch(() => {})
+      await page.waitForTimeout(220)
+      const durState1 = await page.evaluate(() => ({
+        clipTitle: (document.querySelector('.ce-clip') || {}).title || '',
+        fetches: window.__ceTestProjectFetchCount ? window.__ceTestProjectFetchCount() : -1,
+        status: (document.querySelector('.ce-status .ce-msg') || {}).textContent || '',
+        durations: (window.__ceStorageStore && document.querySelector('.ce-clip')) ? true : false,
+      }))
+      const fetchIncreased = durState0.fetches >= 0 && durState1.fetches > durState0.fetches
+      check('browser durations: render completion refetches /project without reload and updates line clip duration 4.00s -> 7.00s',
+        fetchIncreased && String(durState0.clipTitle).includes('+4.00s') && String(durState1.clipTitle).includes('+7.00s') && String(durState1.status).includes('完成'),
+        { durState0, durState1, fetchIncreased })
+
+      // 旧尺 4.0s を越えても新 wav(8s) が ended まで鳴り続ける（旧 durations なら区間終了で pause されていた）
+      const atMatch = String(durState1.clipTitle).match(/(\d+\.\d+)s\s+\+7\.00s/)
+      const atAfter = atMatch ? Number(atMatch[1]) : 0.2
+      await page.evaluate(({ at }) => {
+        const v = document.querySelector('.ce-stage video')
+        if (v) { try { v.currentTime = at + 3.6 } catch (e) {} }
+        window.__ceLinePlays = []
+      }, { at: atAfter })
+      await page.waitForTimeout(160)
+      await page.locator('.ce-transport button').first().click()
+      await page.waitForTimeout(720)
+      const durPlay = await page.evaluate(() => {
+        const v = document.querySelector('.ce-stage video')
+        const a = document.querySelector('audio[data-ce-line-audio-sync="1"]')
+        return {
+          videoT: v ? v.currentTime : null,
+          videoPaused: v ? v.paused : null,
+          audioPaused: a ? a.paused : null,
+          audioCt: a ? a.currentTime : null,
+          src: a ? (a.getAttribute('src') || '') : '',
+          duck: v ? (v.dataset.ceDuck || '') : '',
+          plays: (window.__ceLinePlays || []).length,
+        }
+      })
+      await page.locator('.ce-transport button').first().click()
+      await page.waitForTimeout(180)
+      check('browser durations: after re-render (old dur 4.0 -> new 7.0) line audio keeps playing past old 4.0s boundary instead of pausing early',
+        durPlay.videoT > atAfter + 4.05 && durPlay.audioPaused === false && String(durPlay.src).includes('index=0') && durPlay.plays >= 1,
+        { atAfter, durPlay })
 
       // 後始末: 動画を先頭へ戻す
       await page.evaluate(() => {

@@ -194,7 +194,7 @@ def test_ui_browser_probe():
     data = json.loads(r.stdout.strip().splitlines()[-1])
     assert data.get("ok") is True, data
     if not data.get("skipped"):
-        assert data.get("total", 0) >= 135 and data.get("passed") == data.get("total"), data
+        assert data.get("total", 0) >= 138 and data.get("passed") == data.get("total"), data
 
 
 def test_pure_functions_and_metadata_via_node_probe():

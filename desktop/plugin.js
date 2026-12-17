@@ -636,10 +636,10 @@ function activeIndexAt(clips, t) {
 
 /** 同期再生用の行尺: /api/project の durations（実測 wav 優先）→ 行.dur → 文字数フォールバック。 */
 function lineSyncDuration(line, index, durations) {
-  const fromLine = Number(line && line.dur)
-  if (Number.isFinite(fromLine) && fromLine > 0) return fromLine
   const fromProject = Number(Array.isArray(durations) ? durations[index] : NaN)
   if (Number.isFinite(fromProject) && fromProject > 0) return fromProject
+  const fromLine = Number(line && line.dur)
+  if (Number.isFinite(fromLine) && fromLine > 0) return fromLine
   const text = String((line && line.text) || '')
   const chars = Array.from(text).length
   return Math.max(0.8, chars * 0.347)
@@ -665,6 +665,14 @@ function mediaIsPaused(el) {
   if (ds.paused === '0') return false
   if (ds.paused === '1') return true
   return Boolean(el.paused)
+}
+
+/** 実ブラウザの ended と、テスト用 media スタブの dataset.ended の両方を扱う。 */
+function mediaIsEnded(el) {
+  if (!el) return true
+  const ds = el.dataset || {}
+  if (ds.ended === '1') return true
+  return Boolean(el.ended)
 }
 
 function formatRulerLabel(seconds) {
@@ -4356,6 +4364,45 @@ function EditorPage({ ctx }) {
   const [statusMsg, setStatusMsg] = useState('読み込み待ち')
   const forceReloadRef = useRef(false)
 
+  /** /project の再取得結果から、未保存の本文を上書きせずに実測尺(durations / lines[].dur)と波形 peaks だけを反映する。 */
+  function mergeProjectAudioMeta(d) {
+    const cur = sharedDocStore.get().doc
+    if (!cur || !d) return false
+    const durations = Array.isArray(d.durations) ? d.durations : null
+    const serverLines = (d.script && Array.isArray(d.script.lines)) ? d.script.lines : []
+    const byId = new Map()
+    const byIndex = []
+    const collect = (i, sl) => {
+      if (i >= 20000) return
+      let val = durations ? Number(durations[i]) : NaN
+      if (!(Number.isFinite(val) && val > 0)) val = Number(sl && sl.dur)
+      if (!(Number.isFinite(val) && val > 0)) val = null
+      byIndex[i] = val
+      const id = sl && sl.id !== undefined && sl.id !== null ? String(sl.id) : ''
+      if (id && val !== null) byId.set(id, val)
+    }
+    if (serverLines.length) serverLines.forEach((sl, i) => collect(i, sl))
+    else if (durations) durations.forEach((v, i) => collect(i, null))
+    if (!serverLines.length && !durations) return false
+    let changed = false
+    const lines = (cur.lines || []).map((l, i) => {
+      const id = l && l.id !== undefined && l.id !== null ? String(l.id) : ''
+      let val = null
+      if (id && byId.has(id)) val = byId.get(id)
+      else if ((!id || byId.size === 0) && byIndex[i] !== undefined) val = byIndex[i]
+      if (val !== null && Number(l.dur) !== val) {
+        changed = true
+        return { ...l, dur: val }
+      }
+      return l
+    })
+    const newPeaks = Array.isArray(d.peaks) ? d.peaks : null
+    const peaksChanged = Boolean(newPeaks && JSON.stringify(newPeaks) !== JSON.stringify(cur.peaks))
+    if (!changed && !peaksChanged) return false
+    sharedDocStore.replaceDoc({ ...cur, lines, peaks: peaksChanged ? newPeaks : cur.peaks })
+    return true
+  }
+
   useEffect(() => {
     const d = projectQ.data
     if (!d || !d.script) return
@@ -4365,9 +4412,13 @@ function EditorPage({ ctx }) {
     forceReloadRef.current = false
     // 同じ台本を別インスタンスが既に開いていれば、サーバー内容で上書きせず共有内容を維持する
     const res = sharedDocStore.load(serverDoc, { force, revision: Number(d.revision || 0) })
-    setStatusMsg(
-      `${res.loaded ? '読み込み完了' : '共有中の内容を表示中'}: ${lines.length}行 / 動画 ${d.video.width}x${d.video.height} ${Number(d.video.duration || 0).toFixed(1)}秒`
-    )
+    // レンダー完了後の再取得など同じ台本の更新では、実測尺/波形だけを安全にマージする
+    const didMeta = mergeProjectAudioMeta(d)
+    if (res.loaded || !didMeta) {
+      setStatusMsg(
+        `${res.loaded ? '読み込み完了' : '共有中の内容を表示中'}: ${lines.length}行 / 動画 ${d.video.width}x${d.video.height} ${Number(d.video.duration || 0).toFixed(1)}秒`
+      )
+    }
   }, [projectQ.data])
 
   // 別インスタンスが別の台本を開いたら、こちらの選択欄も合わせる（同じ台本を二重に編集しない）
@@ -4456,15 +4507,18 @@ function EditorPage({ ctx }) {
   const syncAudioRef = useRef(null)
   const syncLineRef = useRef(-1)
   const syncLastOffsetRef = useRef(-1)
+  const syncEndedIdxRef = useRef(-1)
+  const syncRafRef = useRef(0)
+  const syncRafLastTimeRef = useRef(0)
   const syncDurationsRef = useRef([])
-  syncDurationsRef.current = (projectQ.data && Array.isArray(projectQ.data.durations)) ? projectQ.data.durations : []
+  if (projectQ.data && Array.isArray(projectQ.data.durations)) syncDurationsRef.current = projectQ.data.durations
   const bgmAudioRef = useRef(null)
   const liveBgmAudioRef = useRef(null)
   const audioMixRef = useRef({
     ctx: null, videoSource: null, videoGain: null,
     voiceSource: null, voiceGain: null,
     bgmSource: null, bgmGain: null,
-    lastDuckActive: null,
+    lastDuckActive: null, lastGameTarget: null,
   })
   useEffect(() => () => {
     const a = syncAudioRef.current
@@ -4475,8 +4529,10 @@ function EditorPage({ ctx }) {
     if (b) {
       try { b.pause() } catch (e) { /* noop */ }
     }
+    stopLineSyncRaf()
     syncLineRef.current = -1
     syncLastOffsetRef.current = -1
+    syncEndedIdxRef.current = -1
   }, [st.docKey])
   // meta.audio の値変更（スライダー/トグル/BGM選択）を再生中のプレビューへ即時反映
   useEffect(() => {
@@ -4749,6 +4805,7 @@ function EditorPage({ ctx }) {
       if (j.status === 'ok') {
         sharedDocStore.setRenderStale(false)
         setStatusMsg(`完成: ${j.out || jobOut}`)
+        setReloadNonce((n) => n + 1) // 再レンダーで変わった行音声の実測尺・波形・line_audio を /project から再取得
       } else setStatusMsg(`レンダー失敗: ${j.status} / 出力: ${j.out || jobOut}`)
     } else {
       setStatusMsg(`レンダー running / ${j.elapsed}s / 出力: ${j.out || jobOut}`)
@@ -4883,6 +4940,7 @@ function EditorPage({ ctx }) {
     try { ctx = new Ctor() } catch (e) { return null }
     mix.ctx = ctx
     mix.lastDuckActive = null
+    mix.lastGameTarget = null
     ensureAudioMixSources(ctx)
     try {
       if (typeof ctx.resume === 'function') {
@@ -4914,13 +4972,14 @@ function EditorPage({ ctx }) {
   function applyAudioMix() {
     const mix = audioMixRef.current
     const cur = normalizeAudio(docRef.current ? docRef.current.meta.audio : null)
-    const voiceActive = syncLineRef.current >= 0
-    const gameTarget = effectiveGameGain(cur, voiceActive)
-    const voiceTarget = effectiveVoiceGain(cur)
-    const bgmTarget = effectiveBgmGain(cur)
     const v = videoRef.current
     const syncA = syncAudioRef.current
     const liveB = liveBgmAudioRef.current
+    // ダッキングは行番号ではなく、実際に行音声が鳴っているか（paused/ended）で判定
+    const voiceActive = Boolean(syncA && !mediaIsPaused(syncA) && !mediaIsEnded(syncA))
+    const gameTarget = effectiveGameGain(cur, voiceActive)
+    const voiceTarget = effectiveVoiceGain(cur)
+    const bgmTarget = effectiveBgmGain(cur)
     if (mix.ctx) ensureAudioMixSources(mix.ctx)
     const graphVideo = Boolean(mix.ctx && mix.videoGain)
     const graphVoice = Boolean(mix.ctx && mix.voiceGain)
@@ -4929,11 +4988,14 @@ function EditorPage({ ctx }) {
       if (v) { try { v.volume = 1 } catch (e) { /* noop */ } }
       const duckChanged = mix.lastDuckActive !== null && mix.lastDuckActive !== voiceActive
       const tau = duckChanged ? (voiceActive ? 0.03 : 0.35) : null
-      setAudioGainParam(mix.ctx, mix.videoGain, gameTarget, tau)
+      const targetChanged = mix.lastGameTarget === null || Math.abs(Number(mix.lastGameTarget) - gameTarget) > 1e-6
+      if (duckChanged) setAudioGainParam(mix.ctx, mix.videoGain, gameTarget, tau)
+      else if (targetChanged) setAudioGainParam(mix.ctx, mix.videoGain, gameTarget, null)
     } else if (v) {
       try { v.volume = clamp(gameTarget, 0, 1) } catch (e) { /* noop */ }
     }
     mix.lastDuckActive = voiceActive
+    mix.lastGameTarget = gameTarget
     if (graphVoice) {
       if (syncA) { try { syncA.volume = 1 } catch (e) { /* noop */ } }
       setAudioGainParam(mix.ctx, mix.voiceGain, voiceTarget, null)
@@ -5022,11 +5084,26 @@ function EditorPage({ ctx }) {
   }
 
   /* ---------- 動画・シーク・再生 ---------- */
+  function stopLineSyncRaf() {
+    if (syncRafRef.current && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      try { window.cancelAnimationFrame(syncRafRef.current) } catch (e) { /* noop */ }
+    }
+    syncRafRef.current = 0
+  }
+
   function stopSyncedLineAudio() {
     const a = syncAudioRef.current
     if (a) {
       try { a.pause() } catch (e) { /* noop */ }
     }
+    syncLineRef.current = -1
+    syncLastOffsetRef.current = -1
+    syncEndedIdxRef.current = -1
+    applyAudioMix()
+  }
+
+  function onSyncAudioEnded() {
+    if (syncLineRef.current >= 0) syncEndedIdxRef.current = syncLineRef.current
     syncLineRef.current = -1
     syncLastOffsetRef.current = -1
     applyAudioMix()
@@ -5051,6 +5128,7 @@ function EditorPage({ ctx }) {
     try { a.currentTime = off } catch (e) { /* noop */ }
     syncLineRef.current = index
     syncLastOffsetRef.current = off
+    syncEndedIdxRef.current = -1
     try {
       const p = a.play()
       if (p && typeof p.catch === 'function') p.catch(() => { applyAudioMix() }) // 404/未生成・自動再生ポリシーは無音のまま
@@ -5070,11 +5148,20 @@ function EditorPage({ ctx }) {
       return
     }
     const t = Number(v.currentTime || 0)
+    if (force) {
+      // シーク/再開時は新しい位置を基準にする（rAF の跨ぎ検出にも反映）
+      syncRafLastTimeRef.current = t
+      syncEndedIdxRef.current = -1
+    }
     const idx = lineSyncIndexAt(d.lines || [], syncDurationsRef.current, t)
     if (idx < 0) {
-      stopSyncedLineAudio()
+      // シーク/一時停止/停止で区間外なら即停止。通常再生中は行音声の ended まで鳴らす
+      if (force) {
+        stopSyncedLineAudio()
+      }
       return
     }
+    if (!force && idx === syncEndedIdxRef.current && idx !== syncLineRef.current) return // 再生済み（ended）の同じ行を再開始しない
     const line = d.lines[idx] || {}
     const at = Number(line.at) || 0
     const offset = Math.max(0, t - at)
@@ -5084,11 +5171,67 @@ function EditorPage({ ctx }) {
       idx === syncLineRef.current &&
       syncLastOffsetRef.current >= 0 &&
       Math.abs(syncLastOffsetRef.current - offset) < 0.02 &&
-      !mediaIsPaused(a)
+      !mediaIsPaused(a) &&
+      !mediaIsEnded(a)
     ) {
       return // seekTo と seeked の二重呼び出し等で同じ位置を再開始しない
     }
     startSyncedLineAudio(idx, offset, Boolean(force))
+  }
+
+  /** 再生中の rAF 監視: timeupdate(約4Hz) を待たず、行の at を跨いだ瞬間に offset=0 で開始する。 */
+  function lineSyncRafTick() {
+    const v = videoRef.current
+    const d = docRef.current
+    if (!v || !d || mediaIsPaused(v) || mediaIsEnded(v)) return
+    const t = Number(v.currentTime || 0)
+    const last = Number(syncRafLastTimeRef.current || 0)
+    if (t + 0.25 < last) {
+      // 巻き戻し/ループ等: シーク相当で現在位置に合わせ直す
+      syncRafLastTimeRef.current = t
+      syncLineAudioToVideo(true)
+      return
+    }
+    if (t > last) {
+      const lines = d.lines || []
+      const durations = syncDurationsRef.current || []
+      let cross = -1
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] || {}
+        const at = Number(line.at) || 0
+        if (at > last + 0.0005 && at <= t + 0.0005) {
+          const dur = lineSyncDuration(line, i, durations)
+          if (t < at + dur) {
+            cross = i
+            break
+          }
+        }
+      }
+      if (cross >= 0 && cross !== syncLineRef.current) {
+        syncEndedIdxRef.current = -1
+        startSyncedLineAudio(cross, 0, true) // 行頭は offset=0 で欠けなく開始
+      }
+    }
+    syncRafLastTimeRef.current = t
+  }
+
+  function startLineSyncRaf() {
+    stopLineSyncRaf()
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return
+    const v = videoRef.current
+    if (!v || mediaIsPaused(v) || mediaIsEnded(v)) return
+    syncRafLastTimeRef.current = Number(v.currentTime || 0)
+    const loop = () => {
+      syncRafRef.current = 0
+      const vv = videoRef.current
+      const dd = docRef.current
+      if (!vv || !dd || mediaIsPaused(vv) || mediaIsEnded(vv)) return
+      lineSyncRafTick()
+      if (!mediaIsPaused(vv) && !mediaIsEnded(vv)) {
+        syncRafRef.current = window.requestAnimationFrame(loop)
+      }
+    }
+    syncRafRef.current = window.requestAnimationFrame(loop)
   }
 
   function onVideoPlay() {
@@ -5098,10 +5241,12 @@ function EditorPage({ ctx }) {
     applyAudioMix()
     syncLineAudioToVideo(true)
     syncLiveBgmToVideo(true)
+    startLineSyncRaf()
   }
 
   function onVideoPause() {
     setPlaying(false)
+    stopLineSyncRaf()
     stopSyncedLineAudio()
     stopLiveBgmAudio()
     applyAudioMix()
@@ -5138,9 +5283,11 @@ function EditorPage({ ctx }) {
         setPlaying(true)
         syncLineAudioToVideo(true) // テスト用スタブ等で onPlay が来ない場合も開始
         syncLiveBgmToVideo(true)
+        startLineSyncRaf()
       }
     } else {
       v.pause()
+      stopLineSyncRaf()
       stopSyncedLineAudio()
       stopLiveBgmAudio()
       setPlaying(false)
@@ -6788,12 +6935,17 @@ function EditorPage({ ctx }) {
             onPause: onVideoPause,
             onSeeked: () => {
               const v = videoRef.current
-              if (v) setTime(v.currentTime || 0)
+              if (v) {
+                setTime(v.currentTime || 0)
+                syncRafLastTimeRef.current = Number(v.currentTime || 0)
+              }
               syncLineAudioToVideo(true)
               syncLiveBgmToVideo(true)
+              if (v && !mediaIsPaused(v)) startLineSyncRaf()
             },
             onEnded: () => {
               setPlaying(false)
+              stopLineSyncRaf()
               stopSyncedLineAudio()
               stopLiveBgmAudio()
               applyAudioMix()
@@ -6967,6 +7119,8 @@ function EditorPage({ ctx }) {
                                 preload: 'auto',
                                 'data-ce-line-audio-sync': '1',
                                 'aria-hidden': 'true',
+                                onEnded: onSyncAudioEnded,
+                                onPlay: () => applyAudioMix(),
                               }, 'la-sync-audio'),
                               jsx('audio', {
                                 ref: bgmAudioRef,

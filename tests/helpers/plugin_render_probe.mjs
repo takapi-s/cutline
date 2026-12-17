@@ -945,6 +945,73 @@ paneVisible = false
   })
   assert.equal(syncA().dataset.paused, '1', 'sync audio stopped after test cleanup')
 
+  // rAF 60fps + timeupdate 250ms 間隔の模擬: 行頭 offset=0 / ended まで継続 / ended で syncLineRef=-1 とダッキング解除
+  {
+    const prevRaf = win.requestAnimationFrame
+    const prevCancel = win.cancelAnimationFrame
+    const rafCbs = new Map()
+    let rafNext = 0
+    win.requestAnimationFrame = (cb) => { const id = ++rafNext; rafCbs.set(id, cb); return id }
+    win.cancelAnimationFrame = (id) => { rafCbs.delete(id) }
+    const stepFrames = async (fromT, toT, frameDt = 1 / 60) => {
+      let t = fromT
+      while (t < toT - 1e-6) {
+        t = Math.min(toT, t + frameDt)
+        await setVT(t)
+        const cbs = Array.from(rafCbs.entries())
+        rafCbs.clear()
+        await act(async () => { for (const [, cb] of cbs) cb(Date.now()) })
+      }
+      return t
+    }
+    delete syncA().dataset.ended
+    await setVT(1.9)
+    await click(playBtn())
+    assert.equal(syncV().dataset.paused, '0', 'rAF test: video playing')
+    assert.ok(rafCbs.size >= 1, 'rAF loop scheduled on play')
+    await stepFrames(1.9, 2.05) // 60fps 9 frames、timeupdate は一切撃たない
+    assert.ok(String(syncA().src).includes('index=0'), 'rAF starts line audio on crossing at without timeupdate: ' + syncA().src)
+    assert.equal(syncA().dataset.paused, '0', 'line audio playing after rAF crossing')
+    assert.ok(Math.abs(syncA().currentTime) < 0.01, 'rAF crossing starts line audio at offset=0 (not t-at): ' + syncA().currentTime)
+    assert.equal(syncV().dataset.ceDuck, '1', 'ducking applied while rAF-started line audio plays')
+    const playsAtCross = syncA().dataset.playCount
+    // 250ms 後相当の timeupdate が来ても二重再生・オフセット再計算をしない
+    await setVT(2.3)
+    await fireV('timeupdate')
+    assert.equal(syncA().dataset.playCount, playsAtCross, 'timeupdate after rAF start does not replay line audio')
+    assert.ok(Math.abs(syncA().currentTime) < 0.02, 'line audio offset stays ~0 after later timeupdate: ' + syncA().currentTime)
+    // 行区間 [2, 6.16) を過ぎた非シークの timeupdate では止めない（ended まで鳴らす）
+    await setVT(6.5)
+    await fireV('timeupdate')
+    assert.equal(syncA().dataset.paused, '0', 'line audio keeps playing past interval end until ended')
+    assert.equal(syncV().dataset.ceDuck, '1', 'ducking remains while line audio is actually playing')
+    // ended → syncLineRef=-1 / ダッキング解除
+    await act(async () => {
+      const a = syncA()
+      a.dataset.ended = '1'
+      a.dispatchEvent(new win.Event('ended', { bubbles: true }))
+    })
+    assert.equal(syncV().dataset.ceDuck, '0', 'ended releases ducking (voiceActive uses paused/ended)')
+    assert.ok(Math.abs(syncV().volume - 0.3) < 0.02, 'ended restores game volume fallback: ' + syncV().volume)
+    const playsAfterEnd = syncA().dataset.playCount
+    await setVT(6.6)
+    await fireV('timeupdate')
+    assert.equal(syncA().dataset.playCount, playsAfterEnd, 'ended line is not restarted by timeupdate while still inside its interval')
+    await stepFrames(6.6, 6.72)
+    assert.equal(syncA().dataset.playCount, playsAfterEnd, 'rAF does not restart an ended line inside its interval')
+    delete syncA().dataset.ended
+    // 次行シークは ended マーカーを無視して開始し直す
+    await setVT(9.1)
+    await fireV('seeked')
+    assert.ok(String(syncA().src).includes('index=1'), 'seek after ended starts next line: ' + syncA().src)
+    assert.equal(syncA().dataset.paused, '0', 'seek to next line plays it')
+    // pause で rAF ループ解除
+    await fireV('pause')
+    assert.equal(rafCbs.size, 0, 'rAF loop is cancelled on pause')
+    win.requestAnimationFrame = prevRaf
+    win.cancelAnimationFrame = prevCancel
+  }
+
   // 赤いプレイヘッドのドラッグスクラブ（jsdom で content の矩形を固定）
   const contentEl = rootEl.querySelector('.ce-tlcontent')
   const phEl = rootEl.querySelector('.ce-playhead')
