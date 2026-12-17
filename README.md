@@ -27,6 +27,12 @@ YouTube ハイライトの字幕タイムライン編集と 音量/BGM ミック
 └── tests/                 # pytest（plugin / desktop probe / エディタ / 協調編集）
 ```
 
+## 技術選定
+
+Python のローカル API と JavaScript のタイムラインで台本を編集し、FFmpeg で音声と映像を合成します。共同編集は台本の版と行単位のロックで管理します。
+
+[仕組み・代替案・依存関係](docs/tech-stack.md)
+
 ## クイックスタート（新しい環境）
 
 ```bash
