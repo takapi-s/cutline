@@ -88,11 +88,27 @@ def test_no_personal_environment_defaults_in_package():
         "D:" + "\\\\" + "agents",
     ]
     hits: list[str] = []
-    skip_dirs = {".git", ".venv", "editor-venv", "tests", "docs", "node_modules", "__pycache__"}
+    skip_dirs = {
+        ".git", ".hg", ".svn", ".venv", "editor-venv", "tests", "docs", "node_modules",
+        "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", "dist", "build",
+    }
+
+    def skipped(path: Path) -> bool:
+        rel = path.relative_to(PKG)
+        if any(part in skip_dirs for part in rel.parts):
+            return True
+        # .venv312 のような任意名の venv は pyvenv.cfg を持つディレクトリを丸ごと除外
+        for parent in path.parents:
+            if parent == PKG or PKG not in parent.parents:
+                break
+            if (parent / "pyvenv.cfg").is_file():
+                return True
+        return False
+
     for path in PKG.rglob("*"):
         if not path.is_file() or path.suffix.lower() in (".pyc", ".pyo", ".png", ".jpg", ".ico"):
             continue
-        if any(part in skip_dirs for part in path.relative_to(PKG).parts):
+        if skipped(path):
             continue
         try:
             text = path.read_text(encoding="utf-8")
@@ -111,7 +127,14 @@ def test_register_ctx_registers_tools_and_bundled_skill():
         for name in list(sys.modules):
             if name == "cutline" or name.startswith("cutline."):
                 sys.modules.pop(name, None)
-        pkg = importlib.import_module("cutline")
+        # チェックアウト先フォルダ名に依存しない（任意名ディレクトリでも import できるようパス指定ロード）
+        spec = importlib.util.spec_from_file_location(
+            "cutline", PKG / "__init__.py", submodule_search_locations=[str(PKG)]
+        )
+        assert spec is not None and spec.loader is not None
+        pkg = importlib.util.module_from_spec(spec)
+        sys.modules["cutline"] = pkg
+        spec.loader.exec_module(pkg)
 
         class Ctx:
             def __init__(self):

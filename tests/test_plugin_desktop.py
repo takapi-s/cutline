@@ -198,8 +198,15 @@ def test_bare_globals_are_not_left_untracked():
 
 def test_plugin_id_matches_folder_and_manifest():
     src = _src()
-    assert re.search(r"const ID = 'cutline'", src)
-    assert PLUGIN.parent.parent.name == "cutline"
+    pkg = PLUGIN.parent.parent
+    yaml_text = (pkg / "plugin.yaml").read_text(encoding="utf-8")
+    m = re.search(r"^name:\s*['\"]?([^'\"\s]+)", yaml_text, re.M)
+    assert m, "plugin.yaml に name がありません"
+    plugin_id = m.group(1)
+    assert f"const ID = '{plugin_id}'" in src, "desktop/plugin.js の ID が plugin.yaml の name と一致しません"
+    manifest = json.loads((pkg / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest.get("name") == plugin_id, "manifest.json の name が plugin.yaml の name と一致しません"
+    # フォルダ名は任意（git archive の展開先など）でよい
 
 
 def test_ui_browser_probe():
