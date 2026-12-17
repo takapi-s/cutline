@@ -990,7 +990,8 @@ if (FAKE.length === 2 && FAKE[0] > 0) {
   /* ---- 狭い幅（ペイン 560px 想定）: 縦積みレイアウト ---- */
   assert.ok(rootEl.querySelector('.ce-header').className.includes('is-narrow'), 'narrow header class')
   assert.ok(rootEl.querySelector('.ce-top').className.includes('is-narrow'), 'narrow stacked top')
-  assert.equal(rootEl.querySelector('.ce-top').style.height, '', 'narrow top has no fixed height')
+  const narrowTopH = parseFloat(rootEl.querySelector('.ce-top').style.height)
+  assert.ok(narrowTopH > 0 && narrowTopH < 700, 'narrow top has a computed height so inspector/preview can trade space: ' + narrowTopH)
   assert.equal(rootEl.querySelector('.ce-hsplit'), null, 'outer h-splitter hidden in narrow mode')
   assert.ok(rootEl.querySelector('.ce-vsplit'), 'preview/inspector splitter is reused as a horizontal boundary')
   const insp = rootEl.querySelector('.ce-inspector')

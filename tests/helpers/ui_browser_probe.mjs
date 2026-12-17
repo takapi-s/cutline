@@ -294,7 +294,34 @@ export function DialogFooter(p) { return React.createElement('div', null, p.chil
   const entry = `
 import * as React from ${JSON.stringify(reactEntry)}
 import { createRoot } from ${JSON.stringify(reactDomClientEntry)}
-import plugin from './plugin_transformed.js'
+import plugin, { __internals } from './plugin_transformed.js'
+function SizeHarness() {
+  const [showB, setShowB] = React.useState(false)
+  const ref = React.useRef(null)
+  const size = __internals.useElementSize(ref)
+  window.__ceSizeHarnessState = { size, setShowB, refId: ref.current ? ref.current.id : '' }
+  return React.createElement('div', { ref, id: showB ? 'h-b' : 'h-a', 'data-testid': 'size-harness', style: { width: showB ? '420px' : '200px', height: showB ? '180px' : '100px', background: '#333' } })
+}
+window.__ceStartSizeHarness = () => {
+  const host = document.createElement('div')
+  host.id = 'size-harness-host'
+  document.body.appendChild(host)
+  const r = createRoot(host)
+  r.render(React.createElement(SizeHarness))
+  window.__ceSizeHarnessRoot = r
+  return true
+}
+window.__ceSwitchSizeHarness = () => {
+  const s = window.__ceSizeHarnessState
+  if (s && s.setShowB) s.setShowB((v) => !v)
+  return true
+}
+window.__ceStopSizeHarness = () => {
+  try { if (window.__ceSizeHarnessRoot) window.__ceSizeHarnessRoot.unmount() } catch (e) {}
+  const host = document.getElementById('size-harness-host')
+  if (host) host.remove()
+  return true
+}
 
 const media = Array.from({ length: 48 }, (_, i) => ({
   path: '/mnt/' + encodeURIComponent('ケイン-' + String(i + 1).padStart(2, '0') + '.mp4'),
@@ -443,9 +470,28 @@ const ctx = {
 plugin.register(ctx)
 const page = contributions.find((c) => c.area === 'routes')
 if (!page) throw new Error('route contribution not registered')
-const root = createRoot(document.getElementById('ce-root'))
-root.render(page.render())
+let ceRoot = createRoot(document.getElementById('ce-root'))
+ceRoot.render(page.render())
 window.__ceBooted = true
+window.__ceStorageStore = store
+window.__ceRemount = (opts = {}) => {
+  const old = document.getElementById('ce-root')
+  const w = opts.width || (old && old.style.width) || '1240px'
+  const h = opts.height || (old && old.style.height) || '800px'
+  try { ceRoot.unmount() } catch (e) {}
+  const fresh = document.createElement('div')
+  fresh.id = 'ce-root'
+  fresh.style.width = w
+  fresh.style.height = h
+  fresh.style.position = 'relative'
+  fresh.style.overflow = 'hidden'
+  fresh.style.border = '1px solid #333'
+  if (old && old.parentNode) old.parentNode.replaceChild(fresh, old)
+  ceRoot = createRoot(fresh)
+  ceRoot.render(page.render())
+  window.__ceBooted = true
+  return true
+}
 `
 
   fs.writeFileSync(path.join(tmp, 'entry.js'), entry)
@@ -1553,6 +1599,283 @@ input,select{font:inherit;color:var(--foreground);background:transparent;border:
       check('browser sync: skipped line audio playback because video route/resource unavailable', true, 'videoBytes=' + Boolean(videoBytes) + ' hasVideo=' + hasVideo)
     }
 
+    /* ---------- 仕切り（.ce-vsplit / .ce-hsplit）の実ブラウザ検証 ---------- */
+    const setRootSize = async (w, h) => {
+      await page.evaluate(({ w, h }) => {
+        const r = document.getElementById('ce-root')
+        if (r) { r.style.width = w + 'px'; r.style.height = h + 'px' }
+      }, { w, h })
+      await page.waitForTimeout(360)
+    }
+    const splitSnap = () => page.evaluate(() => {
+      const q = (sel) => document.querySelector(sel)
+      const rect = (el) => (el ? el.getBoundingClientRect() : null)
+      const root = q('.ce-root'), work = q('.ce-work'), top = q('.ce-top'), vs = q('.ce-vsplit'), hs = q('.ce-hsplit')
+      const insp = q('.ce-inspector'), prev = q('.ce-preview-pane'), stage = q('.ce-stage'), wrap = q('.ce-wrap'), tl = q('.ce-timeline')
+      const rv = rect(vs), ri = rect(insp), rp = rect(prev), rt = rect(top), rw = rect(work), rst = rect(stage), rwr = rect(wrap), rtl = rect(tl)
+      return {
+        rootW: root ? root.clientWidth : 0, rootH: root ? root.clientHeight : 0,
+        headerH: (q('.ce-header') && q('.ce-header').getBoundingClientRect().height) || 0,
+        rootClass: root ? root.className : '',
+        workW: work ? work.clientWidth : 0, workH: work ? work.clientHeight : 0,
+        workScrollW: work ? work.scrollWidth : 0,
+        workClass: work ? work.className : '',
+        topH: top ? top.clientHeight : 0,
+        topBox: rt ? { x: rt.left, y: rt.top, w: rt.width, h: rt.height, bottom: rt.bottom } : null,
+        narrow: work ? work.classList.contains('is-narrow') : false,
+        ultra: root ? root.classList.contains('is-ultra') : false,
+        vs: rv ? { x: rv.left, y: rv.top, w: rv.width, h: rv.height, cx: rv.left + rv.width / 2, cy: rv.top + Math.min(30, rv.height / 2), cursor: getComputedStyle(vs).cursor, dragClass: vs.classList.contains('is-drag') } : null,
+        vsExists: Boolean(vs), hsExists: Boolean(hs), inspExists: Boolean(insp),
+        inspW: ri ? ri.width : 0, inspH: ri ? ri.height : 0,
+        inspBottom: ri ? ri.bottom : 0,
+        inspClass: insp ? insp.className : '',
+        prevW: rp ? rp.width : 0, prevH: rp ? rp.height : 0,
+        prevMinH: prev ? getComputedStyle(prev).minHeight : '',
+        tlH: rtl ? rtl.height : 0,
+        stage: rst ? { x: rst.left, y: rst.top, w: rst.width, h: rst.height } : null,
+        wrap: rwr ? { x: rwr.left, y: rwr.top, w: rwr.width, h: rwr.height } : null,
+        stageOverflow: stage ? { sw: stage.scrollWidth, cw: stage.clientWidth, sh: stage.scrollHeight, ch: stage.clientHeight } : null,
+        prevOverflow: prev ? { sw: prev.scrollWidth, cw: prev.clientWidth } : null,
+        bodySel: document.body.style.userSelect,
+        bodyCursor: document.body.style.cursor,
+        bodyClass: document.body.className,
+        storage: (window.__ceStorageStore && window.__ceStorageStore.get) ? window.__ceStorageStore.get('splitLayout') : null,
+      }
+    })
+    const dragSplit = async (dx, dy) => {
+      const before = await splitSnap()
+      if (!before.vs) return { before, mid: before, end: before, during: null }
+      const sx = before.vs.cx, sy = before.vs.cy
+      await page.mouse.move(sx, sy)
+      await page.mouse.down()
+      await page.waitForTimeout(30)
+      const during0 = await page.evaluate(() => {
+        const vs = document.querySelector('.ce-vsplit')
+        return {
+          bodySel: document.body.style.userSelect, bodyCursor: document.body.style.cursor, bodyClass: document.body.className,
+          dragClass: vs ? vs.classList.contains('is-drag') : false,
+          cursor: vs ? getComputedStyle(vs).cursor : '',
+        }
+      })
+      await page.mouse.move(sx + dx, sy + dy, { steps: 6 })
+      await page.waitForTimeout(110)
+      const mid = await splitSnap()
+      await page.mouse.up()
+      await page.waitForTimeout(160)
+      const end = await splitSnap()
+      return { before, during: during0, mid, end }
+    }
+    const reopenMainIfPossible = async () => {
+      const b = page.locator('button', { hasText: '編集対象を開く' })
+      if (await b.count()) {
+        const first = b.first()
+        if (await first.isEnabled()) {
+          await first.click().catch(() => {})
+          await page.waitForTimeout(420)
+        }
+      }
+    }
+
+    await setRootSize(1240, 800)
+    let s0 = await splitSnap()
+    check('browser split wide: splitter is 8px col-resize and inspector default width is within 300..480',
+      !s0.narrow && s0.vs && Math.abs(s0.vs.w - 8) < 1 && s0.vs.cursor === 'col-resize' && s0.inspW >= 299 && s0.inspW <= 481 && s0.prevW > s0.inspW,
+      s0)
+    const wrapInStageWide = !s0.wrap || (s0.stage && s0.wrap.x >= s0.stage.x - 1 && s0.wrap.x + s0.wrap.w <= s0.stage.x + s0.stage.w + 1 && s0.wrap.y >= s0.stage.y - 1 && s0.wrap.y + s0.wrap.h <= s0.stage.y + s0.stage.h + 1)
+    check('browser split wide: video wrap fits inside stage and there is no horizontal overflow',
+      wrapInStageWide && s0.stageOverflow && s0.stageOverflow.sw <= s0.stageOverflow.cw + 1 && s0.prevOverflow && s0.prevOverflow.sw <= s0.prevOverflow.cw + 1,
+      { wrap: s0.wrap, stage: s0.stage, so: s0.stageOverflow, po: s0.prevOverflow })
+
+    // hover で ::after がアクセント色へ
+    const hoverBase = await page.evaluate(() => {
+      const vs = document.querySelector('.ce-vsplit')
+      return vs ? getComputedStyle(vs, '::after').backgroundColor : ''
+    })
+    await page.locator('.ce-vsplit').hover()
+    await page.waitForTimeout(80)
+    const hoverAfter = await page.evaluate(() => {
+      const vs = document.querySelector('.ce-vsplit')
+      return vs ? getComputedStyle(vs, '::after').backgroundColor : ''
+    })
+    check('browser split wide: hover highlights the splitter handle', hoverAfter !== hoverBase && hoverAfter.length > 0, { hoverBase, hoverAfter })
+
+    // wide: 右へ +45px ドラッグ → 仕切りが右へ動く=inspector 幅は減り preview 幅は増える
+    const d1 = await dragSplit(45, 0)
+    check('browser split wide: pointerdown locks body user-select/cursor and marks .is-drag (grabbing)',
+      d1.during && d1.during.bodySel === 'none' && d1.during.bodyCursor === 'col-resize' && d1.during.bodyClass.includes('ce-split-dragging') && d1.during.dragClass === true && d1.during.cursor === 'grabbing',
+      d1.during)
+    const d1ok = d1.end.inspW < d1.before.inspW - 25 && d1.end.inspW > d1.before.inspW - 65 && d1.end.prevW > d1.before.prevW + 25 && d1.end.vs.x > d1.before.vs.x + 25
+    check('browser split wide: dragging right 45px moves the boundary right (inspector shrinks, preview grows) and does not jump back on release',
+      d1ok && Math.abs(d1.end.inspW - d1.mid.inspW) < 3 && d1.end.bodySel === '' && !d1.end.bodyClass.includes('ce-split-dragging') && d1.end.vs.dragClass === false && d1.end.vs.cursor === 'col-resize',
+      { before: d1.before.inspW, mid: d1.mid.inspW, end: d1.end.inspW, prev: [d1.before.prevW, d1.end.prevW], bodySel: d1.end.bodySel, cursor: d1.end.vs.cursor })
+    const wrapAfterDrag = !d1.end.wrap || (d1.end.stage && d1.end.wrap.x >= d1.end.stage.x - 1 && d1.end.wrap.x + d1.end.wrap.w <= d1.end.stage.x + d1.end.stage.w + 1 && d1.end.wrap.y >= d1.end.stage.y - 1 && d1.end.wrap.y + d1.end.wrap.h <= d1.end.stage.y + d1.end.stage.h + 1)
+    check('browser split wide: after drag video still fits stage and no horizontal scroll',
+      wrapAfterDrag && d1.end.stageOverflow && d1.end.stageOverflow.sw <= d1.end.stageOverflow.cw + 1 && d1.end.prevOverflow && d1.end.prevOverflow.sw <= d1.end.prevOverflow.cw + 1,
+      { wrap: d1.end.wrap, stage: d1.end.stage, so: d1.end.stageOverflow, po: d1.end.prevOverflow })
+    const savedAfterD1 = d1.end.storage
+    check('browser split wide: drag width is persisted to ctx.storage splitLayout',
+      savedAfterD1 && typeof savedAfterD1.inspW === 'number' && Math.abs(savedAfterD1.inspW - d1.end.inspW) < 1.5,
+      savedAfterD1)
+
+    // clamp max 480 / min 300
+    const dMax = await dragSplit(-700, 0)
+    check('browser split wide: inspector width clamps at max 480 (or workSize-520)',
+      Math.abs(dMax.end.inspW - Math.max(300, Math.min(480, dMax.end.workW - 520))) < 1.5 && dMax.end.inspW <= 481,
+      { inspW: dMax.end.inspW, workW: dMax.end.workW, max: Math.min(480, dMax.end.workW - 520) })
+    const dMin = await dragSplit(500, 0)
+    check('browser split wide: inspector width clamps at min 300 and preview keeps enough room',
+      Math.abs(dMin.end.inspW - 300) < 1.5 && dMin.end.prevW > 500,
+      { inspW: dMin.end.inspW, prevW: dMin.end.prevW })
+
+    // double click reset to default
+    const defaultW = s0.inspW
+    await page.locator('.ce-vsplit').dblclick()
+    await page.waitForTimeout(200)
+    const sReset = await splitSnap()
+    check('browser split wide: double click resets inspector width to default',
+      Math.abs(sReset.inspW - defaultW) < 2 && Math.abs(sReset.prevW - s0.prevW) < 2,
+      { defaultW, resetW: sReset.inspW, prev: sReset.prevW })
+
+    // keyboard arrows: arrow moves boundary 16px (ArrowLeft widens inspector, ArrowRight narrows)
+    await page.locator('.ce-vsplit').focus()
+    await page.keyboard.press('ArrowLeft')
+    await page.waitForTimeout(140)
+    const sKeyL = await splitSnap()
+    await page.keyboard.press('ArrowRight')
+    await page.waitForTimeout(140)
+    const sKeyR = await splitSnap()
+    check('browser split wide: keyboard ArrowLeft/Right moves the boundary by 16px each way',
+      sKeyL.inspW > defaultW + 8 && sKeyL.inspW < defaultW + 26 && Math.abs(sKeyR.inspW - defaultW) < 2,
+      { defaultW, left: sKeyL.inspW, right: sKeyR.inspW })
+
+    // Escape cancels drag and restores original width / body state
+    {
+      const before = await splitSnap()
+      await page.mouse.move(before.vs.cx, before.vs.cy)
+      await page.mouse.down()
+      await page.mouse.move(before.vs.cx + 45, before.vs.cy, { steps: 4 })
+      await page.waitForTimeout(100)
+      const mid = await splitSnap()
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(140)
+      const afterEsc = await splitSnap()
+      await page.mouse.up()
+      await page.waitForTimeout(100)
+      const afterUp = await splitSnap()
+      check('browser split wide: Escape cancels drag, restores width/body state and releases capture',
+        mid.inspW < before.inspW - 25 && Math.abs(afterEsc.inspW - before.inspW) < 2 && afterEsc.bodySel === '' && !afterEsc.bodyClass.includes('ce-split-dragging') && afterEsc.vs.dragClass === false && Math.abs(afterUp.inspW - before.inspW) < 2,
+        { before: before.inspW, mid: mid.inspW, esc: afterEsc.inspW, up: afterUp.inspW })
+    }
+
+    // 永続化 + 再マウント（root 要素を差し替えて同じ storage から復元）
+    const dSave = await dragSplit(-100, 0)
+    const savedW = dSave.end.inspW
+    const savedPref = dSave.end.storage
+    check('browser split wide: dragged width (~+100px) saved before remount',
+      savedW > defaultW + 80 && savedW <= 481 && savedPref && Math.abs(savedPref.inspW - savedW) < 1.5,
+      { savedW, savedPref })
+    await page.evaluate(() => window.__ceRemount({ width: '1240px', height: '800px' }))
+    await page.waitForSelector('.ce-work', { timeout: 5000 })
+    await page.waitForTimeout(550)
+    const sRemount = await splitSnap()
+    check('browser split remount 1240: layout measurements follow the replaced root and inspector width is restored from storage',
+      sRemount.rootW > 1000 && sRemount.workW > 1000 && !sRemount.narrow && Math.abs(sRemount.inspW - savedW) < 2,
+      { rootW: sRemount.rootW, workW: sRemount.workW, savedW, restoredW: sRemount.inspW, narrow: sRemount.narrow })
+
+    await page.evaluate(() => window.__ceRemount({ width: '950px', height: '800px' }))
+    await page.waitForSelector('.ce-work', { timeout: 5000 })
+    await page.waitForTimeout(550)
+    const sClampRestore = await splitSnap()
+    const expectedMax = Math.max(300, Math.min(480, sClampRestore.workW - 520))
+    check('browser split remount 950: restored width is clamped against the new workSize on wide layout',
+      !sClampRestore.narrow && sClampRestore.workW > 800 && Math.abs(sClampRestore.inspW - expectedMax) < 2 && sClampRestore.inspW < savedW - 5,
+      { workW: sClampRestore.workW, savedW, restoredW: sClampRestore.inspW, expectedMax, narrow: sClampRestore.narrow })
+
+    // narrow 760px: 縦積み + 高さドラッグ（横ドラッグでは変わらない、下ドラッグで inspector 高さが減る、preview >=130px）
+    await page.evaluate(() => window.__ceRemount({ width: '760px', height: '800px' }))
+    await page.waitForSelector('.ce-work', { timeout: 5000 })
+    await page.waitForTimeout(600)
+    await reopenMainIfPossible()
+    await page.waitForTimeout(250)
+    const n0 = await splitSnap()
+    check('browser split narrow 760: stacks vertically, splitter becomes row-resize, inspector is stacked and preview >= 130px',
+      n0.narrow && n0.vsExists && n0.vs.cursor === 'row-resize' && n0.vs.h <= 9 && n0.vs.w > 300 && n0.inspClass.includes('is-stack') && n0.prevH >= 129.5 && !n0.hsExists,
+      { narrow: n0.narrow, vs: n0.vs, prevH: n0.prevH, inspH: n0.inspH, inspClass: n0.inspClass })
+    const nH0 = n0.inspH, nP0 = n0.prevH, nY0 = n0.vs.y
+    const nHoriz = await dragSplit(40, 0)
+    check('browser split narrow: horizontal drag does not change inspector height',
+      Math.abs(nHoriz.end.inspH - nH0) < 1.5 && Math.abs(nHoriz.end.prevH - nP0) < 1.5,
+      { before: nH0, end: nHoriz.end.inspH })
+    const nDown = await dragSplit(0, 30)
+    check('browser split narrow: dragging down 30px moves boundary down (inspector shrinks, preview grows)',
+      nDown.end.inspH < nH0 - 18 && nDown.end.inspH > nH0 - 42 && nDown.end.prevH > nP0 + 18 && nDown.end.vs.y > nY0 + 18,
+      { before: { inspH: nH0, prevH: nP0, y: nY0 }, after: { inspH: nDown.end.inspH, prevH: nDown.end.prevH, y: nDown.end.vs.y } })
+    const nUpMax = await dragSplit(0, -600)
+    const previewOk = nUpMax.end.prevH >= 129 && nUpMax.end.inspBottom <= nUpMax.end.topBox.bottom + 1.5
+    check('browser split narrow: dragging up clamps inspector height so preview pane never goes below min-height 130px and is not clipped',
+      previewOk && nUpMax.end.inspH > nDown.end.inspH + 50,
+      { prevH: nUpMax.end.prevH, inspH: nUpMax.end.inspH, topH: nUpMax.end.topH, inspBottom: nUpMax.end.inspBottom, topBottom: nUpMax.end.topBox.bottom })
+    const nDownMin = await dragSplit(0, 600)
+    check('browser split narrow: dragging down clamps inspector height at min 150px',
+      Math.abs(nDownMin.end.inspH - 150) < 1.5 && nDownMin.end.prevH >= 129,
+      { inspH: nDownMin.end.inspH, prevH: nDownMin.end.prevH })
+    await page.locator('.ce-vsplit').focus()
+    await page.keyboard.press('ArrowUp')
+    await page.waitForTimeout(140)
+    const nKeyUp = await splitSnap()
+    await page.keyboard.press('ArrowDown')
+    await page.waitForTimeout(140)
+    const nKeyDown = await splitSnap()
+    check('browser split narrow: keyboard ArrowUp grows inspector height by 16px, ArrowDown shrinks back',
+      Math.abs(nKeyUp.inspH - (nDownMin.end.inspH + 16)) < 2 && Math.abs(nKeyDown.inspH - nDownMin.end.inspH) < 2,
+      { minH: nDownMin.end.inspH, up: nKeyUp.inspH, down: nKeyDown.inspH })
+    await page.locator('.ce-vsplit').dblclick()
+    await page.waitForTimeout(180)
+    const nReset = await splitSnap()
+    check('browser split narrow: double click resets inspector height to default and preview stays >= 130px',
+      Math.abs(nReset.inspH - n0.inspH) < 2 && nReset.prevH >= 129.5,
+      { defaultH: n0.inspH, resetH: nReset.inspH, prevH: nReset.prevH })
+
+    // ultra 300px: レイアウト崩れなし・プレビュー min-height
+    await setRootSize(300, 800)
+    const u0 = await splitSnap()
+    const uWrapOk = !u0.wrap || (u0.stage && u0.wrap.x >= u0.stage.x - 1 && u0.wrap.x + u0.wrap.w <= u0.stage.x + u0.stage.w + 1)
+    check('browser split ultra 300: narrow/ultra layout keeps preview min-height >=130 and no horizontal overflow',
+      u0.narrow && u0.ultra && u0.vsExists && u0.vs.cursor === 'row-resize' && u0.prevH >= 129.5 && u0.workScrollW <= u0.workW + 1 && uWrapOk,
+      { ultra: u0.ultra, narrow: u0.narrow, prevH: u0.prevH, workW: u0.workW, workScrollW: u0.workScrollW, wrap: u0.wrap, stage: u0.stage })
+    const uMax = await dragSplit(0, -600)
+    check('browser split ultra 300: dragging up still keeps preview >= 130px and inside top',
+      uMax.end.prevH >= 129 && uMax.end.inspBottom <= uMax.end.topBox.bottom + 1.5 && uMax.end.workScrollW <= uMax.end.workW + 1,
+      { prevH: uMax.end.prevH, inspH: uMax.end.inspH, topBottom: uMax.end.topBox.bottom, inspBottom: uMax.end.inspBottom })
+
+    // 低い高さ: collapseInsp で仕切り・インスペクタが消える
+    await setRootSize(1240, 500)
+    const c0 = await splitSnap()
+    check('browser split collapse: height < 520 collapses splitter/inspector',
+      !c0.vsExists && !c0.inspExists && c0.hsExists && c0.workH < 520,
+      { workH: c0.workH, vsExists: c0.vsExists, inspExists: c0.inspExists, hsExists: c0.hsExists })
+    await setRootSize(1240, 800)
+    const c1 = await splitSnap()
+    check('browser split collapse: restoring height brings splitter/inspector back',
+      c1.vsExists && c1.inspExists && c1.hsExists && !c1.narrow,
+      { workH: c1.workH, vsExists: c1.vsExists })
+
+    /* ---- useElementSize: 同じ ref オブジェクトのまま要素が差し替わっても追従する ---- */
+    await page.evaluate(() => window.__ceStartSizeHarness())
+    await page.waitForTimeout(140)
+    const hA = await page.evaluate(() => ({ size: window.__ceSizeHarnessState.size, id: window.__ceSizeHarnessState.refId }))
+    await page.evaluate(() => window.__ceSwitchSizeHarness())
+    await page.waitForTimeout(160)
+    const hB = await page.evaluate(() => ({ size: window.__ceSizeHarnessState.size, id: window.__ceSizeHarnessState.refId }))
+    await page.evaluate(() => window.__ceSwitchSizeHarness())
+    await page.waitForTimeout(160)
+    const hA2 = await page.evaluate(() => ({ size: window.__ceSizeHarnessState.size, id: window.__ceSizeHarnessState.refId }))
+    await page.evaluate(() => window.__ceStopSizeHarness())
+    check('browser useElementSize: element replacement with the same ref re-subscribes ResizeObserver and updates size',
+      hA.id === 'h-a' && Math.abs(hA.size.w - 200) < 1 && Math.abs(hA.size.h - 100) < 1
+      && hB.id === 'h-b' && Math.abs(hB.size.w - 420) < 1 && Math.abs(hB.size.h - 180) < 1
+      && hA2.id === 'h-a' && Math.abs(hA2.size.w - 200) < 1 && Math.abs(hA2.size.h - 100) < 1,
+      { hA, hB, hA2 })
 
     await page.screenshot({ path: path.join(tmp, 'ui.png'), fullPage: false }).catch(() => {})
     if (pageErrors.length) check('browser: no uncaught page errors', false, pageErrors.slice(0, 3).join(' | '))

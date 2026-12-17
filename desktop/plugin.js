@@ -48,7 +48,7 @@ import {
   usePortalShell,
   useValue,
 } from '@hermes/plugin-sdk'
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'cutline'
@@ -109,6 +109,8 @@ const PANE_MIN_WIDTH = '16rem' // 既定 22rem だと右カラムの最小幅を
 // 起動時の自動オープンはタブを用意するだけで前面には出さず、Overview に戻すのに使う。
 const OVERVIEW_PANE_ID = 'portal-overview'
 const INSP_STACK_MIN = 150
+const NARROW_TIMELINE_MIN = 180
+const NARROW_PREVIEW_MIN_H = 130
 const HISTORY_MAX = 60
 
 /* ------------------------------------------------------------------ CSS
@@ -159,6 +161,10 @@ const CSS = `
 .ce-vsplit{flex:none;width:8px;cursor:col-resize;position:relative;touch-action:none}
 .ce-vsplit::after{content:'';position:absolute;left:3px;top:50%;width:2px;height:36px;margin-top:-18px;border-radius:2px;background:var(--ui-stroke-secondary)}
 .ce-vsplit:hover::after{background:var(--ui-accent)}
+.ce-vsplit.is-drag,.ce-hsplit.is-drag{cursor:grabbing!important}
+.ce-vsplit.is-drag::after,.ce-hsplit.is-drag::after{background:var(--ui-accent)}
+body.ce-split-dragging{user-select:none!important}
+.ce-root.is-unmeasured{visibility:hidden}
 .ce-inspector{flex:none;min-width:0;overflow:hidden;display:flex;flex-direction:column;gap:8px;padding:12px;border-left:1px solid var(--ui-stroke-secondary)}
 .ce-insp-head{display:flex;align-items:center;gap:8px;color:var(--ui-text-secondary);font-size:11px;min-width:0}
 .ce-insp-head b{color:var(--ui-text-primary);font-size:12px}
@@ -259,14 +265,14 @@ const CSS = `
 .ce-header.is-narrow .ce-grow{display:none}
 .ce-header.is-narrow .ce-tag{font-size:10px;padding:0 6px}
 .ce-header.is-narrow>button{flex:0 0 auto}
-.ce-work.is-narrow>.ce-top{flex:1 1 58%;height:auto;min-height:300px;flex-direction:column}
+.ce-work.is-narrow>.ce-top{flex:none;height:auto;min-height:288px;flex-direction:column}
 .ce-work.is-narrow>.ce-top>.ce-vsplit{width:auto;height:8px;flex:none;cursor:row-resize}
 .ce-work.is-narrow>.ce-top>.ce-vsplit::after{left:50%;top:3px;width:44px;height:2px;margin:0 0 0 -22px}
 .ce-work.is-narrow>.ce-top>.ce-inspector{width:auto!important;flex:none;border-left:0;border-top:1px solid var(--ui-stroke-secondary)}
-.ce-work.is-narrow>.ce-timeline{flex:1 1 42%;min-height:240px}
+.ce-work.is-narrow>.ce-timeline{flex:1 1 auto;min-height:180px}
 .ce-work.is-narrow>.ce-timeline .ce-tlbar .ce-hint{display:none}
 .ce-work.is-narrow>.ce-top .ce-preview-pane{min-height:130px}
-.ce-root.is-ultra .ce-work.is-narrow>.ce-top{min-height:200px;flex:1 1 56%}
+.ce-root.is-ultra .ce-work.is-narrow>.ce-top{min-height:200px;flex:none}
 .ce-root.is-ultra .ce-work.is-narrow>.ce-timeline{min-height:180px;flex:1 1 44%}
 .ce-header.is-ultra{padding:4px 8px;gap:4px 6px}
 .ce-header.is-ultra .ce-path{display:none}
@@ -976,6 +982,7 @@ function conflictOfError(e) {
 }
 
 const LAST_PROJECT_KEY = 'lastProject'
+const SPLIT_STORE_KEY = 'splitLayout'
 
 /** 前回開いた選択（ctx.storage に JSON で記憶）。無ければ null。 */
 function readLastProject(ctx) {
@@ -1139,6 +1146,22 @@ function defaultZoom(mode) {
 function docKeyOf(doc) {
   if (!doc) return ''
   return [doc.script_path || '', doc.project_dir || '', doc.video && doc.video.path ? doc.video.path : ''].join('|')
+}
+
+/** 保存済みの仕切り位置（topH / inspW / inspStackH、未保存は null）。 */
+function readSplitPrefs(ctx) {
+  const empty = { topH: null, inspW: null, inspStackH: null }
+  try {
+    const v = ctx && ctx.storage && typeof ctx.storage.get === 'function' ? ctx.storage.get(SPLIT_STORE_KEY, null) : null
+    if (!v || typeof v !== 'object') return empty
+    const pick = (x) => {
+      const n = Number(x)
+      return Number.isFinite(n) && n > 0 ? Math.round(n) : null
+    }
+    return { topH: pick(v.topH), inspW: pick(v.inspW), inspStackH: pick(v.inspStackH) }
+  } catch (e) {
+    return empty
+  }
 }
 
 /* ------------------------------------------------------------------ 共有ストア
@@ -1412,6 +1435,7 @@ let activePageId = ''
 
 export const __internals = {
   SNAP,
+  useElementSize,
   clamp,
   clampSplit,
   snapTo,
@@ -1528,23 +1552,52 @@ function describeError(e) {
   }
 }
 
-/** 要素の clientWidth/clientHeight を ResizeObserver で追従する。 */
+/** 要素の clientWidth/clientHeight を ResizeObserver で追従する。
+ *  ref オブジェクトは useRef で固定なので [ref] 依存だと要素が差し替わった/後から入ったときに
+ *  古いノードを観測したままになる。ここでは毎コミット後に ref.current の同一性を確認し、
+ *  変わっていれば購読を張り直す（useLayoutEffect なので初期フラッシュも避ける）。 */
 function useElementSize(ref) {
   const [size, setSize] = useState({ w: 0, h: 0 })
-  useEffect(() => {
+  const observedRef = useRef(null)
+  const roRef = useRef(null)
+  const syncRef = useRef(null)
+  syncRef.current = () => {
     const el = ref.current
-    if (!el) return undefined
+    if (el === observedRef.current && (el === null || roRef.current || typeof ResizeObserver === 'undefined')) {
+      if (el) {
+        const w = el.clientWidth || 0
+        const h = el.clientHeight || 0
+        setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
+      }
+      return
+    }
+    if (roRef.current) {
+      roRef.current.disconnect()
+      roRef.current = null
+    }
+    observedRef.current = el
+    if (!el) return
     const update = () => {
       const w = el.clientWidth || 0
       const h = el.clientHeight || 0
       setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
     }
     update()
-    if (typeof ResizeObserver === 'undefined') return undefined
+    if (typeof ResizeObserver === 'undefined') return
     const ro = new ResizeObserver(update)
     ro.observe(el)
-    return () => ro.disconnect()
-  }, [ref])
+    roRef.current = ro
+  }
+  useLayoutEffect(() => {
+    if (syncRef.current) syncRef.current()
+  })
+  useLayoutEffect(() => () => {
+    if (roRef.current) {
+      roRef.current.disconnect()
+      roRef.current = null
+    }
+    observedRef.current = null
+  }, [])
   return size
 }
 
@@ -4363,10 +4416,11 @@ function EditorPage({ ctx }) {
   const audio = doc ? doc.meta.audio : normalizeAudio(null)
 
   /* ---------- ビュー状態 ---------- */
+  const [splitInitial] = useState(() => readSplitPrefs(ctx))
   const [zoom, setZoom] = useState(1)
   const [basePx, setBasePx] = useState(1)
-  const [topH, setTopH] = useState(null)
-  const [inspW, setInspW] = useState(null)
+  const [topH, setTopH] = useState(splitInitial.topH)
+  const [inspW, setInspW] = useState(splitInitial.inspW)
   const [time, setTime] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [follow, setFollow] = useState(true)
@@ -4449,12 +4503,22 @@ function EditorPage({ ctx }) {
   const inspPx = collapseInsp
     ? 0
     : clampSplit(inspW === null ? defaultInspectorWidth(workSize.h) : inspW, INSP_MIN, maxInspPx)
-  const [inspStackH, setInspStackH] = useState(null)
+  const [inspStackH, setInspStackH] = useState(splitInitial.inspStackH)
+  // narrow の縦積み: プレビュー min-height 130px + 仕切り 8px を残し、タイムラインは最低 180px。
+  // 上段の高さは下段タイムラインとトレードオフし、インスペクタを伸ばすときは上段も伸ばす。
+  const maxInspStackPx = Math.max(INSP_STACK_MIN, workSize.h - NARROW_TIMELINE_MIN - NARROW_PREVIEW_MIN_H - 8)
   const inspStackPx = clampSplit(
     inspStackH === null ? narrowInspectorHeight(workSize.h, ultra) : inspStackH,
     INSP_STACK_MIN,
-    Math.max(INSP_STACK_MIN, workSize.h - MIN_TIMELINE - 120)
+    maxInspStackPx
   )
+  const narrowBaseTopPx = Math.max(288, Math.round(workSize.h * 0.62))
+  const narrowTopPx = Math.min(
+    Math.max(0, workSize.h - NARROW_TIMELINE_MIN),
+    Math.max(narrowBaseTopPx, inspStackPx + NARROW_PREVIEW_MIN_H + 8)
+  )
+  const splitStateRef = useRef({ topH: splitInitial.topH, inspW: splitInitial.inspW, inspStackH: splitInitial.inspStackH })
+  splitStateRef.current = { topH, inspW, inspStackH }
   const wrapBox = fitBox(Math.max(0, stageSize.w - STAGE_PAD), Math.max(0, stageSize.h - STAGE_PAD), aspect)
 
   /* ---------- タイムラインのスケール ---------- */
@@ -5176,6 +5240,10 @@ function EditorPage({ ctx }) {
 
   /** ドラッグ取消（Esc）。開始前のドキュメントへ戻す。 */
   function cancelDrag() {
+    if (splitRef.current) {
+      cancelSplitDrag(true)
+      return true
+    }
     if (playheadDragRef.current) {
       const pg = playheadDragRef.current
       playheadDragRef.current = null
@@ -5385,12 +5453,129 @@ function EditorPage({ ctx }) {
   }
 
   /* ---------- スプリッタ ---------- */
+  const splitBodyRef = useRef(null)
+  const splitRafRef = useRef(0)
+
+  function saveSplitPrefs(overrides) {
+    const cur = { ...splitStateRef.current, ...(overrides || {}) }
+    splitStateRef.current = cur
+    if (!ctx || !ctx.storage || typeof ctx.storage.set !== 'function') return
+    try {
+      ctx.storage.set(SPLIT_STORE_KEY, {
+        topH: cur.topH === undefined ? null : cur.topH,
+        inspW: cur.inspW === undefined ? null : cur.inspW,
+        inspStackH: cur.inspStackH === undefined ? null : cur.inspStackH,
+      })
+    } catch (e) {
+      /* noop */
+    }
+  }
+
+  function lockSplitBody(axis) {
+    if (typeof document === 'undefined' || !document.body) return
+    const b = document.body
+    if (!splitBodyRef.current) {
+      splitBodyRef.current = { userSelect: b.style.userSelect || '', cursor: b.style.cursor || '' }
+    }
+    try {
+      b.style.userSelect = 'none'
+      b.style.cursor = axis === 'i' ? 'row-resize' : 'col-resize'
+    } catch (e) { /* noop */ }
+    try { b.classList.add('ce-split-dragging') } catch (e) { /* noop */ }
+  }
+
+  function unlockSplitBody() {
+    if (typeof document === 'undefined' || !document.body) return
+    const b = document.body
+    const prev = splitBodyRef.current
+    splitBodyRef.current = null
+    try {
+      b.style.userSelect = prev ? prev.userSelect : ''
+      b.style.cursor = prev ? prev.cursor : ''
+    } catch (e) { /* noop */ }
+    try { b.classList.remove('ce-split-dragging') } catch (e) { /* noop */ }
+  }
+
+  function stopSplitRaf() {
+    if (splitRafRef.current && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      try { window.cancelAnimationFrame(splitRafRef.current) } catch (e) { /* noop */ }
+    }
+    splitRafRef.current = 0
+  }
+
+  function applySplitValue(axis, nextTop, nextInsp, nextStack) {
+    if (axis === 'h') {
+      const v = clampSplit(nextTop, MIN_TOP, Math.max(MIN_TOP, workSize.h - MIN_TIMELINE - 8))
+      setTopH(v)
+      splitStateRef.current = { ...splitStateRef.current, topH: v }
+    } else if (axis === 'i') {
+      const v = clampSplit(nextStack, INSP_STACK_MIN, maxInspStackPx)
+      setInspStackH(v)
+      splitStateRef.current = { ...splitStateRef.current, inspStackH: v }
+    } else {
+      const v = clampSplit(nextInsp, INSP_MIN, maxInspPx)
+      setInspW(v)
+      splitStateRef.current = { ...splitStateRef.current, inspW: v }
+    }
+  }
+
+  function flushSplitPending() {
+    const g = splitRef.current
+    if (!g || !g.pending) return
+    const p = g.pending
+    g.pending = null
+    applySplitValue(g.axis, p.top, p.insp, p.inspH)
+  }
+
+  function cleanupSplitDrag(axis, el, pointerId, releaseCapture) {
+    stopSplitRaf()
+    splitRef.current = null
+    if (el && el.classList) {
+      try { el.classList.remove('is-drag') } catch (e) { /* noop */ }
+    }
+    if (releaseCapture && el && typeof el.releasePointerCapture === 'function' && pointerId !== undefined && pointerId !== null) {
+      try { el.releasePointerCapture(pointerId) } catch (e) { /* noop */ }
+    }
+    unlockSplitBody()
+    void axis
+  }
+
+  /** ドラッグ開始前の状態へ戻して終了（Esc / pointercancel / capture lost）。 */
+  function cancelSplitDrag(restore) {
+    const g = splitRef.current
+    if (!g) return false
+    stopSplitRaf()
+    const el = g.el
+    const pid = g.pointerId
+    cleanupSplitDrag(g.axis, el, pid, true)
+    if (restore) {
+      setTopH(g.rawTop)
+      setInspW(g.rawInsp)
+      setInspStackH(g.rawInspH)
+      splitStateRef.current = { topH: g.rawTop, inspW: g.rawInsp, inspStackH: g.rawInspH }
+    }
+    return true
+  }
+
   function onSplitDown(axis, e) {
     if (e.button !== 0) return
+    if (splitRef.current) {
+      cancelSplitDrag(true)
+    }
     e.preventDefault()
-    splitRef.current = { axis, x: e.clientX, y: e.clientY, top: topPx, insp: inspPx, inspH: inspStackPx, moved: false }
+    stopSplitRaf()
+    const el = e.currentTarget
+    splitRef.current = {
+      axis, x: e.clientX, y: e.clientY,
+      top: topPx, insp: inspPx, inspH: inspStackPx,
+      rawTop: topH, rawInsp: inspW, rawInspH: inspStackH,
+      pointerId: e.pointerId, el,
+      moved: false, appliedOnce: false, pending: null,
+    }
+    try { el.classList.add('is-drag') } catch (err) { /* noop */ }
+    lockSplitBody(axis)
     try {
-      if (e.currentTarget && e.currentTarget.setPointerCapture) e.currentTarget.setPointerCapture(e.pointerId)
+      if (el && el.setPointerCapture) el.setPointerCapture(e.pointerId)
     } catch (err) {
       /* noop */
     }
@@ -5399,38 +5584,81 @@ function EditorPage({ ctx }) {
   function onSplitMove(e) {
     const g = splitRef.current
     if (!g) return
+    if (g.pointerId !== undefined && e.pointerId !== undefined && e.pointerId !== g.pointerId) return
     const dx = e.clientX - g.x
     const dy = e.clientY - g.y
     if (!g.moved && Math.abs(dx) + Math.abs(dy) < 2) return
-    g.moved = true
-    if (g.axis === 'i') setInspStackH(clampSplit(g.inspH + dy, INSP_STACK_MIN, Math.max(INSP_STACK_MIN, workSize.h - MIN_TIMELINE - 120)))
-    else applySplit(g.axis, g.top + dy, g.insp + dx)
-  }
-
-  function onSplitUp() {
-    splitRef.current = null
-  }
-
-  function applySplit(axis, nextTop, nextInsp) {
-    if (axis === 'h') {
-      setTopH(clampSplit(nextTop, MIN_TOP, Math.max(MIN_TOP, workSize.h - MIN_TIMELINE - 8)))
+    if (!g.moved) g.moved = true
+    // 仕切りは右/下にあるため、ポインタ移動量と逆符号でサイズを変える（境界がポインタに追従する）
+    if (g.axis === 'i') g.pending = { top: 0, insp: 0, inspH: g.inspH - dy }
+    else g.pending = { top: g.top + dy, insp: g.insp - dx, inspH: 0 }
+    if (!g.appliedOnce) {
+      g.appliedOnce = true
+      flushSplitPending()
+      return
+    }
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      if (!splitRafRef.current) {
+        splitRafRef.current = window.requestAnimationFrame(() => {
+          splitRafRef.current = 0
+          flushSplitPending()
+        })
+      }
     } else {
-      setInspW(clampSplit(nextInsp, INSP_MIN, Math.max(INSP_MIN, Math.min(INSP_MAX, workSize.w - 520))))
+      flushSplitPending()
     }
   }
 
-  /** 境界の矢印キー操作・ダブルクリックで既定値へ戻す。 */
+  function onSplitUp(e) {
+    const g = splitRef.current
+    if (!g) return
+    if (g.pointerId !== undefined && e && e.pointerId !== undefined && e.pointerId !== g.pointerId) return
+    if (e && e.type === 'pointercancel') {
+      cancelSplitDrag(true)
+      return
+    }
+    stopSplitRaf()
+    flushSplitPending()
+    cleanupSplitDrag(g.axis, g.el, g.pointerId !== undefined ? g.pointerId : (e && e.pointerId), true)
+    saveSplitPrefs()
+  }
+
+  function onSplitLostCapture(e) {
+    const g = splitRef.current
+    if (!g) return
+    if (g.pointerId !== undefined && e && e.pointerId !== undefined && e.pointerId !== g.pointerId) return
+    cancelSplitDrag(true)
+  }
+
   function onSplitKey(axis, delta) {
-    if (axis === 'h') setTopH(clampSplit(topPx + delta, MIN_TOP, Math.max(MIN_TOP, workSize.h - MIN_TIMELINE - 8)))
-    else if (axis === 'i')
-      setInspStackH(clampSplit(inspStackPx + delta, INSP_STACK_MIN, Math.max(INSP_STACK_MIN, workSize.h - MIN_TIMELINE - 120)))
-    else setInspW(clampSplit(inspPx + delta, INSP_MIN, Math.max(INSP_MIN, Math.min(INSP_MAX, workSize.w - 520))))
+    if (splitRef.current) return
+    if (axis === 'h') {
+      const next = clampSplit(topPx + delta, MIN_TOP, Math.max(MIN_TOP, workSize.h - MIN_TIMELINE - 8))
+      setTopH(next)
+      saveSplitPrefs({ topH: next })
+    } else if (axis === 'i') {
+      // 上/下矢印は仕切りの移動方向。下のインスペクタは逆サイズで境界が動く
+      const next = clampSplit(inspStackPx - delta, INSP_STACK_MIN, maxInspStackPx)
+      setInspStackH(next)
+      saveSplitPrefs({ inspStackH: next })
+    } else {
+      const next = clampSplit(inspPx - delta, INSP_MIN, maxInspPx)
+      setInspW(next)
+      saveSplitPrefs({ inspW: next })
+    }
   }
 
   function onSplitReset(axis) {
-    if (axis === 'h') setTopH(null)
-    else if (axis === 'i') setInspStackH(null)
-    else setInspW(null)
+    if (axis === 'h') {
+      setTopH(null)
+      saveSplitPrefs({ topH: null })
+    } else if (axis === 'i') {
+      setInspStackH(null)
+      saveSplitPrefs({ inspStackH: null })
+    } else {
+      setInspW(null)
+      saveSplitPrefs({ inspW: null })
+    }
   }
 
   /* ---------- ズーム ---------- */
@@ -6632,7 +6860,7 @@ function EditorPage({ ctx }) {
 
   return jsxs('div', {
     ref: rootRef,
-    className: 'ce-root' + (ultra ? ' is-ultra' : ''),
+    className: 'ce-root' + (ultra ? ' is-ultra' : '') + (rootSize.w > 0 ? '' : ' is-unmeasured'),
     onPointerDownCapture: () => {
       activePageId = instanceId
     },
@@ -6655,7 +6883,7 @@ function EditorPage({ ctx }) {
               'div',
               {
                 className: 'ce-top' + (narrow ? ' is-narrow' : ''),
-                style: narrow ? undefined : { height: topPx + 'px' },
+                style: narrow ? { height: narrowTopPx + 'px' } : { height: topPx + 'px' },
                 children: [
                   jsxs(
                     'div',
@@ -6798,6 +7026,7 @@ function EditorPage({ ctx }) {
                           onPointerMove: onSplitMove,
                           onPointerUp: onSplitUp,
                           onPointerCancel: onSplitUp,
+                          onLostPointerCapture: onSplitLostCapture,
                           onKeyDown: (e) => {
                             const axis = narrow ? 'i' : 'v'
                             const minus = narrow ? 'ArrowUp' : 'ArrowLeft'
@@ -6930,6 +7159,7 @@ function EditorPage({ ctx }) {
                     onPointerMove: onSplitMove,
                     onPointerUp: onSplitUp,
                     onPointerCancel: onSplitUp,
+                    onLostPointerCapture: onSplitLostCapture,
                     onKeyDown: (e) => {
                       if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
                         e.preventDefault()

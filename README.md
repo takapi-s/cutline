@@ -324,7 +324,7 @@ route ページ（`/cutline`）とペインは **同時にマウントされう�
 
 ### 実ブラウザでの UI 回帰検証
 
-`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、108 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
+`node tests/helpers/ui_browser_probe.mjs`（Playwright Chromium + esbuild、135 checks。動画再生に同期した行音声の再生/pause もダミー WAV で確認。Playwright は `CE_PLAYWRIGHT_PNPM_DIR` または `~/Projects/*/node_modules/.pnpm` にもフォールバック）が、実際の `desktop/plugin.js` とホスト
 `DialogContent` 相当の shell/body 構造・半透明 `--ui-bg-*` を再現した環境で、計算後の CSS 値とレイアウトを検証する
 （`pytest tests/test_plugin_desktop.py::test_ui_browser_probe` から実行）。確認項目: 新規台本モーダルのカード不透明
 （背景 alpha=1）・濃いスクリム（alpha>=0.4）・コントラスト・入力欄高さ・Esc・フォーカス、Dialog の 2 カラム
@@ -518,6 +518,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 - ヘッダー: ラベル付きの **台本** プルダウン・**元動画** 専用フィールド・折りたたみ **作業先**、「編集対象を開く」、保存状態バッジ
   （未保存 → 保存中… → 保存済み → 保存失敗）、「再レンダーが必要」バッジ（台本が render.mp4 より新しい）、保存、mix-only、再レンダー
 - プレビュー: 動画＋字幕オーバーレイ（ドラッグで pos 変更）、下に再生/停止・現在時刻・「この行の音声」・「再生に追従」
+  - **仕切り（`.ce-vsplit` / `.ce-hsplit`）の操作**: 8px のドラッグバー。ドラッグは pointer capture・rAF 間引き（最初の移動は即時、以降は1フレーム1回、pointerup で最後の位置を確定）で、境界がポインタに追従する向き（右ペインは右へドラッグすると幅が減り、narrow の上下も同様に境界が動く方向）。ドラッグ中は `body.style.userSelect='none'`・`body.ce-split-dragging`・`.ce-vsplit/.ce-hsplit.is-drag`（cursor:grabbing）、Esc / pointercancel / capture lost で元の幅・高さへ戻して後始末（capture 解放・body 復元）。`←→`（wide）/`↑↓`（narrow）で 16px ずつ境界移動、ダブルクリックで既定値に戻す。幅（wide: 300〜480、さらに `workSize.w - 520` で clamp、narrow/ultra の高さはプレビュー min-height 130px とタイムライン min-height 180px を残す範囲で clamp）は `ctx.storage` の `splitLayout` に保存し、再マウント時に workSize 基準で clamp して復元する。高さ < 520px ではインスペクタと仕切りを畳む（`collapseInsp`）。`useElementSize` は ref 先の要素が差し替わっても ResizeObserver を張り直し、要素計測は `useLayoutEffect` で初期フラッシュを防ぐ。
   - **行一覧のタイムスタンプ**: 各行の `.ce-lat` は `<button type="button" title="この時刻へ移動" aria-label="行N の時刻へ移動">`。クリック/Enter/Space でその行を選択＋動画を `at` へシーク（再生状態は変えない）。行全体クリックは従来どおり選択のみ。
   - **タイムラインの再生ヘッド**: `.ce-playhead` は `pointer-events:auto`・`cursor:ew-resize`・左右 ±6px の透明ヒット領域（`::after`）を持ち、pointerdown で再生中なら一時停止してドラッグ開始（pointer capture）、pointermove で content 左端基準・`seekSeconds` 換算・0〜動画長 clamp のスクラブ、pointerup/cancel で終了（`.is-drag` で grabbing）。動かさずクリックだけでもその位置へシーク。playhead の pointerdown は `stopPropagation` し背景クリックシークやクリップドラッグへ干渉しない（既存の背景クリックシーク・クリップドラッグは維持）。Esc 中はキャンセル。
   - **ライブ・プレビュー・ミックス（`meta.audio` 即時反映）**: 初回 `play()` のユーザー操作内で `AudioContext` を生成/resume し、`<video>`（ゲーム音）・同期行音声・ライブ BGM の各 `HTMLAudioElement` を **1回だけ** `createMediaElementSource` → 専用 GainNode → destination へ接続する。ゲーム Gain = `game_volume`（0〜2）、ナレーション Gain = `10^(voice_db/20)`（-24〜12dB）、BGM Gain = `bgm.volume`（0〜2）。ダッキングは `ducking=true` かつ行音声が再生中（有効な行がある）ときゲーム Gain に係数 `0.25`（≈-12dB）を掛け、開始は `setTargetAtTime` の時定数 0.03s（attack）、行音声停止/一時停止/区間外シークで 0.35s（release）で戻す（レンダーの sidechaincompress の近似）。スライダー/トグル/BGM 選択の変更は React effect から GainNode/要素へ即時反映され、再生し直しは不要。`AudioContext` が無い環境や、絶対URLの `media_base` がページと別オリジンの場合は `HTMLAudioElement.volume` フォールバック（動画音量 = 実効ゲーム Gain を 0〜1 に clamp、行音声 = voice Gain clamp、BGM = bgm.volume clamp、ダッキングは音量乗算で近似）。Web Audio 使用時は `video.volume` を 1.0 のままにして二重減衰を避ける。
