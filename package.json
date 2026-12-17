@@ -7,14 +7,21 @@
   "license": "MIT",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "gen:api": "node scripts/gen-api.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
     "jsdom": "29.1.1",
+    "openapi-typescript": "7.13.0",
     "playwright": "1.65.0",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "typescript": "6.0.3"
+  },
+  "overrides": {
+    "openapi-typescript": {
+      "typescript": "$typescript"
+    }
   }
 }

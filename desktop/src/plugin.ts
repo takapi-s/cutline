@@ -50,6 +50,17 @@ import {
 } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
+import type { components } from './api-types'
+
+/* OpenAPI 生成型（api/openapi.json → desktop/src/api-types.ts、npm run gen:api で生成）。
+ * FastAPI の Pydantic リクエスト/レスポンスモデルが存在する箇所だけを安全に参照し、
+ * レスポンスが dict 戻り値で OpenAPI 上 object になっている箇所は既存の契約型を使う。 */
+type ApiSchemas = components['schemas']
+export type ApiSavePayload = ApiSchemas['SavePayload']
+export type ApiNewScriptPayload = ApiSchemas['NewScriptPayload']
+export type ApiRenderPayload = ApiSchemas['RenderPayload']
+export type ApiEditLinesPayload = ApiSchemas['EditLinesPayload']
+export type ApiReplaceBlockPayload = ApiSchemas['ReplaceBlockPayload']
 
 const ID = 'cutline'
 const SNAP = 0.05
@@ -1003,7 +1014,7 @@ function linePos(line, video, meta) {
 
 /** /api/save に送る本文（エディタサーバーと同じ形）。
  *  base_revision で楽観ロックし、by に変更者（UI は 'human'）を載せる。id/locked も送る。 */
-function buildPayload(doc: CutlineDoc, opts?: { baseRevision?: number | null; by?: string }): Record<string, unknown> {
+function buildPayload(doc: CutlineDoc, opts?: { baseRevision?: number | null; by?: string }): ApiSavePayload {
   const o = opts || {}
   return {
     schema: doc.schema === undefined ? 1 : doc.schema,
@@ -4447,7 +4458,7 @@ function EditorPage({ ctx }) {
     ctx
       .rest('/new_script', {
         method: 'POST',
-        body: { name, source_video: keepVideo, project_dir: projectDir },
+        body: { name, source_video: keepVideo, project_dir: projectDir } satisfies ApiNewScriptPayload,
       })
       .then((res) => {
         if (!res || res.ok === false) {
@@ -4794,7 +4805,7 @@ function EditorPage({ ctx }) {
   const contentW = doc ? Math.max(tlSize.w, Math.ceil(secondsToPx(spanDur, pxPerSec))) : 0
 
   /* ---------- 保存・オートセーブ（共有ストア + 1 本のタイマーで調停） ---------- */
-  const saveMut = useMutation({ mutationFn: (body) => ctx.rest('/save', { method: 'POST', body }) })
+  const saveMut = useMutation({ mutationFn: (body: ApiSavePayload) => ctx.rest('/save', { method: 'POST', body }) })
   const mountedRef = useRef(true)
   const saveImplRef = useRef(null)
 
@@ -5125,18 +5136,16 @@ function EditorPage({ ctx }) {
     setJobTail('')
     setStatusMsg('レンダー開始…')
     try {
-      const res = await ctx.rest('/render', {
-        method: 'POST',
-        body: {
-          script_path: d.script_path,
-          project_dir: d.project_dir,
-          source_video: d.video.path,
-          start: 0,
-          length: null,
-          out_name: 'render.mp4',
-          mix_only: mixOnly,
-        },
-      })
+      const renderBody: ApiRenderPayload = {
+        script_path: d.script_path,
+        project_dir: d.project_dir,
+        source_video: d.video.path,
+        start: 0,
+        length: null,
+        out_name: 'render.mp4',
+        mix_only: mixOnly,
+      }
+      const res = await ctx.rest('/render', { method: 'POST', body: renderBody })
       setJobOut(res.out || '')
       setJobId(res.job_id)
     } catch (e) {

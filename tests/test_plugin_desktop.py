@@ -91,9 +91,13 @@ def test_only_sdk_react_imports():
     assert set(specs) == ALLOWED_IMPORTS
     assert "import(" not in built
     assert "require(" not in built
-    # TS ソース側も同じ 3 モジュールのみ
+    # TS ソース側の実行時 import も同じ 3 モジュールのみ（M9: `import type ... from './api-types'` は
+    # 型のみで esbuild が消すため、ローカル生成型への type-only import だけ許可する）
     src = _src()
-    src_specs = re.findall(r"""from\s+['"]([^'"]+)['"]""", src)
+    type_specs = re.findall(r"""(?m)^\s*import\s+type\s+[^;\n]*?from\s+['"]([^'"]+)['"]""", src)
+    assert type_specs and set(type_specs) <= {"./api-types"}, type_specs
+    src_runtime = re.sub(r"""(?m)^\s*import\s+type\s+[^;\n]*?from\s+['"][^'"]+['"]\s*;?\s*$""", "", src)
+    src_specs = re.findall(r"""from\s+['"]([^'"]+)['"]""", src_runtime)
     assert src_specs and set(src_specs) == ALLOWED_IMPORTS, src_specs
     assert "import(" not in src
     assert "require(" not in src

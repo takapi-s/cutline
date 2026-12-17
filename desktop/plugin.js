@@ -4614,18 +4614,16 @@ function EditorPage({ ctx }) {
     setJobTail("");
     setStatusMsg("レンダー開始…");
     try {
-      const res = await ctx.rest("/render", {
-        method: "POST",
-        body: {
-          script_path: d.script_path,
-          project_dir: d.project_dir,
-          source_video: d.video.path,
-          start: 0,
-          length: null,
-          out_name: "render.mp4",
-          mix_only: mixOnly
-        }
-      });
+      const renderBody = {
+        script_path: d.script_path,
+        project_dir: d.project_dir,
+        source_video: d.video.path,
+        start: 0,
+        length: null,
+        out_name: "render.mp4",
+        mix_only: mixOnly
+      };
+      const res = await ctx.rest("/render", { method: "POST", body: renderBody });
       setJobOut(res.out || "");
       setJobId(res.job_id);
     } catch (e) {

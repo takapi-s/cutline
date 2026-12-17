@@ -183,7 +183,7 @@ def test_history_jsonl_append_and_read(tmp_path):
 
 
 def _fastapi_python() -> str | None:
-    candidates = [ROOT / "editor-venv" / "bin" / "python", Path(sys.executable), Path(shutil.which("python3") or "")]
+    candidates = [ROOT / "editor-venv" / "bin" / "python", Path(sys.executable), Path(shutil.which("python3") or ""), Path("/usr/bin/python3"), Path("/usr/local/bin/python3")]
     seen: set[str] = set()
     for cand in candidates:
         if not cand or str(cand) in seen or not Path(cand).exists():

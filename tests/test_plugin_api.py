@@ -97,7 +97,7 @@ def test_tools_module_exposes_a_handler_per_tool():
 
 def _fastapi_python() -> str | None:
     """fastapi と httpx が import できる interpreter を探す（.venv は pydantic 不整合で不可）。"""
-    candidates = [ROOT / "editor-venv" / "bin" / "python", sys.executable, shutil.which("python3")]
+    candidates = [ROOT / "editor-venv" / "bin" / "python", sys.executable, shutil.which("python3"), "/usr/bin/python3", "/usr/local/bin/python3"]
     seen = set()
     for cand in candidates:
         if not cand or str(cand) in seen:
