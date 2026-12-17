@@ -83,6 +83,17 @@ node tests/helpers/ui_browser_probe.mjs
 - `desktop/src/plugin.ts` を変更したら必ず `npm run typecheck && npm run build` を実行して `desktop/plugin.js` も更新する。`tests/test_build_freshness.py` が再ビルド結果とコミット済み生成物の一致を検査する（node や `node_modules` が無い環境では理由を明示して skip。CI では `npm ci` 後に実行）。
 - `ui_browser_probe.mjs` / `plugin_render_probe.mjs` は `npm ci` 後のローカル `node_modules` を優先利用し、従来の `CE_PNPM_DIR` / `CE_HERMES_AGENT_DIR`（hermes-agent の pnpm ストア）経路にもフォールバックする。Chromium が未取得なら `npx playwright install chromium`（ユーザー領域のみ）を実行する。
 
+### クリーンインストール E2E
+
+一時ディレクトリを HOME / `CUTLINE_DATA_DIR` にし、個人の `~/.hermes/cutline`・systemd・8770 を使わずに、public プラグインを一時 profile へ配置して一連の操作を検証する（空きポートを動的確保、ローカルモック TTS と `ffmpeg` のダミー動画のみ、ネットワーク・GPU 不要）。
+
+```bash
+bash tests/e2e/clean_install.sh                  # public リポジトリ内では自身を既定解決
+bash tests/e2e/clean_install.sh ../cutline       # private から public を引数指定（private で引数なしなら隣接 ../cutline を優先）
+```
+
+`dashboard/plugin_api.py` の `ensure_editor()` で自動起動 → `GET /api/health` → `POST /api/tts/providers`（ローカルモック）→ `POST /api/new_script` → `POST /api/add_lines` → `POST /api/save`（自動 synth）→ `POST /api/render`（`length=1.0`）→ ジョブ完了待ち → `ffprobe` で映像＋音声を確認 → `/api/project`・`/api/line_audio` が 200 系（403 なし）を確認する。終了時に起動した一時 editor を停止し、一時ディレクトリを trap で片付ける（デバッグ時のみ `CUTLINE_E2E_KEEP=1`）。
+
 ### CI（GitHub Actions）
 
 `.github/workflows/ci.yml` で public リポジトリの push / pull_request / workflow_dispatch に対して次を実行する（private にも同内容を置き、`scripts/sync_cutline_public.py` が `.github/` ごと同期する）。
