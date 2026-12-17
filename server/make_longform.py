@@ -22,6 +22,7 @@ import wave
 from pathlib import Path
 
 import audio_settings
+import cutline_collab as collab
 import subtitle_style
 import tts as tts_registry
 from line_audio_cache import line_cache_key, line_tts_cfg, line_wav_name, prune_stale_line_audio
@@ -275,6 +276,10 @@ def main() -> int:
     args = ap.parse_args()
 
     spec = json.loads(args.script_path.read_text(encoding="utf-8"))
+    try:
+        collab.validate_script_schema(spec)
+    except collab.UnsupportedSchemaError as exc:
+        raise SystemExit(str(exc))
     meta = spec.get("meta", {})
     lines = spec["lines"]
     speaker = args.speaker or meta.get("voice") or "Ono_Anna"

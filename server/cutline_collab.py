@@ -31,6 +31,37 @@ from typing import Any
 
 _ID_RE = re.compile(r"^L(\d+)$")
 _TRACKED = ("at", "text", "pos", "size", "color", "locked")
+SCHEMA_VERSION = 1
+
+
+class UnsupportedSchemaError(ValueError):
+    """未知の台本 schema バージョン（対応しているのは SCHEMA_VERSION のみ）。"""
+
+    def __init__(self, schema: Any):
+        self.schema = schema
+        super().__init__(
+            f"未対応の台本 schema です: schema={schema}（対応している schema は {SCHEMA_VERSION} です）"
+        )
+
+
+def validate_schema_value(value: Any) -> int:
+    """schema 値を検証する。未指定（None）は旧台本として 1 を返す。未知の値は UnsupportedSchemaError。"""
+    if value is None:
+        return SCHEMA_VERSION
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise UnsupportedSchemaError(value)
+    if isinstance(value, float) and not value.is_integer():
+        raise UnsupportedSchemaError(value)
+    iv = int(value)
+    if iv != SCHEMA_VERSION:
+        raise UnsupportedSchemaError(iv if iv > 0 else value)
+    return SCHEMA_VERSION
+
+
+def validate_script_schema(script: dict | None) -> int:
+    """台本 dict の top-level schema を検証する（欠落・None は 1 として後方互換）。"""
+    raw = script.get("schema") if isinstance(script, dict) else None
+    return validate_schema_value(raw)
 
 
 class RevisionConflict(Exception):
@@ -94,15 +125,25 @@ def ensure_ids(lines: list[dict]) -> list[dict]:
 
 
 def normalize_script(script: dict | None) -> dict:
-    """旧台本も読める形に正規化したコピーを返す（保存はしない）。"""
+    """旧台本も読める形に正規化したコピーを返す（保存はしない）。
+
+    schema 欠落は 1 として扱い、正規形には必ず top-level ``schema: 1`` を含める。
+    未知の schema（> 1 や非整数）は UnsupportedSchemaError を送出する。
+    """
     raw = script if isinstance(script, dict) else {}
+    schema = validate_script_schema(raw)
     lines = ensure_ids(raw.get("lines") or [])
     for line in lines:
         line["locked"] = bool(line.get("locked", False))
         origin = line.get("origin")
         if origin is not None and not isinstance(origin, dict):
             line.pop("origin", None)
-    return {"meta": raw.get("meta") if isinstance(raw.get("meta"), dict) else {}, "revision": revision_of(raw), "lines": lines}
+    return {
+        "schema": schema,
+        "meta": raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
+        "revision": revision_of(raw),
+        "lines": lines,
+    }
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -340,6 +381,8 @@ def apply_save(
     戻り値 ``(new_script, history_entry | None)``。変更が無ければ revision は変えず entry は None。
     例外: ``RevisionConflict``（409）/ ``LockedError``（409）。
     """
+    if isinstance(payload, dict) and "schema" in payload:
+        validate_schema_value(payload.get("schema"))
     cur = normalize_script(current_script)
     cur_rev = cur["revision"]
     if base_revision is not None and int(base_revision) != cur_rev:
@@ -363,7 +406,7 @@ def apply_save(
     meta = payload.get("meta")
     new_meta = meta if isinstance(meta, dict) else cur["meta"]
     if not changes:
-        return {"meta": new_meta, "revision": cur_rev, "lines": new_lines}, None
+        return {"schema": SCHEMA_VERSION, "meta": new_meta, "revision": cur_rev, "lines": new_lines}, None
 
     new_rev = cur_rev + 1
     stamp = ts if ts is not None else time.time()
@@ -381,7 +424,7 @@ def apply_save(
         if line.get("origin") is None:
             line.pop("origin", None)
 
-    new_script = {"meta": new_meta, "revision": new_rev, "lines": new_lines}
+    new_script = {"schema": SCHEMA_VERSION, "meta": new_meta, "revision": new_rev, "lines": new_lines}
     entry = {
         "revision": new_rev,
         "base_revision": cur_rev,

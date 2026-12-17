@@ -588,6 +588,7 @@ export interface CutlineMeta {
 
 /** 共有ドキュメント（desktop UI とエディタ API の間で受け渡す正本）。 */
 export interface CutlineDoc {
+  schema?: number
   meta: CutlineMeta
   lines: CutlineLine[]
   video?: CutlineVideo
@@ -1005,6 +1006,7 @@ function linePos(line, video, meta) {
 function buildPayload(doc: CutlineDoc, opts?: { baseRevision?: number | null; by?: string }): Record<string, unknown> {
   const o = opts || {}
   return {
+    schema: doc.schema === undefined ? 1 : doc.schema,
     script_path: doc.script_path,
     project_dir: doc.project_dir,
     source_video: doc.video.path,
@@ -1031,6 +1033,7 @@ function buildPayload(doc: CutlineDoc, opts?: { baseRevision?: number | null; by
 /** /api/project の応答を共有ドキュメントに変換する（既存の台本読込と同じ形）。 */
 function docFromProject(
   d: {
+    schema?: number
     script?: { meta?: CutlineMeta | null; lines?: CutlineLine[] | null } | null
     peaks?: number[][] | null
     video?: CutlineVideo
@@ -1043,6 +1046,7 @@ function docFromProject(
   meta.audio = normalizeAudio(meta.audio)
   const lines = ((d && d.script && d.script.lines) || []).map((l) => ({ ...l }))
   return {
+    schema: d && d.schema !== undefined ? d.schema : 1,
     meta,
     lines,
     peaks: (d && d.peaks) || [],

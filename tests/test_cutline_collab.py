@@ -65,6 +65,42 @@ def test_legacy_script_without_revision_or_ids_reads_as_rev0_with_stable_ids():
     assert [l["id"] for l in swapped["lines"]] == ["L0002", "L0001"]
 
 
+def test_script_schema_defaults_to_1_and_is_emitted_on_normalize_and_save():
+    # schema なし旧台本は 1 として読める
+    legacy = {"meta": {"voice": "Ono_Anna"}, "lines": [{"at": 1, "text": "a"}]}
+    norm = C.normalize_script(legacy)
+    assert norm["schema"] == 1
+    assert legacy.get("schema") is None, "normalize_script は元 dict を変更しない"
+    # 既存 schema:1 もそのまま
+    assert C.normalize_script({"schema": 1, "meta": {}, "lines": []})["schema"] == 1
+    # 保存（変更あり・変更なし）の戻り値に schema:1 が付く
+    cur = _script([{"id": "L0001", "at": 1, "text": "a"}], rev=2)
+    changed, entry = C.apply_save(cur, {"meta": cur["meta"], "lines": [{"id": "L0001", "at": 1, "text": "b"}]},
+                                  by="human", base_revision=2)
+    assert changed["schema"] == 1 and entry is not None
+    noop, no_entry = C.apply_save(cur, {"meta": cur["meta"], "lines": cur["lines"]}, by="human", base_revision=2)
+    assert noop["schema"] == 1 and no_entry is None
+    # payload 自体の schema も検証する
+    with pytest.raises(C.UnsupportedSchemaError) as ei:
+        C.apply_save(cur, {"schema": 99, "meta": cur["meta"], "lines": cur["lines"]}, by="human", base_revision=2)
+    assert "99" in str(ei.value) and ei.value.schema == 99
+
+
+def test_unknown_schema_is_rejected_on_normalize_and_save():
+    legacy_ok = C.normalize_script({"meta": {}, "lines": []})
+    assert legacy_ok["schema"] == 1
+    with pytest.raises(C.UnsupportedSchemaError) as ei:
+        C.normalize_script({"schema": 99, "meta": {}, "lines": []})
+    assert "99" in str(ei.value) and ei.value.schema == 99
+    with pytest.raises(C.UnsupportedSchemaError) as ei2:
+        C.apply_save({"schema": 99, "meta": {}, "lines": []}, {"meta": {}, "lines": []})
+    assert "99" in str(ei2.value)
+    for bad in (2, 99, "99", 1.5, True):
+        with pytest.raises(C.UnsupportedSchemaError) as ei3:
+            C.validate_schema_value(bad)
+        assert str(bad) in str(ei3.value) or "schema=" in str(ei3.value)
+
+
 # ---- 楽観ロック ----
 
 

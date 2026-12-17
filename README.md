@@ -52,6 +52,10 @@ hermes plugins install <owner>/cutline --enable   # 例: example-owner/cutline�
 > 右パネルへの自動表示・⌘K・ステータスバー・ペインの✕/再表示は動くが、`+` メニューには Cutline 行が出ない
 > （右パネルは初回から Cutline タブで埋まっているため実用上は困らない）。
 
+## データ形式（台本 JSON / tts.json / プロジェクト）
+
+台本 JSON は top-level `"schema": 1` を持ち、`schema` の無い旧台本は 1 として後方互換で読み込み、保存時（`/api/save`・`/api/add_lines`・`/api/replace_block`・`/api/new_script`）に `schema: 1` を付与する。未知の `schema > 1` は読み込み・保存の全経路で HTTP 422（`error: "unsupported_schema"`、メッセージに schema 値）として拒否する。台本・`tts.json`・プロジェクトディレクトリ（`lines/NNN-<hash>.wav`, `voice.wav`, `voice.meta.json`, `render.mp4`, `commentary.ass/srt`, `render-*.log`）の詳細は [`docs/FORMATS.md`](docs/FORMATS.md) を参照。
+
 ## 開発・テスト（Python は uv / フロントエンドは TypeScript + esbuild）
 
 ### Python 依存管理（uv）
@@ -233,7 +237,7 @@ CUTLINE_MEDIA_BASE=http://editor-host:8770
 
 ### 公開リポジトリへの同期（private 開発者向け）
 
-private の `scripts/sync_cutline_public.py` が `dashboard/` `desktop/`（`desktop/src/**` 含む） `.github/` `server/` `skills/`、トップファイル（`plugin.yaml`, `__init__.py`, `schemas.py`, `tools.py`, `README.md`, `LICENSE`, `pyproject.toml`, `uv.lock`, `package.json`, `package-lock.json`, `tsconfig.json`, `scripts/build.mjs`）と Cutline のテストを public リポジトリへ同期し（`node_modules/` は同期せず .gitignore）、個人文字列（ユーザー名・ホスト・個人パス・端末名など）をサニタイズする。禁止パターンは **テキストファイル**（UTF-8 として decode できるもの）を全走査して検査し、バイナリファイルは decode エラー時にスキップする。`--check` は書き込まずに差分と禁止パターンの有無だけを検証する。
+private の `scripts/sync_cutline_public.py` が `dashboard/` `desktop/`（`desktop/src/**` 含む） `.github/` `server/` `skills/`、トップファイル（`plugin.yaml`, `__init__.py`, `schemas.py`, `tools.py`, `README.md`, `LICENSE`, `pyproject.toml`, `uv.lock`, `package.json`, `package-lock.json`, `tsconfig.json`, `scripts/build.mjs`, `docs/FORMATS.md`）と Cutline のテストを public リポジトリへ同期し（`node_modules/` は同期せず .gitignore）、個人文字列（ユーザー名・ホスト・個人パス・端末名など）をサニタイズする。禁止パターンは **テキストファイル**（UTF-8 として decode できるもの）を全走査して検査し、バイナリファイルは decode エラー時にスキップする。`--check` は書き込まずに差分と禁止パターンの有無だけを検証する。
 
 ## 右パネルのペイン（`host.openWorkspace` / `surface: 'tool-panel'`）
 

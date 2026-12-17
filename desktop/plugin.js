@@ -814,6 +814,7 @@ function linePos(line, video, meta) {
 function buildPayload(doc, opts) {
   const o = opts || {};
   return {
+    schema: doc.schema === void 0 ? 1 : doc.schema,
     script_path: doc.script_path,
     project_dir: doc.project_dir,
     source_video: doc.video.path,
@@ -841,6 +842,7 @@ function docFromProject(d, sel) {
   meta.audio = normalizeAudio(meta.audio);
   const lines = (d && d.script && d.script.lines || []).map((l) => ({ ...l }));
   return {
+    schema: d && d.schema !== void 0 ? d.schema : 1,
     meta,
     lines,
     peaks: d && d.peaks || [],

@@ -84,6 +84,7 @@ r = client.get("/api/project", params=Q)
 assert r.status_code == 200, r.text
 proj = r.json()
 assert proj["revision"] == 0, proj.get("revision")
+assert proj.get("schema") == 1, proj.get("schema")
 lines = proj["script"]["lines"]
 assert [l["id"] for l in lines] == ["L0001", "L0002"], [l.get("id") for l in lines]
 assert all(l["locked"] is False for l in lines)
@@ -97,6 +98,7 @@ assert r.status_code == 200, r.text
 out = r.json()
 assert out["ok"] is True and out["revision"] == 1 and out["changed"] >= 1, out
 saved = json.loads(script_file.read_text(encoding="utf-8"))
+assert saved["schema"] == 1, saved.get("schema")
 assert saved["revision"] == 1
 assert saved["lines"][0]["id"] == "L0001"
 assert saved["lines"][0]["origin"]["by"] == "human" and saved["lines"][0]["origin"]["revision"] == 1
@@ -293,4 +295,80 @@ try:
 finally:
     appmod._load = orig_load
 
-print(json.dumps({"ok": True, "revision": 7, "history": len(client.get('/api/history', params={'script_path': Q['script_path'], 'limit': 50}).json()["entries"]), "race": race_results}))
+# ---- 10. schema: 1 の保存経路（schema 無し旧台本への save/add_lines/replace_block） ----
+unchanged_script = tmp / "scripts" / "schema-unchanged-script.json"
+unchanged_script.write_text(json.dumps({
+    "meta": {"voice": "Ono_Anna"},
+    "lines": [{"at": 1.0, "text": "same", "dur": 2.0}],
+}, ensure_ascii=False), encoding="utf-8")
+r = client.post("/api/save", json={
+    "script_path": str(unchanged_script), "project_dir": str(project_dir), "source_video": str(video_file),
+    "meta": {"voice": "Ono_Anna"}, "lines": [{"at": 1.0, "text": "same", "dur": 2.0}],
+    "base_revision": 0, "by": "human",
+})
+assert r.status_code == 200, r.text
+disk_u = json.loads(unchanged_script.read_text(encoding="utf-8"))
+assert disk_u.get("schema") == 1 and disk_u["revision"] == 0, (r.json(), disk_u)
+
+add_script = tmp / "scripts" / "schema-add-script.json"
+add_script.write_text(json.dumps({
+    "meta": {"voice": "Ono_Anna"},
+    "lines": [{"at": 1.0, "text": "base"}],
+}, ensure_ascii=False), encoding="utf-8")
+r = client.post("/api/add_lines", json={
+    "script_path": str(add_script), "project_dir": str(project_dir), "source_video": str(video_file),
+    "lines": [{"at": 2.0, "text": "added"}], "base_revision": 0,
+})
+assert r.status_code == 200, r.text
+assert json.loads(add_script.read_text(encoding="utf-8")).get("schema") == 1
+
+rep_script = tmp / "scripts" / "schema-replace-script.json"
+rep_script.write_text(json.dumps({
+    "meta": {"voice": "Ono_Anna"},
+    "lines": [{"at": 1.0, "text": "old"}, {"at": 3.0, "text": "keep"}],
+}, ensure_ascii=False), encoding="utf-8")
+r = client.post("/api/replace_block", json={
+    "script_path": str(rep_script), "project_dir": str(project_dir), "source_video": str(video_file),
+    "start": 0.0, "end": 2.0, "lines": [{"at": 1.5, "text": "new"}], "base_revision": 0,
+})
+assert r.status_code == 200, r.text
+assert json.loads(rep_script.read_text(encoding="utf-8")).get("schema") == 1
+
+# ---- 11. 未知 schema=99 は読み込み・保存の全 API 経路で 422 + schema 値を含む ----
+bad_script = tmp / "scripts" / "schema99-script.json"
+bad_script.write_text(json.dumps({"schema": 99, "meta": {"voice": "x"}, "lines": [{"at": 1.0, "text": "x"}], "revision": 1}),
+                      encoding="utf-8")
+checks_99 = [
+    ("project", client.get("/api/project", params={
+        "script_path": str(bad_script), "project_dir": str(project_dir), "source_video": str(video_file)})),
+    ("revision", client.get("/api/revision", params={"script_path": str(bad_script)})),
+    ("history", client.get("/api/history", params={"script_path": str(bad_script)})),
+    ("line_audio", client.get("/api/line_audio", params={
+        "project_dir": str(project_dir), "index": 0, "script_path": str(bad_script)})),
+    ("save", client.post("/api/save", json={
+        "script_path": str(bad_script), "project_dir": str(project_dir), "source_video": str(video_file),
+        "meta": {"voice": "x"}, "lines": [], "base_revision": 1})),
+    ("add_lines", client.post("/api/add_lines", json={
+        "script_path": str(bad_script), "project_dir": str(project_dir), "source_video": str(video_file),
+        "lines": [{"at": 2.0, "text": "x"}], "base_revision": 1})),
+    ("replace_block", client.post("/api/replace_block", json={
+        "script_path": str(bad_script), "project_dir": str(project_dir), "source_video": str(video_file),
+        "start": 0.0, "end": 2.0, "lines": [{"at": 1.5, "text": "y"}], "base_revision": 1})),
+    ("render", client.post("/api/render", json={
+        "script_path": str(bad_script), "project_dir": str(project_dir), "source_video": str(video_file)})),
+    ("projects", client.get("/api/projects")),
+]
+for name, resp in checks_99:
+    assert resp.status_code == 422, (name, resp.status_code, resp.text[:300])
+    assert "99" in resp.text and "schema" in resp.text, (name, resp.text[:300])
+# 保存 payload 自体に schema: 99 を載せても拒否（既存 schema1 台本に対して）
+r_payload99 = client.post("/api/save", json={
+    "schema": 99, "script_path": Q["script_path"], "project_dir": Q["project_dir"], "source_video": Q["source_video"],
+    "meta": {"voice": "Ono_Anna"}, "lines": [], "base_revision": 7, "by": "human",
+})
+assert r_payload99.status_code == 422 and "99" in r_payload99.text, r_payload99.text[:300]
+r_new99 = client.post("/api/new_script", json={"name": "schema99-new", "source_video": str(video_file), "schema": 99})
+assert r_new99.status_code == 422 and "99" in r_new99.text and not (tmp / "scripts" / "schema99-new-script.json").exists(), r_new99.text[:300]
+
+print(json.dumps({"ok": True, "revision": 7, "schema": 1, "schema_errors": len(checks_99) + 2,
+                  "history": len(client.get('/api/history', params={'script_path': Q['script_path'], 'limit': 50}).json()["entries"]), "race": race_results}))

@@ -271,6 +271,7 @@ const payload = T.buildPayload(
   { baseRevision: 3, by: 'human' }
 )
 assert.deepEqual(payload, {
+  schema: 1,
   script_path: '/s.json',
   project_dir: '/p',
   source_video: '/v.mp4',
@@ -285,6 +286,7 @@ assert.deepEqual(payload, {
 // baseRevision を渡さない場合は base_revision: null（旧クライアント相当）
 assert.equal(T.buildPayload({ script_path: '/s.json', project_dir: '/p', video: { path: '/v.mp4' }, meta: {}, lines: [] }).base_revision, null)
 assert.equal(T.buildPayload({ script_path: '/s.json', project_dir: '/p', video: { path: '/v.mp4' }, meta: {}, lines: [] }).by, 'human')
+assert.equal(T.buildPayload({ schema: 1, script_path: '/s.json', project_dir: '/p', video: { path: '/v.mp4' }, meta: {}, lines: [] }).schema, 1)
 
 // ---- 409（revision_conflict / locked）のエラー判定
 assert.equal(T.conflictOfError(new Error('boom')), null)

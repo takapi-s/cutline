@@ -28,9 +28,9 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # server/ 同梱モジュール（audio_settings / subtitle_style / make_longform / mcp_server）を読む
 ROOT = Path(__file__).resolve().parent
@@ -150,6 +150,21 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title="Commentary Editor", lifespan=_lifespan)
 
 
+@app.exception_handler(collab.UnsupportedSchemaError)
+async def _unsupported_schema_handler(_request: Request, exc: collab.UnsupportedSchemaError) -> JSONResponse:
+    """未知の台本 schema を読み込み・保存の全経路で一貫した 422 で拒否する。"""
+    return JSONResponse(
+        status_code=422,
+        content={
+            "ok": False,
+            "error": "unsupported_schema",
+            "message": str(exc),
+            "schema": exc.schema,
+            "supported_schema": collab.SCHEMA_VERSION,
+        },
+    )
+
+
 def _safe(path: str, roots: list[Path]) -> Path:
     p = Path(path).resolve()
     for r in roots:
@@ -171,7 +186,9 @@ def _line_durations(project: Path, script: dict) -> list[float]:
 
 
 def _load(script_path: Path) -> dict:
-    return json.loads(script_path.read_text(encoding="utf-8"))
+    data = json.loads(script_path.read_text(encoding="utf-8"))
+    collab.validate_script_schema(data)
+    return data
 
 
 class SavePayload(BaseModel):
@@ -182,8 +199,10 @@ class SavePayload(BaseModel):
     lines: list[dict]
     # 楽観ロック用: この保存が前提にした revision（無ければチェックしない = 旧クライアント互換）
     base_revision: int | None = None
-    # 変更者: "human"（既定）/ "tool:cutline_update_line" / "model:..."。履歴と origin に記録する
+    # 変更者: "human"（既定）/ "tool:cutline_update_line" / "model:...". 履歴と origin に記録する
     by: str | None = None
+    # 台本スキーマ（省略時は 1。クライアントが明示した未知 schema は 422 で拒否）
+    script_schema: object | None = Field(default=None, alias="schema")
 
 
 class SynthPayload(BaseModel):
@@ -199,6 +218,7 @@ class NewScriptPayload(BaseModel):
     source_video: str | None = None
     project_dir: str | None = None
     meta: dict | None = None
+    script_schema: object | None = Field(default=None, alias="schema")
 
 
 class EditLinesPayload(BaseModel):
@@ -209,6 +229,7 @@ class EditLinesPayload(BaseModel):
     lines: list[dict]
     base_revision: int | None = None
     by: str | None = None
+    script_schema: object | None = Field(default=None, alias="schema")
 
 
 class ReplaceBlockPayload(EditLinesPayload):
@@ -251,6 +272,7 @@ def projects() -> dict:
                 # 台本 JSON の meta に保存された元動画・作業ディレクトリ（FR-P1 のプロジェクト紐付け）
                 try:
                     raw = json.loads(p.read_text(encoding="utf-8"))
+                    collab.validate_script_schema(raw)
                     meta = raw.get("meta") if isinstance(raw, dict) else None
                     if isinstance(meta, dict):
                         sv, pd = meta.get("source_video"), meta.get("project_dir")
@@ -258,6 +280,8 @@ def projects() -> dict:
                             entry["source_video"] = sv
                         if isinstance(pd, str) and pd:
                             entry["project_dir"] = pd
+                except collab.UnsupportedSchemaError:
+                    raise
                 except (OSError, ValueError):
                     pass  # 読めない JSON はメタ無しで一覧には残す
                 scripts.append(entry)
@@ -283,12 +307,15 @@ def _find_script_for_project(pd: Path) -> Path | None:
             seen.add(rp)
             try:
                 raw = json.loads(p.read_text(encoding="utf-8"))
+                collab.validate_script_schema(raw)
                 meta = raw.get("meta") if isinstance(raw, dict) else None
                 mpd = meta.get("project_dir") if isinstance(meta, dict) else None
                 if isinstance(mpd, str) and mpd and str(Path(mpd).resolve()) == target:
                     st = p.stat()
                     if best is None or st.st_mtime_ns > best[0]:
                         best = (st.st_mtime_ns, p)
+            except collab.UnsupportedSchemaError:
+                raise
             except (OSError, ValueError):
                 continue
     return best[1] if best else None
@@ -328,6 +355,7 @@ def project(script_path: str = Query(...), project_dir: str = Query(...),
     for i, line in enumerate(script["lines"]):
         lines.append({**line, "dur": round(durations[i], 3), "audio_state": states[i]})
     return {
+        "schema": script.get("schema", collab.SCHEMA_VERSION),
         "script": {"meta": script.get("meta", {}), "lines": lines},
         "revision": script["revision"],
         "durations": [round(d, 3) for d in durations],
@@ -350,6 +378,7 @@ def revision(script_path: str = Query(...)) -> dict:
     st = sp.stat()
     return {
         "script_path": str(sp),
+        "schema": collab.validate_script_schema(script),
         "revision": collab.revision_of(script),
         "lines": len(script.get("lines") or []),
         "mtime": st.st_mtime,
@@ -620,15 +649,23 @@ def _commit_script(
                 },
             )
         if entry is None:
-            # 行の変更なし（revision は増やさない）。meta（source_video / project_dir / audio 等）だけ
-            # 変わっていれば、その差分は書き込む（チャット履歴・revision には載せない）
+            # 行の変更なし（revision は増やさない）。meta（source_video / project_dir / audio 等）が
+            # 変わっていれば、その差分は書き込む（チャット履歴・revision には載せない）。
+            # schema の無い旧台本は、内容が同じ保存でも schema: 1 の正規形へ更新して書き込む。
             current_meta = current.get("meta") if isinstance(current, dict) and isinstance(current.get("meta"), dict) else {}
-            if meta != current_meta:
-                updated = dict(current) if isinstance(current, dict) else dict(script)
+            current_has_schema = isinstance(current, dict) and current.get("schema") == collab.SCHEMA_VERSION
+            meta_changed = meta != current_meta
+            if meta_changed or not current_has_schema:
+                updated = dict(script)
                 updated["meta"] = meta
+                updated["schema"] = collab.SCHEMA_VERSION
                 _atomic_write(sp, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
-                out = {"ok": True, "saved": str(sp), "unchanged": True, "meta_updated": True,
+                out = {"ok": True, "saved": str(sp), "unchanged": True,
                        "lines": len(script["lines"]), "revision": script["revision"], "changed": 0}
+                if meta_changed:
+                    out["meta_updated"] = True
+                if not current_has_schema:
+                    out["schema_updated"] = True
                 out.update(extra)
                 _auto_kick_synth(sp)
                 return out
@@ -692,6 +729,7 @@ def new_script(payload: NewScriptPayload):
     - project_dir 未指定なら `<PROJECTS_DIR>/<slug>-render`
     - 書き込みは通常保存と同じ排他・原子書き込み（_commit_script）を通す
     """
+    collab.validate_schema_value(payload.script_schema)
     slug = _script_slug(payload.name)
     sp = (SCRIPTS_DIR / f"{slug}-script.json").resolve()
     try:
@@ -730,6 +768,7 @@ def new_script(payload: NewScriptPayload):
 
 @app.post("/api/save")
 def save(payload: SavePayload):
+    collab.validate_schema_value(payload.script_schema)
     sp = _safe(payload.script_path, PROJECT_ROOTS)
     # プロジェクト = 台本 + 元動画 + 作業ディレクトリ（FR-P1）。クライアントが meta に持ってこなくても
     # 保存リクエストの値を台本 JSON の meta に必ず書き込む（既存 meta の他キーは保持）
@@ -740,6 +779,7 @@ def save(payload: SavePayload):
 @app.post("/api/add_lines")
 def add_lines(payload: EditLinesPayload):
     """行を追加して 1 回の保存として確定する（id 自動採番・at 昇順挿入・origin/履歴/バックアップは既存保存と同一）。"""
+    collab.validate_schema_value(payload.script_schema)
     sp = _safe(payload.script_path, PROJECT_ROOTS)
     if payload.project_dir is not None:
         _safe(payload.project_dir, OUTPUT_ROOTS)
@@ -776,6 +816,7 @@ def replace_block(payload: ReplaceBlockPayload):
         _safe(payload.project_dir, OUTPUT_ROOTS)
     if payload.source_video is not None:
         _safe(payload.source_video, MEDIA_ROOTS)
+    collab.validate_schema_value(payload.script_schema)
     if float(payload.end) < float(payload.start):
         raise HTTPException(400, "end must be >= start")
 
