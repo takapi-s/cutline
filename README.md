@@ -29,7 +29,7 @@ YouTube ハイライトの字幕タイムライン編集と 音量/BGM ミック
 ## クイックスタート（新しい環境）
 
 ```bash
-hermes plugins install <owner>/cutline --enable   # 例: takapi-s/cutline（Git URL / owner/repo 形式）
+hermes plugins install <owner>/cutline --enable   # 例: example-owner/cutline（Git URL / owner/repo 形式）
 ```
 
 1. インストールされた unified package は `<HERMES_HOME>/plugins/cutline/` に入り、`--enable` で有効化される。
@@ -176,6 +176,10 @@ CUTLINE_MEDIA_BASE=http://editor-host:8770
 - 旧プラグイン `commentary-editor` からの移行: 旧 `plugins/commentary-editor/` と `plugins.enabled` の旧 id を削除し、
   `cutline` を有効化。**旧 pane id がレイアウトに残るため `⌘K` → Reset layout が必要な場合がある**。
 - 旧来の `editor/` + 別 systemd unit 構成のままでも動く（`CUTLINE_EDITOR_BASE` がヘルス応答すれば自動起動は走らない）。
+
+### 公開リポジトリへの同期（private 開発者向け）
+
+private の `scripts/sync_cutline_public.py` が `dashboard/` `desktop/` `server/` `skills/`、トップファイル（`plugin.yaml`, `__init__.py`, `schemas.py`, `tools.py`, `README.md`, `LICENSE`, `pyproject.toml`, `requirements.txt`）と Cutline のテストを public リポジトリへ同期し、個人文字列（ユーザー名・ホスト・個人パス・端末名など）をサニタイズする。禁止パターンは **テキストファイル**（UTF-8 として decode できるもの）を全走査して検査し、バイナリファイルは decode エラー時にスキップする。`--check` は書き込まずに差分と禁止パターンの有無だけを検証する。
 
 ## 右パネルのペイン（`host.openWorkspace` / `surface: 'tool-panel'`）
 

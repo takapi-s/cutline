@@ -15,6 +15,8 @@ PATTERNS = [
     ("personal-net-b", "100" + "." + "77"),
     ("personal-home", "/home/" + "taka" + "pi-s"),
     ("personal-win-path", "E" + ":" + "\\" + "agents"),
+    ("personal-win-path-slash", "E" + ":" + "/" + "agents"),
+    ("personal-github-user", "taka" + "pi"),
     ("personal-workdir", "insight" + "-capture"),
     ("personal-script-name", "kain" + "30"),
 ]

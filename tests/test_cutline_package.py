@@ -80,7 +80,7 @@ def test_package_layout_is_a_root_plugin_package():
 def test_no_personal_environment_defaults_in_package():
     """既定値に個人パス・個人 IP・固有名を残さない（上書きは環境変数で行う）。"""
     forbidden = [
-        "/home/" + "takapi",
+        "/home/" + "taka" + "pi",
         "insight" + "-capture",
         ".".join(["100", "77", "14", "110"]),
         "kain" + "30",
