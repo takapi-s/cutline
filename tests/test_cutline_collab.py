@@ -200,11 +200,12 @@ def test_plugin_polls_revision_with_ctx_setTimeout_and_has_ui_for_collab():
     assert "ctx.setTimeout(tick, REV_POLL_MS)" in src
     assert "mergeExternalDoc" in src and "applyExternalDoc" in src
     assert "ce-extbar" in src and "マージして保存" in src and "再読込（自分の変更を破棄）" in src
-    assert "base_revision" in src and "by: 'human'" in src
+    # 生成物は esbuild が文字列を double quote に正規化するため両表記を許容する
+    assert "base_revision" in src and ("by: 'human'" in src or 'by: "human"' in src)
     assert "revision_conflict" in src
-    assert "tabButton('hist', '履歴')" in src and "/history?script_path=" in src
+    assert ("tabButton('hist', '履歴')" in src or 'tabButton("hist", "履歴")' in src) and "/history?script_path=" in src
     assert "ce-lockrow" in src and "is-locked" in src
-    assert "ce-rev" in src and "'rev ' + Number(st.revision || 0)" in src
+    assert "ce-rev" in src and ("'rev ' + Number(st.revision || 0)" in src or '"rev " + Number(st.revision || 0)' in src)
 
 
 def test_gitignore_covers_history_backup_and_lock_files():

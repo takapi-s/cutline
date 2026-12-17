@@ -32,13 +32,19 @@ const pnpmCandidates = [
     .filter(Boolean)
     .map((h) => path.join(h, 'node_modules', '.pnpm')),
 ].filter(Boolean)
+const PKG_ROOT = path.resolve(path.dirname(pluginPath), '..')
+const localModules = path.join(PKG_ROOT, 'node_modules')
+const hasLocal = ['react', 'react-dom', 'jsdom'].every((n) => fs.existsSync(path.join(localModules, n)))
 const pnpmDir = pnpmCandidates.find((d) => fs.existsSync(d)) || ''
-if (!pnpmDir) {
-  console.log(JSON.stringify({ skip: 'no pnpm store (set CE_PNPM_DIR or CE_HERMES_AGENT_DIR)' }))
+if (!hasLocal && !pnpmDir) {
+  console.log(JSON.stringify({ skip: 'no node_modules or pnpm store (run npm ci, or set CE_PNPM_DIR / CE_HERMES_AGENT_DIR)' }))
   process.exit(3)
 }
 
 function findPkg(prefix) {
+  const localDir = path.join(localModules, prefix)
+  if (fs.existsSync(localDir)) return localDir
+  if (!pnpmDir) return null
   const names = fs.readdirSync(pnpmDir).filter((n) => n.startsWith(prefix + '@'))
   if (!names.length) return null
   const dir = path.join(pnpmDir, names[0], 'node_modules', prefix)
@@ -616,14 +622,17 @@ globalThis.__ceJsx = { jsx, jsxs }
 
 /* ---- plugin.js をスタブ import に差し替えて読み込む ---- */
 const src = fs.readFileSync(pluginPath, 'utf8')
-const transformed = src
-  .replace(/^import\s*\{([^}]*)\}\s*from\s*'@hermes\/plugin-sdk'/m, (_m, names) => `const { ${names.replace(/\s+as\s+/g, ': ')} } = globalThis.__ceSdkStub`)
-  .replace(/^import\s*\{([^}]*)\}\s*from\s*'react'/m, (_m, names) => `const { ${names.replace(/\s+as\s+/g, ': ')} } = globalThis.__ceReact`)
-  .replace(/^import\s*\{([^}]*)\}\s*from\s*'react\/jsx-runtime'/m, (_m, names) => `const { ${names.replace(/\s+as\s+/g, ': ')} } = globalThis.__ceJsx`)
-  .replace(/^export default/m, 'const __defaultExport =')
+let transformed = src
+  .replace(/^import\s*\{([^}]*)\}\s*from\s*['"]@hermes\/plugin-sdk['"]/m, (_m, names) => `const { ${names.replace(/\s+as\s+/g, ': ')} } = globalThis.__ceSdkStub`)
+  .replace(/^import\s*\{([^}]*)\}\s*from\s*['"]react['"]/m, (_m, names) => `const { ${names.replace(/\s+as\s+/g, ': ')} } = globalThis.__ceReact`)
+  .replace(/^import\s*\{([^}]*)\}\s*from\s*['"]react\/jsx-runtime['"]/m, (_m, names) => `const { ${names.replace(/\s+as\s+/g, ': ')} } = globalThis.__ceJsx`)
+if (/^export default/m.test(transformed)) {
+  transformed = transformed.replace(/^export default/m, 'const __defaultExport =')
+  transformed += '\nexport { __defaultExport as default }\n'
+}
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-render-'))
 const tmpPlugin = path.join(dir, 'plugin.mjs')
-fs.writeFileSync(tmpPlugin, transformed + '\nexport { __defaultExport as default }\n', 'utf8')
+fs.writeFileSync(tmpPlugin, transformed, 'utf8')
 const plugin = (await import(pathToFileURL(tmpPlugin).href)).default
 
 /* ---- 登録 ---- */

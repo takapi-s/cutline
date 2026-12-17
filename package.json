@@ -1,0 +1,20 @@
+{
+  "name": "cutline",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cutline — Hermes Desktop video editing plugin and bundled editor server",
+  "license": "MIT",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "jsdom": "29.1.1",
+    "playwright": "1.65.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "typescript": "6.0.3"
+  }
+}

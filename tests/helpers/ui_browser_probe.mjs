@@ -49,8 +49,13 @@ async function main() {
     ...HERMES_CANDIDATES.map((h) => path.join(h, 'node_modules', '.pnpm')),
   ].filter(Boolean)
   const pnpmDir = pnpmDirCandidates.find((d) => fs.existsSync(d)) || ''
-  if (!pnpmDir) return skip('pnpm store not found (set CE_PNPM_DIR or CE_HERMES_AGENT_DIR): ' + pnpmDirCandidates.join(', '))
-  const nodeModulesDir = path.basename(pnpmDir) === '.pnpm' ? path.resolve(pnpmDir, '..') : path.resolve(pnpmDir, '..')
+  const pkgRoot = path.resolve(path.dirname(PLUGIN), '..')
+  const localModules = path.join(pkgRoot, 'node_modules')
+  const hasLocal = ['esbuild', 'playwright', 'react', 'react-dom'].every((n) => fs.existsSync(path.join(localModules, n)))
+  if (!hasLocal && !pnpmDir) {
+    return skip('local node_modules / pnpm store not found (run npm ci, or set CE_PNPM_DIR / CE_HERMES_AGENT_DIR): ' + pnpmDirCandidates.join(', '))
+  }
+  const nodeModulesDir = hasLocal ? localModules : path.resolve(pnpmDir, '..')
   const findPkgIn = (dir, prefix) => {
     try {
       const name = fs.readdirSync(dir).find((e) => e.startsWith(prefix + '@'))
@@ -59,7 +64,11 @@ async function main() {
       return null
     }
   }
-  const findPkg = (prefix) => findPkgIn(pnpmDir, prefix)
+  const findPkg = (prefix) => {
+    const localDir = path.join(localModules, prefix)
+    if (fs.existsSync(localDir)) return localDir
+    return pnpmDir ? findPkgIn(pnpmDir, prefix) : null
+  }
   // playwright は hermes-agent に無い環境もあるため、CE_PLAYWRIGHT_PNPM_DIR や ~/Projects/*/node_modules/.pnpm も探す
   const findPlaywrightDir = () => {
     let d = findPkg('playwright')
@@ -134,7 +143,7 @@ async function main() {
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-ui-browser-'))
   const pluginSrc = fs.readFileSync(PLUGIN, 'utf8')
-  const cssMatch = pluginSrc.match(/const CSS = `([\s\S]*?)`/)
+  const cssMatch = pluginSrc.match(/(?:const|var|let) CSS = `([\s\S]*?)`/)
   if (!cssMatch) throw new Error('plugin CSS template literal not found')
   const pluginCss = cssMatch[1]
 
@@ -293,12 +302,14 @@ export function DialogFooter(p) { return React.createElement('div', null, p.chil
 
   /* ---------------------------------------------------------------- transformed plugin module */
   let transformed = pluginSrc
-    .replace(/^import\s*\{([^}]*)\}\s*from\s*'@hermes\/plugin-sdk'/m, (_m, names) => `import { ${names.replace(/\s+as\s+/g, ' as ')} } from './sdk_shim.js'`)
-    .replace(/^import\s*\{([^}]*)\}\s*from\s*'react'/m, (_m, names) => `import { ${names} } from ${JSON.stringify(reactEntry)}`)
-    .replace(/^import\s*\{([^}]*)\}\s*from\s*'react\/jsx-runtime'/m, (_m, names) => `import { ${names} } from ${JSON.stringify(jsxRuntimeEntry)}`)
-    .replace(/^export default/m, 'const __defaultExport =')
+    .replace(/^import\s*\{([^}]*)\}\s*from\s*['"]@hermes\/plugin-sdk['"]/m, (_m, names) => `import { ${names.replace(/\s+as\s+/g, ' as ')} } from './sdk_shim.js'`)
+    .replace(/^import\s*\{([^}]*)\}\s*from\s*['"]react['"]/m, (_m, names) => `import { ${names} } from ${JSON.stringify(reactEntry)}`)
+    .replace(/^import\s*\{([^}]*)\}\s*from\s*['"]react\/jsx-runtime['"]/m, (_m, names) => `import { ${names} } from ${JSON.stringify(jsxRuntimeEntry)}`)
   if (!transformed.includes('./sdk_shim.js')) throw new Error('failed to transform SDK import')
-  transformed += '\nexport { __defaultExport as default }\n'
+  if (/^export default/m.test(transformed)) {
+    transformed = transformed.replace(/^export default/m, 'const __defaultExport =')
+    transformed += '\nexport { __defaultExport as default }\n'
+  }
   fs.writeFileSync(path.join(tmp, 'sdk_shim.js'), sdkShim)
   fs.writeFileSync(path.join(tmp, 'plugin_transformed.js'), transformed)
 

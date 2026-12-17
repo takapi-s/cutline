@@ -22,6 +22,7 @@ if not (_PKG / "plugin.yaml").is_file() and (ROOT / "plugin.yaml").is_file():
     _PKG = ROOT  # public 構成（リポジトリルート = プラグインパッケージ）
 
 PLUGIN = _PKG / "desktop" / "plugin.js"
+PLUGIN_SOURCE = _PKG / "desktop" / "src" / "plugin.ts"
 PROBE = ROOT / "tests" / "helpers" / "plugin_probe.mjs"
 RENDER_PROBE = ROOT / "tests" / "helpers" / "plugin_render_probe.mjs"
 NODE = shutil.which("node")
@@ -48,6 +49,11 @@ def _pnpm_store() -> str | None:
 
 
 def _src() -> str:
+    """ソース契約（SDK 利用・CSS・ID 等）は TS ソースを検査する（無ければ生成物へフォールバック）。"""
+    return (PLUGIN_SOURCE if PLUGIN_SOURCE.is_file() else PLUGIN).read_text(encoding="utf-8")
+
+
+def _built() -> str:
     return PLUGIN.read_text(encoding="utf-8")
 
 
@@ -76,18 +82,26 @@ def test_plugin_js_parses_as_esm(tmp_path):
 
 
 def test_only_sdk_react_imports():
-    src = _src()
-    specs = re.findall(r"""from\s+'([^']+)'""", src)
-    assert specs, "no imports found"
+    # 生成物（desktop/plugin.js）が許可された 3 モジュールだけを外部 import すること
+    built = _built()
+    specs = re.findall(r"""from\s+['"]([^'"]+)['"]""", built)
+    specs += re.findall(r"""(?m)^\s*import\s+['"]([^'"]+)['"]""", built)
+    assert specs, "no imports found in generated plugin.js"
     assert set(specs) <= ALLOWED_IMPORTS, specs
     assert set(specs) == ALLOWED_IMPORTS
-    # dynamic import や require もしない
+    assert "import(" not in built
+    assert "require(" not in built
+    # TS ソース側も同じ 3 モジュールのみ
+    src = _src()
+    src_specs = re.findall(r"""from\s+['"]([^'"]+)['"]""", src)
+    assert src_specs and set(src_specs) == ALLOWED_IMPORTS, src_specs
     assert "import(" not in src
     assert "require(" not in src
 
 
 def test_no_jsx_syntax():
-    code = _strip_comments_and_strings(_src())
+    # 生成物（desktop/plugin.js）が JSX 構文ではなく jsx()/jsxs() 呼び出しのみであること
+    code = _strip_comments_and_strings(_built())
     assert not re.search(r"</[a-zA-Z]", code), "JSX closing tag found"
     assert not re.search(r"<[A-Za-z][\w-]*[\s/>]", code), "JSX tag found"
     assert "jsx(" in code and "jsxs(" in code

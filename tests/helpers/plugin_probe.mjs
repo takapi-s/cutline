@@ -60,14 +60,16 @@ function stubImport(match, names, spec) {
   return `const { ${cleaned} } = globalThis.${target}`
 }
 
-let code = src.replace(/^import\s*\{([^}]*)\}\s*from\s*'([^']+)'/gm, stubImport)
+let code = src.replace(/^import\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/gm, stubImport)
 // 残った import があれば許可外なので失敗させる
 if (/^import\s/m.test(code)) {
   console.error('unexpected remaining import statement')
   process.exit(1)
 }
-code = code.replace(/^export default/m, 'const __defaultExport =')
-code += '\nexport { __defaultExport as default }\n'
+if (/^export default/m.test(code)) {
+  code = code.replace(/^export default/m, 'const __defaultExport =')
+  code += '\nexport { __defaultExport as default }\n'
+}
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-plugin-'))
 const tmp = path.join(dir, 'plugin.mjs')

@@ -10,3 +10,4 @@ token*.json
 *.bak-*.json
 *.save.lock
 *.tmp-*
+node_modules/

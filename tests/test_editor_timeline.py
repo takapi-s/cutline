@@ -45,7 +45,7 @@ def _timeline_module() -> Path:
         cleaned = re.sub(r"\s+as\s+", ": ", names)
         return f"const {{ {cleaned} }} = globalThis.{target}"
 
-    code = re.sub(r"^import\s*\{([^}]*)\}\s*from\s*'([^']+)'", stub_import, src, flags=re.M)
+    code = re.sub(r"""^import\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]""", stub_import, src, flags=re.M)
     assert not re.search(r"^import\s", code, flags=re.M), "unexpected remaining import in plugin.js"
     prelude = (
         "globalThis.__ceSdkStub = new Proxy({}, {get:(_t,p)=>p==='then'?undefined:function(){return null}});\n"
