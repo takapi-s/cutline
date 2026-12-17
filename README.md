@@ -52,6 +52,20 @@ hermes plugins install <owner>/cutline --enable   # 例: example-owner/cutline�
 > 右パネルへの自動表示・⌘K・ステータスバー・ペインの✕/再表示は動くが、`+` メニューには Cutline 行が出ない
 > （右パネルは初回から Cutline タブで埋まっているため実用上は困らない）。
 
+## 開発・テスト（Python 依存管理は uv）
+
+Python 3.12 以上と [uv](https://docs.astral.sh/uv/) を使う。依存関係は `pyproject.toml`（PEP 621）と `uv.lock` で固定し、`requirements.txt` は廃止した（旧手順の `pip install -r requirements.txt` は使わない）。
+
+```bash
+uv sync --dev          # .venv に実行環境と dev 依存（pytest）を作成
+uv run pytest tests -q # 全テスト
+node --check desktop/plugin.js
+node tests/helpers/plugin_probe.mjs
+node tests/helpers/plugin_render_probe.mjs
+```
+
+`[dependency-groups] dev = ["pytest"]` を使うため、CI でも同じく `uv sync --dev` → `uv run pytest tests -q` で検証できる。Python は `requires-python = ">=3.12"`（3.12 / 3.13 で検証）。
+
 ## 仕組み
 
 - エディタサーバーはこのパッケージに同梱（`server/app.py`）。旧「リポジトリ直下の `editor/` + 別 systemd unit」は不要。
@@ -179,7 +193,7 @@ CUTLINE_MEDIA_BASE=http://editor-host:8770
 
 ### 公開リポジトリへの同期（private 開発者向け）
 
-private の `scripts/sync_cutline_public.py` が `dashboard/` `desktop/` `server/` `skills/`、トップファイル（`plugin.yaml`, `__init__.py`, `schemas.py`, `tools.py`, `README.md`, `LICENSE`, `pyproject.toml`, `requirements.txt`）と Cutline のテストを public リポジトリへ同期し、個人文字列（ユーザー名・ホスト・個人パス・端末名など）をサニタイズする。禁止パターンは **テキストファイル**（UTF-8 として decode できるもの）を全走査して検査し、バイナリファイルは decode エラー時にスキップする。`--check` は書き込まずに差分と禁止パターンの有無だけを検証する。
+private の `scripts/sync_cutline_public.py` が `dashboard/` `desktop/` `server/` `skills/`、トップファイル（`plugin.yaml`, `__init__.py`, `schemas.py`, `tools.py`, `README.md`, `LICENSE`, `pyproject.toml`, `uv.lock`）と Cutline のテストを public リポジトリへ同期し、個人文字列（ユーザー名・ホスト・個人パス・端末名など）をサニタイズする。禁止パターンは **テキストファイル**（UTF-8 として decode できるもの）を全走査して検査し、バイナリファイルは decode エラー時にスキップする。`--check` は書き込まずに差分と禁止パターンの有無だけを検証する。
 
 ## 右パネルのペイン（`host.openWorkspace` / `surface: 'tool-panel'`）
 

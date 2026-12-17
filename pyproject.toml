@@ -1,2 +1,21 @@
+[project]
+name = "cutline"
+version = "0.1.0"
+description = "Cutline — Hermes Desktop video editing plugin and bundled editor server"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "pydantic",
+    "httpx",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
