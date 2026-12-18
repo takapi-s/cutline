@@ -294,6 +294,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 
 | 種類（固定 ID） | 既定 base_url / model | 声の指定 | 備考 |
 |---|---|---|---|
+| **Irodori CPU（内蔵）** `irodori-cpu` | 内部管理（loopback の動的ポート） / `irodori-tts-v5-mf` | 登録済み声名（`<DATA_DIR>/tts/irodori-cpu/voices/<name>.wav` の stem。例: `qwen-ref`）または `none`。`voice_mode` は `id` のみ | `irodori-openai` と同じ `POST /v1/audio/speech` 互換 body `{model, input, voice, response_format:"wav", speed?}`（`irodori` 欄なし）。Cutline がバイナリ・モデル・声・serve を管理する。詳細は下記「内蔵 CPU TTS（irodori-cpu）」 |
 | **Irodori-TTS（OpenAI互換）** `irodori-openai` | `http://127.0.0.1:8088` / `irodori-tts` | ①登録済み声ID（`none` は「指定なし（none）」= no speaker condition の正当値） ②**声の特徴を文章で指定**（`voice:"none"` + `irodori.voice_caption`）③参照音声（`irodori.ref_wav` のみ・`voice:"none"`固定。旧データの声IDは保存時に無視）＋「話し方（任意）」（`irodori.style_caption`）・`speed`（既定 1.0） | `POST {base}/v1/audio/speech` body `{model, input, voice, response_format:"wav", speed?, irodori:{voice_caption?, style_caption?, ref_wav?}}`。レスポンス wav は 24kHz mono PCM16 に変換して既存 `voice.wav` 組立へ。**Irodori-TTS-Server の実ルート**: `GET /health`, `GET /v1/models`, `POST /v1/audio/speech`, `GET /v1/audio/voices`（`{"object":"list","data":[{"id":"none",...}]}`）、`POST /v1/audio/speech/duration` |
 | **Qwen3-TTS（ローカル）** `qwen3tts` | `http://127.0.0.1:8140/v1/tts` | 話者名（speaker）・読み上げ指示（instruct） | 既存リクエストボディ互換 `{text, language:"Japanese", speaker, non_streaming_mode:true, instruct?}` → `{audio: base64}`。速度・Irodori 固有欄は出さない |
 | **OpenAI互換カスタム** `openai` | `http://127.0.0.1:8000/v1` / `tts-1` | 声ID（voice）・対応する場合のみ speed | `{model, input, voice, response_format:"wav", speed?}`。`irodori` 欄なし |
@@ -310,6 +311,33 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
   # 認証を付ける場合は環境変数にトークンを置き、UI の「認証用の環境変数名」にその名前だけを書く
   export IRODORI_TTS_TOKEN='...'
   ```
+### 内蔵 CPU TTS（irodori-cpu）
+
+- 実体は `nyosegawa/irodori-cpu` v0.2.0（バイナリ、Apache-2.0）とモデル `irodori-tts-v5-mf`（MIT）。**同梱はせず**、初回利用時に Cutline が取得する。
+  ミニ PC（Ryzen 5 7640HS / 24GB）実測 2026-12-18: 台本 18 行・合計音声 114.4 秒を 8.0 秒で生成（14.34 倍速、1 行 0.26〜0.54 秒）。
+  GPU 版 Irodori-TTS-Server と同等の音声長・ASR CER（mean CER 0.0953、small モデル）。
+- **配置**（`CUTLINE_DATA_DIR` 配下、既定 `~/.hermes/cutline`）: `<DATA_DIR>/tts/irodori-cpu/{bin/irodori-cpu, voices/, serve.log}`。
+  バイナリは `CUTLINE_IRODORI_CPU_BIN` → `<DATA_DIR>/tts/irodori-cpu/bin/irodori-cpu` → `~/.local/bin/irodori-cpu` の順で探し、
+  無ければ GitHub Releases（`nyosegawa/irodori-cpu` v0.2.0、`CUTLINE_IRODORI_CPU_RELEASE` でタグ/URL を上書き可）の
+  `irodori-cpu-0.2.0-{linux-x64,linux-arm64,macos-arm64}.tar.gz` を `SHA256SUMS` と照合して配置する。
+- **モデル**: `~/.cache/speech.cpp/models` にキャッシュ済みなら再利用し、無ければ `irodori-cpu pull irodori-tts-v5-mf` を実行する（約 1.7GB・初回のみ）。
+  テストでは `CUTLINE_IRODORI_CPU_CACHE_DIR` で隔離でき、`CUTLINE_IRODORI_CPU_MODEL` で .gguf パスを直接指定できる。
+- **声**: `<DATA_DIR>/tts/irodori-cpu/voices/<name>.wav` を置くと、未生成なら `irodori-cpu voice --model irodori-tts-v5-mf <wav> <name>.voice.gguf` で生成する。
+  `GET /api/tts/voices?providerId=irodori-cpu` は serve を起動せずローカルの `*.wav` 名（stem）と `none` を返す。
+- **serve**: 空き loopback ポートを選び `irodori-cpu serve irodori-tts-v5-mf --port <port> [--add-voice name=gguf ...]` を
+  バックグラウンド（detach・ログ `<DATA_DIR>/tts/irodori-cpu/serve.log`）で起動し、`GET /health` が ok になるまで待つ。
+  プロバイダは保存済み設定の `start_timeout_seconds`（既定 300 秒）と `idle_stop_seconds`（既定 600 秒）に従う。
+  アイドル停止は既存 `lifecycle_tick` から `tts_cpu.idle_stop_tick` を呼んで行う（ユーザーの停止コマンド不要。0 で無効）。
+  起動・停止は `POST /api/tts/start` の既存非同期フローと同じ（停止中の `test`/`preview` は `not_running`、`synth` は `ensure_ready` で同期起動）。
+- **プロバイダ設定**: テンプレートは `id: irodori-cpu` / `kind: irodori-openai` / `name: Irodori CPU（内蔵）` / `model: irodori-tts-v5-mf`。
+  `base_url` は内部管理（保存値は空、実行時に loopback URL を解決）で、`api_key_env` と `start_command` / `stop_command` は空に固定される。
+  既存プロバイダの設定・順序・デフォルト選択は変えていない。プロバイダ管理のテンプレートから追加・保存すると声の選択肢に現れる。
+  UI 詳細ではベース URL とモデル名が編集不可、`voice_mode` は登録済み声 ID のみ選択できる。
+- **失敗時**: `not_installed`（バイナリ未配置）・`binary_invalid`（実行不可/配布物不正）・`download_failed`（バイナリ取得失敗・SHA256 不一致）・
+  `model_download_failed`（モデル取得失敗・1.7GB）・`voice_failed`（声ファイル生成失敗）・`start_failed`（serve 即終了）・`start_timeout`（health 待ちタイムアウト）の
+  明確な state とメッセージを返す。オフライン時は自動取得を行わず、エラーで利用者に確認を促す。実バイナリのログは `serve.log` にのみ残す。
+- **テスト**: 自動テストは一時 `CUTLINE_DATA_DIR` とモックバイナリ/ローカル HTTP のみで検証し、実モデル・実バイナリ・ネットワークに依存しない。
+
 ### オンデマンド起動・自動停止（lifecycle）
 
 - プロバイダ設定に追加できる項目: `start_command` / `stop_command`（**argv の文字列リスト**、または1行のコマンド文字列。UI では JSON 配列の1行入力。空なら無効）、`start_timeout_seconds`（既定 300、1〜600）、`idle_stop_seconds`（既定 600。0 で自動停止なし、60〜7200）。
@@ -325,7 +353,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
   `["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\Irodori-TTS-Server\\start.ps1","-Wait","-TimeoutSeconds","240"]`
   `["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8","user@example-host","powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","C:\\path\\to\\Irodori-TTS-Server\\stop.ps1"]`
   この例では `idle_stop_seconds: 600` 程度、コールド起動を待つため `start_timeout_seconds` は 300 を推奨。
-- テスト: `tts_probe.py`（110 checks）がダミー起動/停止スクリプトとローカル HTTP スタブで (a) 停止中の test/preview が同期起動せず即 `not_running` → `/tts/start` が即時 `starting`（二重 start で起動コマンド1回）→ GET ポーリングで running → test/preview 成功、(b) 非同期 start_timeout 失敗の `start_error` 文言（終了コード・秘密非漏洩）、(c) 短い tick の自動停止と状態リセット、(d) shell 禁止・argv/先頭トークン/範囲検証、(e) 未設定は従来動作、を検証する。plugin 側は jsdom probe で 停止中→試聴/接続テスト→起動待ち文言→ポーリング→自動 preview/test、start_error/タイムアウト文言、途中キャンセルを検証し、実ブラウザ 300px でも起動待ち表示を確認する。
+- テスト: `tts_probe.py`（124 checks）がダミー起動/停止スクリプトとローカル HTTP スタブ、モックの irodori-cpu バイナリで (a) 停止中の test/preview が同期起動せず即 `not_running` → `/tts/start` が即時 `starting`（二重 start で起動コマンド1回）→ GET ポーリングで running → test/preview 成功、(b) 非同期 start_timeout 失敗の `start_error` 文言（終了コード・秘密非漏洩）、(c) 短い tick の自動停止と状態リセット、(d) shell 禁止・argv/先頭トークン/範囲検証、(e) 未設定は従来動作、を検証する。plugin 側は jsdom probe で 停止中→試聴/接続テスト→起動待ち文言→ポーリング→自動 preview/test、start_error/タイムアウト文言、途中キャンセルを検証し、実ブラウザ 300px でも起動待ち表示を確認する。
 
 - 保存先: `<DATA_DIR>/tts.json`（`CUTLINE_DATA_DIR` 配下、既定 `~/.hermes/cutline`）。`{schema, revision, providers:{id:{id,kind,name,base_url,model,api_key_env,enabled,supports_speed,start_command,stop_command,start_timeout_seconds,idle_stop_seconds,updated_at}}}`。保存のたび `revision` が上がる。URL は http/https のみ・ユーザー名/パスワード埋め込み拒否・クラウドメタデータIP/ホスト（`169.254.0.0/16` 等のリンクローカル、`100.100.100.200`、`fd00:ec2::254`、`metadata.google.internal` 等、10進/16進IPv4表記も正規化）を拒否（loopback/private は許可）、HTTP リダイレクトは自動追従しない（`_NoRedirectHandler`。3xx は最終URLを直接指定するよう明示エラー）、環境変数名は `[A-Za-z_][A-Za-z0-9_]*`、参照音声は制御文字・`..` を拒否し絶対パス必須（`CUTLINE_TTS_REF_ROOTS` を設定すると許可ルート検証も行う）。タイムアウト必須。
 
@@ -402,6 +430,10 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 |---|---|---|
 | `CUTLINE_QWEN_TTS_URL` | `http://127.0.0.1:8140/v1/tts` | 旧台本（meta.tts なし）の Qwen3-TTS URL。プロバイダ設定 qwen3tts の base_url とは別 |
 | `CUTLINE_TTS_REF_ROOTS` | （無し） | 設定時、Irodori の `ref_wav` をこのルート配下に限定（`os.pathsep` 区切り） |
+| `CUTLINE_IRODORI_CPU_BIN` | （無し） | 内蔵 irodori-cpu の実行ファイルパスを上書き（未指定なら DATA_DIR/bin → ~/.local/bin → 初回取得） |
+| `CUTLINE_IRODORI_CPU_RELEASE` | `v0.2.0` | 取得する GitHub Releases のタグ、またはリリースベース URL を上書き |
+| `CUTLINE_IRODORI_CPU_CACHE_DIR` | `~/.cache/speech.cpp/models` | speech.cpp モデルキャッシュのディレクトリ上書き（テスト用） |
+| `CUTLINE_IRODORI_CPU_MODEL` | （無し） | キャッシュ探索をせず使う .gguf モデルパスを直接指定 |
 | `CUTLINE_TTS_TEST_TIMEOUT` | `5` | 接続テスト・声一覧取得のタイムアウト秒 |
 | `CUTLINE_TTS_SYNTH_TIMEOUT` | `150` | 合成のタイムアウト秒 |
 | `CUTLINE_TTS_PREVIEW_TIMEOUT` | `60` | 試聴合成のタイムアウト秒 |
@@ -409,6 +441,7 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
 ### 未確認事項
 
 - 実機 Windows の Irodori-TTS-Server v5-Small-MF では `POST /v1/audio/speech`（`voice:"none"`, `style_caption` あり）と Cutline `/api/tts/preview` が成功することを確認済み。`voice_caption` は MeanFlow 版では 400 になるため非 MF / PDD 版が必要。Cutline の自動テストはローカルのダミー HTTP サーバー（`/v1/audio/voices` の `data[]`、`/health`、`/v1/audio/speech` の MeanFlow 400 等）で検証しており、PDD 蒸留チェックポイントでの実合成は未確認。
+- 内蔵 `irodori-cpu` は 2026-12-18 にミニ PC で実測（14.34 倍速）し、`tts_probe.py` はモックバイナリで検証している。実機での初回ダウンロード（約 1.7GB）・SHA256 照合・実モデル serve の自動テストは未実行。
 - 実機 Windows での音声試聴（`<audio>` の data URL 再生）・Irodori サーバーの実応答速度は未確認。
 - 実機 Windows の SSH 起動/停止コマンド（`start.ps1`/`stop.ps1`・タスクスケジューラ `IrodoriTTS`）は実機で確認済みだが、Cutline の自動テストはダミーコマンド（bash + ローカル HTTP スタブ）のみで検証している。実機 ssh 経由の自動起動・自動停止は未検証。
 

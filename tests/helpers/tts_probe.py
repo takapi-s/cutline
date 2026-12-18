@@ -215,7 +215,7 @@ def main() -> int:
               [p for p in oa2["providers"] if p["id"] == "openai"][0].get("supports_speed") is True)
         listed = tts.list_providers()
         check("store: fixed provider list order + templates",
-              [p["id"] for p in listed["providers"]] == ["irodori-openai", "qwen3tts", "openai", "voicevox"], [p["id"] for p in listed["providers"]])
+              [p["id"] for p in listed["providers"]] == ["irodori-openai", "qwen3tts", "openai", "irodori-cpu", "voicevox"], [p["id"] for p in listed["providers"]])
         check("store: voicevox marked coming_soon/disabled",
               any(p["id"] == "voicevox" and p["coming_soon"] and not p["enabled"] for p in listed["providers"]))
         try:
@@ -265,7 +265,7 @@ def main() -> int:
         client = TestClient(editor_app.app)
         r = client.get("/api/tts/providers")
         j = r.json()
-        check("api: GET /api/tts/providers", r.status_code == 200 and len(j["providers"]) == 4 and "super-secret" not in r.text, r.status_code)
+        check("api: GET /api/tts/providers", r.status_code == 200 and len(j["providers"]) == 5 and "super-secret" not in r.text, r.status_code)
         check("api: GET /api/tts/providers exposes api_key_env/api_key_env_set only (never secret value)",
               all("api_key_env" in p and "api_key_env_set" in p and "api_key" not in p for p in j["providers"])
               and "super-secret-token-value-xyz" not in r.text,
@@ -1124,6 +1124,284 @@ elif mode == 'stop':
         tb = traceback.format_exc()
         print(tb, file=sys.stderr)
         check("render probe crashed", False, tb[-800:])
+
+    # ---------------- 内蔵 irodori-cpu（モックバイナリ・実モデル/ネットワーク不使用） ----------------
+    cpu_process = None
+    cpu_old_env = {k: os.environ.get(k) for k in (
+        "CUTLINE_IRODORI_CPU_BIN", "CUTLINE_IRODORI_CPU_BIN_LOG",
+        "CUTLINE_IRODORI_CPU_CACHE_DIR", "CUTLINE_IRODORI_CPU_MODEL",
+    )}
+    try:
+        import tts_cpu
+
+        cpu_dir = data_dir / "tts" / "irodori-cpu"
+        (cpu_dir / "voices").mkdir(parents=True, exist_ok=True)
+        (cpu_dir / "voices" / "qwen-ref.wav").write_bytes(make_wav(16000, 1, 0.2))
+        cache_dir = data_dir / "cpu-cache"
+        cpu_log = data_dir / "cpu-mock.log"
+        mock_bin = data_dir / "mock-irodori-cpu"
+        mock_src = """#!__PY__
+import io, json, os, sys, wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+LOG = os.environ.get("CUTLINE_IRODORI_CPU_BIN_LOG", "")
+def emit(obj):
+    if LOG:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+def wav_bytes():
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(16000)
+        w.writeframes(b"\\x10\\x00\\x10\\x00" * 1600)
+    return bio.getvalue()
+args = sys.argv[1:]
+if not args:
+    emit({"cmd": "none"}); sys.exit(2)
+if args[0] == "pull":
+    emit({"cmd": "pull", "args": args[1:]})
+    cache = os.environ.get("CUTLINE_IRODORI_CPU_CACHE_DIR")
+    if cache:
+        d = os.path.join(cache, "sakasegawa--Irodori-TTS-v5-Small-MF-GGUF", "mock")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "Irodori-TTS-1.3B-MF-v5-Q8_0.gguf"), "wb") as f:
+            f.write(b"FAKEMODEL")
+    sys.exit(0)
+if args[0] == "voice":
+    emit({"cmd": "voice", "args": args[1:]})
+    with open(args[-1], "wb") as f:
+        f.write(b"FAKEVOICE")
+    sys.exit(0)
+if args[0] == "serve":
+    port = 0; voices = []; i = 1
+    while i < len(args):
+        if args[i] == "--port" and i + 1 < len(args):
+            port = int(args[i + 1]); i += 2
+        elif args[i] == "--add-voice" and i + 1 < len(args):
+            voices.append(args[i + 1]); i += 2
+        else:
+            i += 1
+    emit({"cmd": "serve", "port": port, "voices": voices, "argv_len": len(args)})
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a):
+            pass
+        def _json(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_GET(self):
+            p = self.path.split("?", 1)[0]
+            if p == "/health":
+                self._json(200, {"status": "ok"})
+            elif p == "/v1/models":
+                self._json(200, {"object": "list", "data": [{"id": "irodori-tts-v5-mf"}]})
+            else:
+                self._json(404, {"error": "not found"})
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception:
+                body = None
+            emit({"cmd": "request", "path": self.path, "body": body})
+            if self.path.split("?", 1)[0] == "/v1/audio/speech":
+                body = wav_bytes()
+                self.send_response(200); self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            else:
+                self._json(404, {"error": "not found"})
+    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+else:
+    emit({"cmd": "unknown", "args": args}); sys.exit(2)
+""".replace("__PY__", sys.executable)
+        mock_bin.write_text(mock_src, encoding="utf-8")
+        mock_bin.chmod(0o755)
+        os.environ["CUTLINE_IRODORI_CPU_BIN"] = str(mock_bin)
+        os.environ["CUTLINE_IRODORI_CPU_BIN_LOG"] = str(cpu_log)
+        os.environ["CUTLINE_IRODORI_CPU_CACHE_DIR"] = str(cache_dir)
+        os.environ.pop("CUTLINE_IRODORI_CPU_MODEL", None)
+
+        def cpu_events():
+            if not cpu_log.is_file():
+                return []
+            out = []
+            for line in cpu_log.read_text(encoding="utf-8").splitlines():
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+            return out
+
+        def wait_cpu(pred, timeout=6.0):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                r = client.get("/api/tts/providers")
+                if r.status_code == 200:
+                    for p in r.json().get("providers", []):
+                        if p.get("id") == "irodori-cpu":
+                            if pred(p):
+                                return p
+                            break
+                time.sleep(0.05)
+            return None
+
+        # 管理外 URL を渡されても内部管理（空）に固定され、テンプレートとして保存できる
+        r_cpu_save = client.post("/api/tts/providers", json={"provider": {
+            "id": "irodori-cpu", "enabled": True, "start_timeout_seconds": 5,
+            "idle_stop_seconds": 60, "base_url": "http://evil.example:9999",
+        }})
+        j_cpu_save = r_cpu_save.json() if r_cpu_save.status_code == 200 else {}
+        cpu_pub = [p for p in j_cpu_save.get("providers", []) if p.get("id") == "irodori-cpu"]
+        check("cpu: save provider as configured template (base_url forced internal)",
+              r_cpu_save.status_code == 200 and len(cpu_pub) == 1
+              and cpu_pub[0].get("configured") is True and cpu_pub[0].get("enabled") is True
+              and cpu_pub[0].get("name") == "Irodori CPU（内蔵）"
+              and cpu_pub[0].get("kind") == "irodori-openai"
+              and cpu_pub[0].get("base_url") == ""
+              and cpu_pub[0].get("model") == "irodori-tts-v5-mf"
+              and "evil.example" not in tts.store_path().read_text(encoding="utf-8")
+              and cpu_pub[0].get("lifecycle", {}).get("has_start_command") is True
+              and cpu_pub[0].get("start_command") == [] and cpu_pub[0].get("stop_command") == [],
+              cpu_pub[0] if cpu_pub else j_cpu_save)
+        check("cpu: kind alias irodori-cpu normalizes to irodori-openai",
+              tts.sanitize_provider({"id": "irodori-cpu", "kind": "irodori-cpu"}).get("kind") == "irodori-openai")
+        r_list = client.get("/api/tts/providers")
+        j_list = r_list.json()
+        cpu_entry = [p for p in j_list.get("providers", []) if p.get("id") == "irodori-cpu"]
+        check("cpu: GET /api/tts/providers exposes CPU provider (never secret)",
+              r_list.status_code == 200 and len(cpu_entry) == 1
+              and cpu_entry[0].get("configured") is True
+              and "api_key" not in cpu_entry[0] and "super-secret" not in r_list.text,
+              r_list.status_code)
+
+        # voices 一覧はローカル voices/*.wav から（serve 起動なし）
+        r_cv = client.get("/api/tts/voices", params={"providerId": "irodori-cpu"})
+        j_cv = r_cv.json()
+        check("cpu: voices lists registered wav names + none without spawning",
+              r_cv.status_code == 200 and j_cv.get("supported") is True
+              and [v.get("id") for v in j_cv.get("voices", [])] == ["none", "qwen-ref"]
+              and j_cv.get("providerId") == "irodori-cpu"
+              and not any(e.get("cmd") == "serve" for e in cpu_events()), j_cv)
+
+        # 停止中: test/preview は not_running、start で非同期起動（pull/voice/serve が走る）
+        j_cpu_test0 = client.post("/api/tts/test", json={"provider": {"id": "irodori-cpu"}}).json()
+        j_cpu_prev0 = client.post("/api/tts/preview?format=json", json={
+            "provider": {"id": "irodori-cpu"}, "tts": {"voice_mode": "id", "voice": "qwen-ref"},
+        }).json()
+        check("cpu: stopped test/preview return not_running (async start flow)",
+              j_cpu_test0.get("ok") is False and j_cpu_test0.get("state") == "not_running"
+              and j_cpu_test0.get("has_start_command") is True
+              and j_cpu_prev0.get("ok") is False and j_cpu_prev0.get("state") == "not_running",
+              (j_cpu_test0, j_cpu_prev0))
+        r_cs = client.post("/api/tts/start", json={"provider": {"id": "irodori-cpu"}})
+        j_cs = r_cs.json()
+        check("cpu: POST /api/tts/start begins async start",
+              r_cs.status_code == 200 and j_cs.get("ok") is True
+              and (j_cs.get("state") in ("starting", "running")), j_cs)
+        cpu_running = wait_cpu(lambda p: p.get("running") is True and p.get("starting") is False)
+        events1 = cpu_events()
+        cmd_names = [e.get("cmd") for e in events1]
+        pull_ev = [e for e in events1 if e.get("cmd") == "pull"]
+        voice_ev = [e for e in events1 if e.get("cmd") == "voice"]
+        serve_ev = [e for e in events1 if e.get("cmd") == "serve"]
+        check("cpu: async start pulls model once, generates voice, serves on loopback + add-voice",
+              cpu_running is not None
+              and cpu_running.get("running") is True
+              and cpu_running.get("base_url", "").startswith("http://127.0.0.1:")
+              and cpu_running.get("lifecycle", {}).get("started_by_us") is True
+              and len(pull_ev) == 1 and pull_ev[0].get("args") == ["irodori-tts-v5-mf"]
+              and len(voice_ev) == 1 and "qwen-ref.wav" in " ".join(voice_ev[0].get("args", []))
+              and len(serve_ev) == 1
+              and serve_ev[0].get("voices", [""])[0].startswith("qwen-ref=")
+              and (cpu_dir / "voices" / "qwen-ref.voice.gguf").is_file()
+              and (cpu_dir / "serve.log").is_file(),
+              (cpu_running, cmd_names, serve_ev))
+        r_retest = client.post("/api/tts/test", json={"provider": {"id": "irodori-cpu"}}).json()
+        check("cpu: test when running returns 接続OK・合成未確認 without spawning another serve",
+              r_retest.get("ok") is True and r_retest.get("message") == "接続OK・合成未確認"
+              and len([e for e in cpu_events() if e.get("cmd") == "serve"]) == 1, r_retest)
+
+        # preview 成功（登録名 voice、model irodori-tts-v5-mf、WAV 正規化）
+        r_cp = client.post("/api/tts/preview?format=json", json={
+            "provider": {"id": "irodori-cpu"}, "tts": {"voice_mode": "id", "voice": "qwen-ref", "speed": 1.0},
+        })
+        j_cp = r_cp.json()
+        cp_req = [e for e in cpu_events() if e.get("cmd") == "request" and "audio/speech" in e.get("path", "")]
+        check("cpu: preview uses /v1/audio/speech with model/input/voice/response_format=wav",
+              r_cp.status_code == 200 and j_cp.get("ok") is True
+              and base64.b64decode(j_cp.get("audio_base64", "")).startswith(b"RIFF")
+              and len(cp_req) == 1
+              and cp_req[0]["body"].get("model") == "irodori-tts-v5-mf"
+              and cp_req[0]["body"].get("voice") == "qwen-ref"
+              and cp_req[0]["body"].get("response_format") == "wav"
+              and cp_req[0]["body"].get("input") == tts.PREVIEW_TEXT,
+              (j_cp if not j_cp.get("ok") else "ok", cp_req[-1:] if cp_req else None))
+        j_attr = client.post("/api/tts/preview?format=json", json={
+            "provider": {"id": "irodori-cpu"}, "tts": {"voice_mode": "caption", "voice_caption": "x"},
+        }).json()
+        check("cpu: unsupported voice_mode=caption is rejected explicitly",
+              j_attr.get("ok") is False and j_attr.get("state") == "invalid_config"
+              and "irodori-cpu" in j_attr.get("message", ""), j_attr)
+
+        # 保存済み台本の synthesize 経路（resolve_for_script → ensure_ready 自動起動 → 合成）
+        # 一旦アイドル停止させ、次回 synth が自動で再起動することを確認する。
+        tick_res = tts.lifecycle_tick(now=time.time() + 3600)
+        wait_cpu(lambda p: p.get("running") is False)
+        check("cpu: idle_stop_seconds stops internally managed serve (lifecycle_tick)",
+              tts_cpu.status().get("running") is False
+              and "irodori-cpu" in (tick_res.get("stopped") or []),
+              (tick_res, tts_cpu.status()))
+        resolved = tts.resolve_for_script({"tts": {
+            "providerId": "irodori-cpu", "model": "", "voice_mode": "id", "voice": "qwen-ref", "speed": 1.0,
+        }})
+        cpu_tts_cfg = tts.sanitize_tts_meta({"providerId": "irodori-cpu", "model": "irodori-tts-v5-mf", "voice_mode": "id", "voice": "qwen-ref"})
+        wav_cpu = tts.synthesize(resolved["provider"], cpu_tts_cfg, "自動起動の合成テスト")
+        synth_req = [e for e in cpu_events() if e.get("cmd") == "request" and "audio/speech" in e.get("path", "")]
+        check("cpu: synthesize auto-starts managed serve and posts CPU body",
+              wav_cpu[:4] == b"RIFF"
+              and len([e for e in cpu_events() if e.get("cmd") == "serve"]) == 2
+              and len(synth_req) == 2
+              and synth_req[-1]["body"].get("input") == "自動起動の合成テスト"
+              and synth_req[-1]["body"].get("voice") == "qwen-ref"
+              and "speed" not in synth_req[-1]["body"],
+              (len([e for e in cpu_events() if e.get("cmd") == "serve"]), synth_req[-1:] if synth_req else None))
+        # 停止後: 未導入（明示 env 不正）はネットワークに出ず明確なエラー
+        tts_cpu.stop_server()
+        os.environ["CUTLINE_IRODORI_CPU_BIN"] = str(data_dir / "no-such-irodori-cpu")
+        j_missing_test = client.post("/api/tts/test", json={"provider": {"id": "irodori-cpu"}}).json()
+        r_missing_prev = client.post("/api/tts/preview?format=json", json={
+            "provider": {"id": "irodori-cpu"}, "tts": {"voice_mode": "id", "voice": "qwen-ref"},
+        }).json()
+        j_missing_start = client.post("/api/tts/start", json={"provider": {"id": "irodori-cpu"}}).json()
+        check("cpu: missing binary returns explicit not_installed error without download/network",
+              j_missing_test.get("ok") is False and j_missing_test.get("state") == "not_installed"
+              and "irodori-cpu" in j_missing_test.get("message", "")
+              and r_missing_prev.get("ok") is False and r_missing_prev.get("state") == "not_installed"
+              and j_missing_start.get("ok") is False and j_missing_start.get("state") == "not_installed"
+              and "見つかりません" in j_missing_test.get("message", ""),
+              (j_missing_test, r_missing_prev, j_missing_start))
+        # 既存 provider（irodori-openai）は影響なし: 既定テンプレート・順序に含まれる
+        check("cpu: existing irodori-openai still default template and converter unchanged",
+              tts.TEMPLATES["irodori-openai"]["base_url"] == "http://127.0.0.1:8088"
+              and tts.TEMPLATES["irodori-openai"]["model"] == "irodori-tts"
+              and "irodori-cpu" in [p["id"] for p in tts.list_providers()["providers"]])
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        tb = traceback.format_exc()
+        print(tb, file=sys.stderr)
+        check("cpu probe crashed", False, tb[-800:])
+    finally:
+        try:
+            import tts_cpu as _tc
+            _tc.stop_server()
+        except Exception:
+            pass
+        for k, v in cpu_old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     srv.shutdown()
     ok = all(bool(x[1]) for x in results)

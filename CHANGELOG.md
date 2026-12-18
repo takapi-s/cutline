@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 （次のリリースに向けた変更はここに追記する）
 
+### Added
+
+- 内蔵 TTS プロバイダ **`irodori-cpu`（Irodori CPU（内蔵））** を追加。`server/tts_cpu.py` が
+  `nyosegawa/irodori-cpu` v0.2.0 バイナリ（Apache-2.0）とモデル（MIT）の配置・初回取得・声ファイル生成・
+  loopback の空きポート serve 起動・health 待ち・アイドル自動停止・ログ（`<DATA_DIR>/tts/irodori-cpu/serve.log`）を管理する。
+  初回のみ約 1.7GB のモデルを取得し、CPU 実測 14.3 倍速（18 行 114.4 秒を 8.0 秒、Ryzen 5 7640HS）。
+  既存プロバイダ（irodori-openai / qwen3tts / openai）の挙動とデフォルト選択は不変。
+- UI のプロバイダ一覧・テンプレート・声一覧に Irodori CPU（内蔵）を追加し、登録済み声名（例: `qwen-ref`）を選択可能に。
+  詳細画面ではベース URL / モデルを内部管理として編集不可にした。
+- `tests/helpers/tts_probe.py` にモック irodori-cpu バイナリ（ネットワーク・実モデル不使用）による
+  一覧/声一覧/非同期起動/preview/synth/アイドル停止/未導入時エラーの probe を追加（124 checks）。
+- ドキュメント（README / USAGE / DEVELOPMENT / ARCHITECTURE / FORMATS / tech-stack）に内蔵 CPU TTS の
+  仕組み・初回ダウンロード・ライセンス（Apache-2.0 / MIT）・オフライン時の挙動を追記。
+
 ## [0.1.0] - 2026-12-18
 
 初回リリース。字幕タイムライン編集・TTS・音声ミックス・ffmpeg レンダー・同時編集・Hermes Desktop 統合を同梱した

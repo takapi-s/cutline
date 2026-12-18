@@ -2090,6 +2090,7 @@ function VideoPicker({
 var TTS_START_POLL_MS = 1500;
 var TTS_PROVIDER_LABELS = {
   "irodori-openai": "Irodori-TTS",
+  "irodori-cpu": "Irodori CPU（内蔵）",
   qwen3tts: "Qwen3-TTS（ローカル）",
   openai: "OpenAI互換",
   voicevox: "VOICEVOX"
@@ -2101,6 +2102,17 @@ var TTS_TEMPLATES_CLIENT = {
     name: "Irodori-TTS",
     base_url: "http://127.0.0.1:8088",
     model: "irodori-tts",
+    api_key_env: "",
+    enabled: true,
+    supports_speed: true,
+    coming_soon: false
+  },
+  "irodori-cpu": {
+    id: "irodori-cpu",
+    kind: "irodori-openai",
+    name: "Irodori CPU（内蔵）",
+    base_url: "",
+    model: "irodori-tts-v5-mf",
     api_key_env: "",
     enabled: true,
     supports_speed: true,
@@ -2226,20 +2238,28 @@ function ttsStartTimeoutOf(provider, form) {
   if (!Number.isFinite(val) || val < 1) return 300;
   return Math.min(600, Math.max(1, Math.round(val)));
 }
+function ttsIsCpu(provider, form) {
+  return Boolean(provider && provider.id === "irodori-cpu" || form && form.id === "irodori-cpu");
+}
 function ttsLifecycleInfo(provider, form) {
   const p = provider || {};
   const lc = p.lifecycle || {};
+  const cpu = ttsIsCpu(provider, form);
   let hasStart;
   let hasStop;
-  if (form) {
+  if (form && !cpu) {
     hasStart = String(form.start_command || "").trim() !== "";
     hasStop = String(form.stop_command || "").trim() !== "";
   } else {
     hasStart = Boolean(lc.has_start_command !== void 0 ? lc.has_start_command : Array.isArray(p.start_command) && p.start_command.length);
     hasStop = Boolean(lc.has_stop_command !== void 0 ? lc.has_stop_command : Array.isArray(p.stop_command) && p.stop_command.length);
+    if (cpu) {
+      hasStart = true;
+      hasStop = true;
+    }
   }
   const starting = lc.starting === true || p.starting === true;
-  const configured = hasStart || hasStop || starting;
+  const configured = cpu || hasStart || hasStop || starting;
   const running = lc.running === true || p.running === true;
   if (!configured) {
     return { configured: false, hasStart: false, hasStop: false, running: null, starting: false, state: "unset", label: "未設定" };
@@ -2265,6 +2285,7 @@ function ttsWillWaitStart(provider, form) {
   const lc = p.lifecycle || {};
   if (!p || !p.id && !form) return false;
   const running = lc.running === true || p.running === true;
+  if (ttsIsCpu(provider, form)) return !running;
   if ((lc.starting === true || p.starting === true) && !running) return true;
   const hasStart = form ? String(form.start_command || "").trim() !== "" : Boolean(lc.has_start_command !== void 0 ? lc.has_start_command : Array.isArray(p.start_command) && p.start_command.length);
   if (!hasStart) return false;
@@ -2373,6 +2394,19 @@ function buildTtsMeta(form, provider) {
   if (speedChecked && (!Number.isFinite(speedRaw) || speedRaw <= 0)) return { error: "速度は正の数値で指定してください" };
   const speed = speedChecked ? speedRaw : 1;
   if (kind === "irodori-openai") {
+    if (provider.id === "irodori-cpu") {
+      const v2 = String(form.voice || "").trim();
+      if (!v2) return { error: "声IDを入力してください（登録済みの声）" };
+      return {
+        value: {
+          providerId: "irodori-cpu",
+          model: model || provider.model || "irodori-tts-v5-mf",
+          voice_mode: "id",
+          voice: v2,
+          speed
+        }
+      };
+    }
     const mode = form.voice_mode || "id";
     const out = { providerId: "irodori-openai", model: model || "irodori-tts", voice_mode: mode, speed };
     if (mode === "caption") {
@@ -2403,6 +2437,11 @@ function buildTtsMeta(form, provider) {
 }
 function ttsDetailProbeMeta(kind, form, voices) {
   if (kind === "qwen3tts") return { voice_mode: "id", voice: "Ono_Anna", instruct: "" };
+  if (form && form.id === "irodori-cpu") {
+    const list = Array.isArray(voices) ? voices : [];
+    const first2 = list.find((v) => v && v.id && v.id !== "none") || list[0];
+    return { voice_mode: "id", voice: String(first2 && first2.id || "qwen-ref"), speed: 1 };
+  }
   if (kind === "irodori-openai") {
     return { voice_mode: "caption", voice: "none", voice_caption: "落ち着いた声", speed: 1 };
   }
@@ -3284,6 +3323,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
   const providerOptions = providers.filter((p) => p && p.configured && p.enabled && !p.coming_soon);
   const activeVoiceProvider = currentVoiceProvider;
   const activeKind = activeVoiceProvider ? activeVoiceProvider.kind || activeVoiceProvider.id : "";
+  const activeIsCpu = Boolean(activeVoiceProvider && activeVoiceProvider.id === "irodori-cpu");
   const currentVoiceInvalid = Boolean(voiceForm.providerId) && !providerOptions.some((p) => p.id === voiceForm.providerId);
   const currentInvalidLabel = (() => {
     if (!currentVoiceInvalid) return "";
@@ -3385,7 +3425,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
         ] }, "f-instr")
       ] }, "qwen-fields") : null,
       activeKind === "irodori-openai" ? jsxs("div", { className: "ce-tts-form", children: [
-        jsxs("div", { className: "ce-tts-field", children: [
+        !activeIsCpu ? jsxs("div", { className: "ce-tts-field", children: [
           jsx("label", { className: "ce-lbl", id: "ce-tts-lbl-mode", htmlFor: "ce-tts-f-mode", children: "声の指定（択一）" }, "l"),
           jsxs(Select, {
             value: voiceForm.voice_mode || "id",
@@ -3399,8 +3439,8 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
               ] }, "c")
             ]
           }, "modesel")
-        ] }, "f-mode"),
-        (voiceForm.voice_mode || "id") === "caption" ? jsxs("div", { className: "ce-tts-row", children: [
+        ] }, "f-mode") : null,
+        !activeIsCpu && (voiceForm.voice_mode || "id") === "caption" ? jsxs("div", { className: "ce-tts-row", children: [
           jsxs("div", { className: "ce-tts-field ce-tts-grow", children: [
             jsx("label", { className: "ce-lbl", htmlFor: "ce-tts-f-caption", children: "声の特徴（文章で指定）" }, "l"),
             jsx(Input, {
@@ -3423,7 +3463,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
               onChange: (e) => updateVoice({ style_caption: e.target.value })
             }, "i2")
           ] }, "f-style")
-        ] }, "cap-fields") : (voiceForm.voice_mode || "id") === "ref" ? jsxs("div", { className: "ce-tts-row", children: [
+        ] }, "cap-fields") : !activeIsCpu && (voiceForm.voice_mode || "id") === "ref" ? jsxs("div", { className: "ce-tts-row", children: [
           jsxs("div", { className: "ce-tts-field ce-tts-grow", children: [
             jsx("label", { className: "ce-lbl", htmlFor: "ce-tts-f-ref", children: "参照音声（サーバーから見えるパス）" }, "l"),
             jsx(Input, {
@@ -3450,7 +3490,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
           ] }, "f-refstyle")
         ] }, "ref-fields") : jsxs("div", { className: "ce-tts-row", children: [
           jsxs("div", { className: "ce-tts-field ce-tts-grow", children: [
-            jsx("label", { className: "ce-lbl", id: "ce-tts-lbl-voice", htmlFor: "ce-tts-f-voice", children: "声ID" }, "l"),
+            jsx("label", { className: "ce-lbl", id: "ce-tts-lbl-voice", htmlFor: "ce-tts-f-voice", children: activeIsCpu ? "登録済みの声（内蔵）" : "声ID" }, "l"),
             voicesState.supported && voicesState.voices.length ? jsxs(Select, {
               value: voiceForm.voice || "",
               onValueChange: (v) => updateVoice({ voice: v }),
@@ -3461,7 +3501,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
                   "aria-labelledby": "ce-tts-lbl-voice",
                   "aria-describedby": "ce-tts-h-voice",
                   "aria-label": "登録済み声ID",
-                  children: jsx(SelectValue, { placeholder: "声を選択" })
+                  children: jsx(SelectValue, { placeholder: activeIsCpu ? "例: qwen-ref" : "声を選択" })
                 }, "t"),
                 jsxs(SelectContent, {
                   children: voicesState.voices.map((v) => jsx(SelectItem, { value: v.id, children: v.name || v.id }, v.id))
@@ -3471,7 +3511,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
               id: "ce-tts-f-voice",
               className: "ce-tts-input",
               value: voiceForm.voice,
-              placeholder: "例: calm-low-f",
+              placeholder: activeIsCpu ? "例: qwen-ref" : "例: calm-low-f",
               "aria-label": "声ID",
               "aria-describedby": "ce-tts-h-voice",
               onChange: (e) => updateVoice({ voice: e.target.value })
@@ -3622,6 +3662,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
     }, pid);
   });
   const detailKind = detailForm ? detailForm.kind : "";
+  const detailIsCpu = Boolean(detailForm && detailForm.id === "irodori-cpu");
   const detailProvider = detailForm ? providerById(detailForm.id) : null;
   const detailLifecycleInfo = detailForm ? ttsLifecycleInfo(detailProvider || { id: detailForm.id, kind: detailForm.kind }, detailForm) : null;
   const detailBodyChildren = !detailForm ? jsx("div", { className: "ce-tts-note", children: "プロバイダ一覧から設定する項目を選んでください。" }, "placeholder") : [
@@ -3631,7 +3672,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
     ] }, "dhead"),
     jsx("div", {
       className: "ce-tts-note" + (!detailProvider || !detailProvider.configured ? " is-onboarding" : ""),
-      children: detailKind === "irodori-openai" ? "Irodori-TTS-Server を起動 → ベースURLを入力 → 接続テスト → 試聴 → 設定を保存。Cutline は起動コマンド未設定ならサーバーを起動しません。下の「詳細設定」で起動コマンドを設定すると、使うときだけ起動します。" : detailKind === "qwen3tts" ? "ローカルの Qwen3-TTS サーバーの URL（例: http://127.0.0.1:8140/v1/tts）を指定します。下の「詳細設定」で起動コマンドを設定すると、使うときだけ起動します。" : detailKind === "openai" ? "OpenAI 互換の /v1/audio/speech を提供するサーバーを指定します。" : "VOICEVOX は今後対応予定です。"
+      children: detailIsCpu ? "内蔵 irodori-cpu（irodori-openai と同じ /v1/audio/speech 互換）を Cutline が自動で配置・起動・停止します。初回はバイナリとモデル（約1.7GB）を取得します。声は voices フォルダの *.wav から .voice.gguf を生成して登録します。" : detailKind === "irodori-openai" ? "Irodori-TTS-Server を起動 → ベースURLを入力 → 接続テスト → 試聴 → 設定を保存。Cutline は起動コマンド未設定ならサーバーを起動しません。下の「詳細設定」で起動コマンドを設定すると、使うときだけ起動します。" : detailKind === "qwen3tts" ? "ローカルの Qwen3-TTS サーバーの URL（例: http://127.0.0.1:8140/v1/tts）を指定します。下の「詳細設定」で起動コマンドを設定すると、使うときだけ起動します。" : detailKind === "openai" ? "OpenAI 互換の /v1/audio/speech を提供するサーバーを指定します。" : "VOICEVOX は今後対応予定です。"
     }, "guide"),
     detailLifecycleInfo ? jsx("div", {
       className: "ce-tts-status ce-tts-life-status" + (detailLifecycleInfo.state === "running" ? " is-ok" : detailLifecycleInfo.state === "stopped" || detailLifecycleInfo.state === "starting" ? " is-pending" : " is-idle"),
@@ -3657,7 +3698,8 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
           value: detailForm.base_url,
           "aria-label": "ベースURL",
           "aria-describedby": "ce-tts-d-base-hint",
-          placeholder: detailKind === "irodori-openai" ? "http://127.0.0.1:8088" : "http://127.0.0.1:8140/v1/tts",
+          placeholder: detailIsCpu ? "内蔵管理（自動）" : detailKind === "irodori-openai" ? "http://127.0.0.1:8088" : "http://127.0.0.1:8140/v1/tts",
+          disabled: detailIsCpu,
           onChange: (e) => updateDetail({ base_url: e.target.value })
         }, "base"),
         jsx("span", { className: "ce-tts-hint", id: "ce-tts-d-base-hint", children: "127.0.0.1 は Cutline のバックエンドが動くマシンを指します。" }, "h")
@@ -3669,7 +3711,8 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
           className: "ce-tts-input",
           value: detailForm.model,
           "aria-label": "APIモデル名（model）",
-          placeholder: detailKind === "irodori-openai" ? "irodori-tts" : "tts-1",
+          placeholder: detailIsCpu ? "irodori-tts-v5-mf" : detailKind === "irodori-openai" ? "irodori-tts" : "tts-1",
+          disabled: detailIsCpu,
           onChange: (e) => updateDetail({ model: e.target.value })
         }, "model")
       ] }, "f-model") : null,
@@ -3693,7 +3736,7 @@ function TtsPanel({ ctx, meta, docKey, rootSizeW, canApply, docDirty, onClose, o
           placeholder: "例: IRODORI_TTS_TOKEN",
           onChange: (e) => updateDetail({ api_key_env: e.target.value })
         }, "env"),
-        jsx("span", { className: "ce-tts-hint", id: "ce-tts-d-env-hint", children: "APIキー本体は入力しません。サーバー側の環境変数名だけを保存し、送信時に読み込みます。" }, "h")
+        jsx("span", { className: "ce-tts-hint", id: "ce-tts-d-env-hint", children: detailIsCpu ? "内蔵 irodori-cpu はローカル接続のため認証用の環境変数名は不要です。" : "APIキー本体は入力しません。サーバー側の環境変数名だけを保存し、送信時に読み込みます。" }, "h")
       ] }, "f-env"),
       jsxs("label", { className: "ce-tts-switchrow", htmlFor: "ce-tts-d-enabled", children: [
         jsx(Switch, {

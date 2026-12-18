@@ -166,6 +166,7 @@ let ttsProviders = [
   { id: 'irodori-openai', kind: 'irodori-openai', name: 'Irodori-TTS', base_url: 'http://127.0.0.1:8088', model: 'irodori-tts', api_key_env: '', api_key_env_set: false, enabled: true, supports_speed: true, configured: true, coming_soon: false, updated_at: '2026-12-16T00:00:00Z' },
   { id: 'qwen3tts', kind: 'qwen3tts', name: 'Qwen3-TTS（ローカル）', base_url: 'http://127.0.0.1:8140/v1/tts', model: '', api_key_env: '', api_key_env_set: false, enabled: true, supports_speed: false, configured: true, coming_soon: false, updated_at: '2026-12-16T00:00:00Z' },
   { id: 'openai', kind: 'openai', name: 'OpenAI互換カスタム', base_url: 'http://127.0.0.1:8000/v1', model: 'tts-1', api_key_env: '', api_key_env_set: false, enabled: false, supports_speed: false, configured: false, coming_soon: false, updated_at: '' },
+  { id: 'irodori-cpu', kind: 'irodori-openai', name: 'Irodori CPU（内蔵）', base_url: '', model: 'irodori-tts-v5-mf', api_key_env: '', api_key_env_set: false, enabled: true, supports_speed: true, configured: true, coming_soon: false, start_command: [], stop_command: [], start_timeout_seconds: 300, idle_stop_seconds: 600, updated_at: '2026-12-18T00:00:00Z', lifecycle: { configured: true, has_start_command: true, has_stop_command: true, running: false, starting: false, start_error: '', started_by_us: false, start_timeout_seconds: 300, idle_stop_seconds: 600 } },
   { id: 'voicevox', kind: 'voicevox', name: 'VOICEVOX', base_url: '', model: '', api_key_env: '', api_key_env_set: false, enabled: false, supports_speed: false, configured: false, coming_soon: true, updated_at: '' },
 ]
 const EXISTING_SCRIPTS = new Set(['taken'])
@@ -368,6 +369,11 @@ function fakeRest(pathname, opts = {}) {
       return Promise.resolve({ ok: true, supported: true, providerId: p, voices: [
         { id: 'none', name: '指定なし（none）' },
         { id: 'calm-low-f', name: '落ち着いた低めの女性' }, { id: 'bright-m', name: '明るい男性' },
+      ] })
+    }
+    if (p === 'irodori-cpu') {
+      return Promise.resolve({ ok: true, supported: true, providerId: p, voices: [
+        { id: 'none', name: '指定なし（none）' }, { id: 'qwen-ref', name: 'qwen-ref' },
       ] })
     }
     return Promise.resolve({ ok: true, supported: false, providerId: p, voices: [] })
@@ -2156,6 +2162,8 @@ async function waitLoaded() {
   assert.ok(itemIro.querySelector('.ce-tts-dot'), 'status dot present')
   const itemVV = rootEl.querySelector('.ce-tts-item[data-provider="voicevox"]')
   assert.ok(itemVV && itemVV.disabled && itemVV.textContent.includes('今後対応予定'), 'voicevox disabled / 今後対応予定')
+  const itemCpu = rootEl.querySelector('.ce-tts-item[data-provider="irodori-cpu"]')
+  assert.ok(itemCpu && itemCpu.textContent.includes('Irodori CPU（内蔵）'), 'CPU provider listed with Irodori label')
   const addBtn = ttsBtn('＋ 音声プロバイダを追加')
   assert.ok(addBtn, 'add provider button')
   await click(addBtn)
@@ -2164,6 +2172,8 @@ async function waitLoaded() {
   const tplOpen = rootEl.querySelector('.ce-tts-template[data-template="openai"]')
   assert.ok(tplVV && tplVV.disabled, 'VOICEVOX template disabled')
   assert.ok(tplOpen, 'OpenAI-compatible template available')
+  const tplCpu = rootEl.querySelector('.ce-tts-template[data-template="irodori-cpu"]')
+  assert.ok(tplCpu && tplCpu.textContent.includes('Irodori CPU（内蔵）'), 'CPU template available')
 
   // 4) 詳細: 保存前の入力でも接続テスト・試聴できる／入力変更で未確認へ
   await ensureDetail('irodori-openai')

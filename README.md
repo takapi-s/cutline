@@ -10,6 +10,7 @@ Hermes Desktop のフルページ／右パネルとエージェントツール�
 - **字幕タイムライン編集**: ドラッグ・キーボード・行一覧・字幕タブで行の時刻/文言/位置/サイズ/色を編集（Space 再生、Undo/Redo、自動保存）
 - **プレビュー**: 動画に同期した行音声の再生、波形ピーク表示、Web Audio + rAF 同期
 - **TTS**: Irodori-TTS / Qwen3-TTS / OpenAI / VOICEVOX のプロバイダ切替、オンデマンド起動・自動停止、行音声キャッシュ、試聴
+- **内蔵 CPU TTS（`irodori-cpu`）**: Irodori CPU（内蔵）を Cutline が配置・起動・停止まで管理。初回のみ公式バイナリと 1.7GB モデルを取得し、CPU 実測 14.3 倍速（18 行 114.4 秒を 8.0 秒）。バイナリは同梱しません（irodori-cpu: Apache-2.0 / モデル: MIT）
 - **音声ミックス & レンダー**: ゲーム音声/BGM/ダッキングの設定、ffmpeg filtergraph で `render.mp4` を生成
 - **同時編集**: revision による楽観ロック、行ロック、履歴、3-way マージ、エージェントツールとの協調
 - **Hermes 統合**: 右パネル（`openWorkspace`）／フルページ／`⌘K`／ステータスバー、`cutline_*` 9 ツール、同梱スキル `cutline:script-generation`
@@ -56,7 +57,7 @@ hermes plugins install <owner>/cutline --enable
 - **データの流れ**: デスクトップは `ctx.rest('/…')` → `/api/plugins/cutline/…` → 同梱エディタ（JSON プロキシ）。動画・音声などのバイナリは `/info` の `media_base` 経由で配信する。
 - **台本とプロジェクト**: `meta.source_video` / `meta.project_dir` が編集対象を決める。作業先の既定は `<DATA_DIR>/projects/<slug>-render`。
 - **同時編集**: `base_revision` 不一致は 409 `revision_conflict`。`locked` 行はツールから変更されず、変更履歴は `<script>.history.jsonl` に残る。
-- **TTS**: プロバイダは `tts.json` に登録し、API キーは環境変数名（`api_key_env`）のみ保存。起動/停止コマンドは許可された argv のみ。
+- **TTS**: プロバイダは `tts.json` に登録し、API キーは環境変数名（`api_key_env`）のみ保存。起動/停止コマンドは許可された argv のみ。内蔵 `irodori-cpu` は接続先・起動・停止を内部管理する（詳細は [docs/USAGE.md](docs/USAGE.md)）。
 - **環境変数**: すべて任意（`CUTLINE_DATA_DIR`, `CUTLINE_EDITOR_BASE`, `EDITOR_HOST`, `CUTLINE_MEDIA_BASE`, TTS 用など）。既定は個人パス・固定 IP に依存しない。
 
 ## データ形式
@@ -75,6 +76,7 @@ hermes plugins install <owner>/cutline --enable
 GitHub Actions CI、private → public 同期の手順は [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) に集約している。
 
 - 設計判断（制約 → 候補 → 採用 → 捨てた理由 → 再検討トリガー）: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- 技術スタックと選定理由: [`docs/tech-stack.md`](docs/tech-stack.md)
 - 開発・検証コマンド: [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
 - データ形式: [`docs/FORMATS.md`](docs/FORMATS.md)
 - 変更履歴: [`CHANGELOG.md`](CHANGELOG.md)
@@ -103,3 +105,6 @@ GitHub Actions CI、private → public 同期の手順は [`docs/DEVELOPMENT.md`
 ## ライセンス
 
 MIT（[`LICENSE`](LICENSE)）。変更履歴は [`CHANGELOG.md`](CHANGELOG.md) を参照。
+
+内蔵 TTS は第三者ソフトを同梱せず、初回利用時に `nyosegawa/irodori-cpu` v0.2.0 のバイナリ（Apache-2.0）と
+モデル `irodori-tts-v5-mf`（MIT）を取得します。詳細は [`docs/USAGE.md`](docs/USAGE.md) の TTS 節を参照してください。

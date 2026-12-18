@@ -18,7 +18,7 @@ Hermes 内で字幕の生成・修正・音声合成・書き出しまでを完�
 | openapi-typescript | `api/openapi.json` からフロントの型 `desktop/src/api-types.ts` を生成し契約を一致させる |
 | JSON + revision | 台本の正本（`schema: 1`）。AI・人・Git のすべてから読み書きしやすい |
 | ffmpeg / ffprobe | filtergraph で映像・音声・字幕を合成し `render.mp4` を生成、尺の実測 |
-| TTS HTTP アダプタ | 任意の TTS サーバー（OpenAI 互換・Qwen3 互換・VOICEVOX 等）をオンデマンド起動／自動停止で利用 |
+| TTS HTTP アダプタ + 内蔵 CPU TTS | 任意の TTS サーバー（OpenAI 互換・Qwen3 互換・VOICEVOX 等）をオンデマンド起動／自動停止で利用。`irodori-cpu`（Apache-2.0 バイナリ + MIT モデル）を `server/tts_cpu.py` が配置・起動・停止まで管理（同梱せず初回取得） |
 | Web Audio + requestAnimationFrame | プレビュー再生時の行音声ミックス・ダッキングとタイムライン同期 |
 | pytest + Node probes | 単体テスト、実ブラウザ probe（Playwright）、クリーンインストール E2E |
 | uv / npm / GitHub Actions | 依存固定（`uv.lock`・`package-lock.json`）と 3 ジョブ CI（python / frontend / browser） |
@@ -48,7 +48,8 @@ Hermes 内で字幕の生成・修正・音声合成・書き出しまでを完�
 ### 音声・映像処理
 
 - レンダー: [`server/make_longform.py`](../server/make_longform.py)（ffmpeg filtergraph）
-- TTS: [`server/tts.py`](../server/tts.py)（プロバイダ定義・検証）、[`server/synth_worker.py`](../server/synth_worker.py)（行音声の順次生成）
+- TTS: [`server/tts.py`](../server/tts.py)（プロバイダ定義・検証）、[`server/tts_cpu.py`](../server/tts_cpu.py)（内蔵 irodori-cpu のバイナリ/モデル/声/serve 管理）、[`server/synth_worker.py`](../server/synth_worker.py)（行音声の順次生成）
+- 内蔵 CPU TTS（`irodori-cpu`）: `nyosegawa/irodori-cpu` v0.2.0 を利用。バイナリは同梱せず初回のみ GitHub Releases から `SHA256SUMS` 照合付きで取得し、モデル（`irodori-tts-v5-mf`、約 1.7GB、MIT）は `~/.cache/speech.cpp/models` を再利用する。声は `<DATA_DIR>/tts/irodori-cpu/voices/*.wav` から `.voice.gguf` を生成し、loopback の空きポートで serve を 1 本だけ起動して health 待ち・アイドル停止する。CPU 実測 14.34 倍速（18 行 114.4 秒を 8.0 秒、Ryzen 5 7640HS）で、GPU サーバーを用意できない環境の選択肢になる。初回取得にはネットワークと約 1.7GB の容量が必要で、登録済み声 ID のみ対応（`voice_caption` / `ref_wav` 非対応）。
 - 行音声キャッシュ: [`server/line_audio_cache.py`](../server/line_audio_cache.py)（テキスト＋TTS 設定の hash 一致のみ有効）
 
 ### Hermes 統合
@@ -61,6 +62,7 @@ Hermes 内で字幕の生成・修正・音声合成・書き出しまでを完�
 
 - Python: [`pyproject.toml`](../pyproject.toml) / [`uv.lock`](../uv.lock)
 - Node: [`package.json`](../package.json) / [`package-lock.json`](../package-lock.json)
+- 実行時に任意で取得する第三者ソフト（非同梱）: `nyosegawa/irodori-cpu` v0.2.0（Apache-2.0）、モデル `irodori-tts-v5-mf`（MIT）。
 
 ## 比較に使った公式資料
 

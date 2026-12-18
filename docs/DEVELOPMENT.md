@@ -39,6 +39,15 @@ node tests/helpers/ui_browser_probe.mjs
 - `openapi-typescript@7.13.0` の peerDependency は `typescript@^5.x` だが、この repo は TypeScript 6.0.3 を固定しているため、`package.json` の `overrides` で `openapi-typescript` の typescript を root の `$typescript` に揃えている（`npm ci` を `--legacy-peer-deps` 無しで通すため。生成 CLI は TypeScript 6 で動作確認済み）。
 - `ui_browser_probe.mjs` / `plugin_render_probe.mjs` は `npm ci` 後のローカル `node_modules` を優先利用し、従来の `CE_PNPM_DIR` / `CE_HERMES_AGENT_DIR`（hermes-agent の pnpm ストア）経路にもフォールバックする。Chromium が未取得なら `npx playwright install chromium`（ユーザー領域のみ）を実行する。
 
+### 内蔵 irodori-cpu のテスト（ネットワーク・実モデル不使用）
+
+`tests/helpers/tts_probe.py` は一時 `CUTLINE_DATA_DIR` とモックの `irodori-cpu` バイナリ（Python スクリプト）で、
+プロバイダ一覧・`GET /api/tts/voices`・`POST /api/tts/start`（非同期起動）・`preview`・保存済み設定からの `synthesize`
+自動起動・`idle_stop_seconds` 停止・未導入時（`CUTLINE_IRODORI_CPU_BIN` 不在）の明示エラーを検証する（124 checks）。
+モックは `CUTLINE_IRODORI_CPU_CACHE_DIR` 配下にダミー .gguf を書き、`serve` は localhost の HTTP スタブとして動作する。
+実バイナリ・実モデル・GitHub Releases・実ネットワークには出ない。初回取得処理を変更した場合は、
+一時ディレクトリで `CUTLINE_IRODORI_CPU_RELEASE` とモック HTTP を使う追加テストを行い、実データを触らないこと。
+
 ### クリーンインストール E2E
 
 一時ディレクトリを HOME / `CUTLINE_DATA_DIR` にし、個人の `~/.hermes/cutline`・systemd・8770 を使わずに、public プラグインを一時 profile へ配置して一連の操作を検証する（空きポートを動的確保、ローカルモック TTS と `ffmpeg` のダミー動画のみ、ネットワーク・GPU 不要）。

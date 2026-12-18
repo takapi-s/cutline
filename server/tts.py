@@ -5,7 +5,7 @@
   台本ごとに使う声は台本 JSON の ``meta.tts`` に保存する。
 - 秘密値（API キー本体）は保存・応答・ログに出さない。認証は「環境変数名」だけを保存し、
   リクエスト時に ``os.environ`` から読む。
-- プロバイダ種類: irodori-openai / qwen3tts / openai（voicevox は今後対応予定・保存不可）。
+- プロバイダ種類: irodori-openai / irodori-cpu（内蔵・irodori-openai と同プロトコル） / qwen3tts / openai（voicevox は今後対応予定・保存不可）。
 - ``make_longform.py`` と ``app.py`` の双方から使う。
 """
 from __future__ import annotations
@@ -30,6 +30,8 @@ import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
+
+import tts_cpu
 
 SCHEMA_VERSION = 1
 TTS_SR = 24000
@@ -89,6 +91,17 @@ TEMPLATES: dict[str, dict] = {
         "supports_speed": False,
         "coming_soon": False,
     },
+    "irodori-cpu": {
+        "id": "irodori-cpu",
+        "kind": "irodori-openai",  # 同じ /v1/audio/speech 互換プロトコル。id で内蔵管理を識別する
+        "name": "Irodori CPU（内蔵）",
+        "base_url": "",  # 内部管理（serve の loopback ポートを実行時に解決）
+        "model": "irodori-tts-v5-mf",
+        "api_key_env": "",
+        "enabled": True,
+        "supports_speed": True,
+        "coming_soon": False,
+    },
     "voicevox": {
         "id": "voicevox",
         "kind": "voicevox",
@@ -100,8 +113,8 @@ TEMPLATES: dict[str, dict] = {
         "coming_soon": True,
     },
 }
-ORDER = ["irodori-openai", "qwen3tts", "openai", "voicevox"]
-ALLOWED_IDS = ("irodori-openai", "qwen3tts", "openai")
+ORDER = ["irodori-openai", "qwen3tts", "openai", "irodori-cpu", "voicevox"]
+ALLOWED_IDS = ("irodori-openai", "qwen3tts", "openai", "irodori-cpu")
 # オンデマンド起動・自動停止（lifecycle）の既定値
 DEFAULT_START_TIMEOUT = 300   # 1〜600 秒
 DEFAULT_IDLE_STOP = 600       # 0（自動停止なし）または 60〜7200 秒
@@ -379,7 +392,11 @@ def sanitize_provider(raw: dict, *, require_id: bool = True) -> dict:
         raise ValueError(f"不明なプロバイダIDです: {pid}")
     tpl = TEMPLATES[pid]
     kind = str(raw.get("kind") or tpl["kind"]).strip()
-    if kind != tpl["kind"]:
+    if pid == "irodori-cpu":
+        if kind not in ("irodori-openai", "irodori-cpu"):
+            raise ValueError("プロバイダの種類とIDが一致しません")
+        kind = tpl["kind"]
+    elif kind != tpl["kind"]:
         raise ValueError("プロバイダの種類とIDが一致しません")
     name = str(raw.get("name") or tpl["name"]).strip()
     if not name:
@@ -387,8 +404,12 @@ def sanitize_provider(raw: dict, *, require_id: bool = True) -> dict:
     if any(ord(c) < 32 for c in name):
         raise ValueError("表示名に制御文字は使えません")
     name = name[:80]
-    base_url = _clean_base_url(raw.get("base_url", tpl["base_url"]))
-    api_key_env = _validate_env_name(raw.get("api_key_env", ""))
+    if pid == "irodori-cpu":
+        base_url = ""
+        api_key_env = ""
+    else:
+        base_url = _clean_base_url(raw.get("base_url", tpl["base_url"]))
+        api_key_env = _validate_env_name(raw.get("api_key_env", ""))
     if pid == "qwen3tts":
         model = ""
     else:
@@ -397,13 +418,18 @@ def sanitize_provider(raw: dict, *, require_id: bool = True) -> dict:
             raise ValueError("モデル名を入力してください")
     enabled = raw.get("enabled")
     enabled = True if enabled is None else bool(enabled)
-    if pid == "irodori-openai":
+    if pid in ("irodori-openai", "irodori-cpu"):
         supports_speed = True
     else:
         default_speed = bool(tpl.get("supports_speed", False))
         supports_speed = bool(raw.get("supports_speed", default_speed))
-    start_command = _clean_command(raw.get("start_command", []), "start_command")
-    stop_command = _clean_command(raw.get("stop_command", []), "stop_command")
+    if pid == "irodori-cpu":
+        # 起動・停止は tts_cpu が管理する（ユーザー指定のコマンドは使わない）
+        start_command = []
+        stop_command = []
+    else:
+        start_command = _clean_command(raw.get("start_command", []), "start_command")
+        stop_command = _clean_command(raw.get("stop_command", []), "stop_command")
     start_timeout = _clean_timeout_setting(
         raw.get("start_timeout_seconds"), DEFAULT_START_TIMEOUT, 1, 600, "start_timeout_seconds"
     )
@@ -429,6 +455,82 @@ def sanitize_provider(raw: dict, *, require_id: bool = True) -> dict:
 
 def _public_provider(pid: str, saved: dict | None) -> dict:
     tpl = TEMPLATES[pid]
+    if pid == "irodori-cpu":
+        st = tts_cpu.status()
+        if saved:
+            start_timeout = _stored_int(saved, "start_timeout_seconds", DEFAULT_START_TIMEOUT)
+            idle_stop = _stored_int(saved, "idle_stop_seconds", DEFAULT_IDLE_STOP)
+            running = bool(st.get("running"))
+            starting = bool(st.get("starting"))
+            start_error = str(st.get("start_error") or "")
+            lifecycle = {
+                "configured": True,
+                "has_start_command": True,
+                "has_stop_command": True,
+                "start_timeout_seconds": start_timeout,
+                "idle_stop_seconds": idle_stop,
+                "running": running,
+                "starting": starting,
+                "start_error": start_error,
+                "started_by_us": bool(st.get("started_by_us")),
+                "last_used": st.get("last_used"),
+            }
+            return {
+                "id": pid,
+                "kind": tpl["kind"],
+                "name": saved.get("name") or tpl["name"],
+                "base_url": str(st.get("base_url") or "") if running else "",
+                "model": saved.get("model") or tpl["model"],
+                "api_key_env": "",
+                "api_key_env_set": False,
+                "enabled": bool(saved.get("enabled", True)),
+                "supports_speed": True,
+                "start_command": [],
+                "stop_command": [],
+                "start_timeout_seconds": start_timeout,
+                "idle_stop_seconds": idle_stop,
+                "running": running,
+                "starting": starting,
+                "start_error": start_error,
+                "lifecycle": lifecycle,
+                "configured": True,
+                "coming_soon": False,
+                "updated_at": saved.get("updated_at") or "",
+            }
+        # 未設定テンプレート（管理画面から追加・保存できる）
+        return {
+            "id": pid,
+            "kind": tpl["kind"],
+            "name": tpl["name"],
+            "base_url": "",
+            "model": tpl["model"],
+            "api_key_env": "",
+            "api_key_env_set": False,
+            "enabled": True,
+            "supports_speed": True,
+            "start_command": [],
+            "stop_command": [],
+            "start_timeout_seconds": DEFAULT_START_TIMEOUT,
+            "idle_stop_seconds": DEFAULT_IDLE_STOP,
+            "running": False,
+            "starting": False,
+            "start_error": "",
+            "lifecycle": {
+                "configured": False,
+                "has_start_command": False,
+                "has_stop_command": False,
+                "start_timeout_seconds": DEFAULT_START_TIMEOUT,
+                "idle_stop_seconds": DEFAULT_IDLE_STOP,
+                "running": False,
+                "starting": False,
+                "start_error": "",
+                "started_by_us": False,
+                "last_used": None,
+            },
+            "configured": False,
+            "coming_soon": False,
+            "updated_at": "",
+        }
     if saved:
         start_cmd = _stored_command(saved, "start_command")
         stop_cmd = _stored_command(saved, "stop_command")
@@ -698,6 +800,20 @@ def _synthesize_qwen3(provider: dict, tts: dict, text: str, timeout: float) -> b
 def _openai_body(provider: dict, tts: dict, text: str, kind: str) -> dict:
     mode = str(tts.get("voice_mode") or "id")
     voice = str(tts.get("voice") or "")
+    if str(provider.get("id") or "") == "irodori-cpu":
+        body: dict = {
+            "model": str(tts.get("model") or provider.get("model") or "irodori-tts-v5-mf"),
+            "input": text,
+            "voice": voice or "none",
+            "response_format": "wav",
+        }
+        try:
+            speed = float(str(tts.get("speed") if tts.get("speed") is not None else 1.0))
+        except (TypeError, ValueError):
+            speed = 1.0
+        if math.isfinite(speed) and abs(speed - 1.0) > 1e-9:
+            body["speed"] = speed
+        return body
     if kind == "irodori-openai":
         if mode == "caption":
             voice = "none"
@@ -845,7 +961,9 @@ def synthesize(provider: dict, tts: dict, text: str, *, timeout: float | None = 
     kind = str(provider.get("kind") or "")
     tmo = SYNTH_TIMEOUT if timeout is None else timeout
     if not _skip_ready:
-        _ensure_ready_or_raise(provider, "render")
+        ready = _ensure_ready_or_raise(provider, "render")
+        if str(provider.get("id") or "") == "irodori-cpu" and isinstance(ready, dict) and ready.get("base_url"):
+            provider = {**provider, "base_url": ready["base_url"]}
     if kind == "voicevox":
         raise TtsError("unsupported", "VOICEVOX は今後対応予定です")
     if kind == "qwen3tts":
@@ -862,6 +980,10 @@ def synthesize(provider: dict, tts: dict, text: str, *, timeout: float | None = 
 def _probe_provider(provider: dict, *, timeout: float | None = None) -> dict:
     """lifecycle を一切起動せずに接続確認だけ行う（内部用）。"""
     timeout = TEST_TIMEOUT if timeout is None else timeout
+    if str(provider.get("id") or "") == "irodori-cpu":
+        if tts_cpu.is_healthy(timeout=min(float(timeout), 1.0)):
+            return {"ok": True, "state": "ok", "http_status": 200, "message": _MSG_OK_TEST}
+        return {"ok": False, "state": "unreachable", "message": _MSG_UNREACHABLE}
     # 種類別の確認先:
     # - Irodori: GET /health → /v1/models（実サーバは /health, /v1/models を提供。base ルートは 404 のため使わない）
     # - OpenAI 互換カスタム: /v1/models → base
@@ -1014,6 +1136,8 @@ def ensure_ready(provider: dict, purpose: str = "unknown", *, probe_timeout: flo
     戻り値: {ok, started, start_attempted, waited_seconds, check, running, started_by_us, ...}
     """
     pid = str(provider.get("id") or provider.get("kind") or "unknown")
+    if pid == "irodori-cpu":
+        return tts_cpu.ensure_running(provider, purpose)
     lock = _provider_lock(pid)
     try:
         pt = _probe_timeout() if probe_timeout is None else max(0.05, min(float(probe_timeout), 10.0))
@@ -1107,7 +1231,7 @@ def _sanitize_provider_request(raw: dict) -> dict:
         raise ValueError("VOICEVOX は今後対応予定です")
     if merged.get("id") not in ALLOWED_IDS:
         raise ValueError("プロバイダを選択してください")
-    if "base_url" not in raw or not str(raw.get("base_url") or "").strip():
+    if merged.get("id") != "irodori-cpu" and ("base_url" not in raw or not str(raw.get("base_url") or "").strip()):
         raise ValueError("ベースURLを入力してください")
     return sanitize_provider(merged)
 
@@ -1126,6 +1250,8 @@ def start_provider(raw: dict) -> dict:
     except ValueError as exc:
         return {"ok": False, "state": "invalid_config", "message": str(exc), "running": False, "starting": False, "started": False}
     pid = provider["id"]
+    if pid == "irodori-cpu":
+        return tts_cpu.start_async(provider)
     st = _state_snapshot(pid)
     if st.get("starting"):
         return {
@@ -1215,6 +1341,30 @@ def test_provider(raw: dict, *, timeout: float | None = None) -> dict:
     except ValueError as exc:
         return {"ok": False, "state": "invalid_config", "message": str(exc)}
     pid = provider["id"]
+    if pid == "irodori-cpu":
+        st = tts_cpu.status()
+        start_timeout = int(provider.get("start_timeout_seconds") or DEFAULT_START_TIMEOUT)
+        base_out = {
+            "started": False, "start_attempted": False, "waited_seconds": 0.0,
+            "start_timeout_seconds": start_timeout, "has_start_command": True,
+            "providerId": pid, "running": False, "starting": bool(st.get("starting")),
+            "started_by_us": bool(st.get("started_by_us")),
+        }
+        if st.get("running"):
+            if tts_cpu.is_healthy(timeout=min(float(timeout) if timeout is not None else _probe_timeout(), 1.0)):
+                tts_cpu.touch()
+                return {**base_out, "ok": True, "state": "ok", "http_status": 200,
+                        "message": _MSG_OK_TEST, "running": True, "starting": False}
+            return {**base_out, "ok": False, "state": "unreachable", "message": _MSG_UNREACHABLE}
+        err = tts_cpu.preflight_existing_error()
+        if err is not None:
+            return {**base_out, "ok": False, "state": err.state, "message": err.message, "detail": err.detail}
+        msg = ("サーバーを起動中です。起動完了までお待ちください" if st.get("starting")
+               else "サーバーが停止しています。起動してから接続テストしてください")
+        out = {**base_out, "ok": False, "state": "not_running", "message": msg}
+        if st.get("start_error"):
+            out["start_error"] = str(st["start_error"])
+        return out
     has_start = bool(provider.get("start_command"))
     probe = _probe_provider(provider, timeout=timeout if timeout is not None else _probe_timeout())
     now = _now()
@@ -1272,7 +1422,7 @@ def test_provider(raw: dict, *, timeout: float | None = None) -> dict:
     return out
 
 
-def _ensure_ready_or_raise(provider: dict, purpose: str) -> None:
+def _ensure_ready_or_raise(provider: dict, purpose: str) -> dict:
     res = ensure_ready(provider, purpose)
     if not res.get("ok"):
         raise TtsError(
@@ -1281,6 +1431,7 @@ def _ensure_ready_or_raise(provider: dict, purpose: str) -> None:
             http_status=res.get("http_status"),
             detail=res.get("detail") or "",
         )
+    return res
 
 
 def lifecycle_tick(*, now: float | None = None, store_file: Path | None = None) -> dict:
@@ -1336,6 +1487,17 @@ def lifecycle_tick(*, now: float | None = None, store_file: Path | None = None) 
             stopped.append(pid)
             if stop_error:
                 errors.append({"providerId": pid, "error": stop_error})
+    # 内蔵 irodori-cpu のアイドル停止（tts_cpu が serve を管理）
+    try:
+        cpu_saved = saved_providers.get("irodori-cpu") or {}
+        cpu_idle = _stored_int(cpu_saved, "idle_stop_seconds", DEFAULT_IDLE_STOP)
+        cpu_res = tts_cpu.idle_stop_tick(now=ts, idle_stop_seconds=cpu_idle)
+        if cpu_res.get("stopped"):
+            stopped.append("irodori-cpu")
+        if cpu_res.get("error"):
+            errors.append({"providerId": "irodori-cpu", "error": str(cpu_res["error"])})
+    except Exception:  # noqa: BLE001
+        pass
     return {"ok": not errors, "stopped": stopped, "errors": errors, "checked_at": ts}
 
 
@@ -1376,6 +1538,8 @@ def stop_lifecycle_monitor() -> None:
 
 def list_voices(provider: dict, *, timeout: float | None = None) -> dict:
     """声一覧（対応プロバイダのみ）。irodori-openai は GET /v1/audio/voices（OpenAI list 形式）を読む。"""
+    if str(provider.get("id") or "") == "irodori-cpu":
+        return tts_cpu.list_voices(str(provider.get("id")))
     kind = str(provider.get("kind") or "")
     if kind not in ("irodori-openai",):
         return {"ok": True, "supported": False, "voices": [], "providerId": provider.get("id")}
@@ -1445,27 +1609,46 @@ def preview(raw_provider: dict, raw_tts: dict, *, timeout: float | None = None) 
     if provider["kind"] != "qwen3tts" and mode == "id" and not tts["voice"].strip():
         raise TtsError("invalid_config", "声IDを入力してください")
     pid = provider["id"]
-    has_start = bool(provider.get("start_command"))
-    probe = _probe_provider(provider, timeout=_probe_timeout())
-    if not probe.get("ok"):
-        now = _now()
-        if has_start:
-            st = _update_lifecycle(pid, last_used=now, running=False, running_checked_at=now, last_probe_ok=False)
+    if pid == "irodori-cpu":
+        if mode != "id":
+            raise TtsError("invalid_config", "irodori-cpu は登録済みの声（voice_mode=id）のみ対応しています")
+        st = tts_cpu.status()
+        if st.get("running") and tts_cpu.is_healthy():
+            tts_cpu.touch()
+            provider = {**provider, "base_url": str(st.get("base_url") or "")}
+        else:
+            err = tts_cpu.preflight_existing_error()
+            if err is not None:
+                raise TtsError(err.state, err.message, detail=err.detail)
             starting = bool(st.get("starting"))
             msg = ("サーバーを起動中です。起動完了までお待ちください" if starting
                    else "サーバーが停止しています。起動してから試聴してください")
             extra = {"running": False, "starting": starting, "started_by_us": bool(st.get("started_by_us"))}
             if st.get("start_error"):
-                extra["start_error"] = st["start_error"]
+                extra["start_error"] = str(st["start_error"])
             raise TtsError("not_running", msg, extra=extra)
-        _update_lifecycle(pid, last_used=now, running=False, running_checked_at=now, last_probe_ok=False)
-        raise TtsError(
-            probe.get("state") or "unreachable",
-            probe.get("message") or _MSG_UNREACHABLE,
-            http_status=probe.get("http_status"),
-            detail=probe.get("detail") or "",
-        )
-    _update_lifecycle(pid, last_used=_now(), running=True, running_checked_at=_now(), last_probe_ok=True)
+    else:
+        has_start = bool(provider.get("start_command"))
+        probe = _probe_provider(provider, timeout=_probe_timeout())
+        if not probe.get("ok"):
+            now = _now()
+            if has_start:
+                st = _update_lifecycle(pid, last_used=now, running=False, running_checked_at=now, last_probe_ok=False)
+                starting = bool(st.get("starting"))
+                msg = ("サーバーを起動中です。起動完了までお待ちください" if starting
+                       else "サーバーが停止しています。起動してから試聴してください")
+                extra = {"running": False, "starting": starting, "started_by_us": bool(st.get("started_by_us"))}
+                if st.get("start_error"):
+                    extra["start_error"] = st["start_error"]
+                raise TtsError("not_running", msg, extra=extra)
+            _update_lifecycle(pid, last_used=now, running=False, running_checked_at=now, last_probe_ok=False)
+            raise TtsError(
+                probe.get("state") or "unreachable",
+                probe.get("message") or _MSG_UNREACHABLE,
+                http_status=probe.get("http_status"),
+                detail=probe.get("detail") or "",
+            )
+        _update_lifecycle(pid, last_used=_now(), running=True, running_checked_at=_now(), last_probe_ok=True)
     raw = synthesize(provider, tts, PREVIEW_TEXT, timeout=timeout if timeout is not None else PREVIEW_TIMEOUT, _skip_ready=True)
     if raw[:4] != b"RIFF":
         raw = _normalize_wav(raw)
@@ -1513,6 +1696,17 @@ def sanitize_tts_meta(raw) -> dict | None:
     instruct = str(raw.get("instruct") or "").strip()
     if instruct:
         out["instruct"] = instruct[:1000]
+    if pid == "irodori-cpu":
+        if mode != "id":
+            raise ValueError("irodori-cpu は登録済みの声（voice_mode=id）のみ対応しています")
+        if not out.get("voice"):
+            raise ValueError("meta.tts.voice が必要です（irodori-cpu の登録名、例: qwen-ref）")
+        out.pop("voice_caption", None)
+        out.pop("style_caption", None)
+        out.pop("ref_wav", None)
+        out.pop("instruct", None)
+        out["model"] = out.get("model", "")
+        return out
     if mode == "caption" and not out.get("voice_caption"):
         raise ValueError("meta.tts.voice_caption が必要です（声の特徴を文章で指定）")
     if mode == "ref" and not out.get("ref_wav"):

@@ -149,11 +149,27 @@ UTF-8 の JSON。トップレベルは次の形を正規形とする（`cutline_
 ```
 
 - `schema`: 現行 `1`。`revision`: プロバイダ設定の更新番号（保存ごとに +1）。
-- `providers`: プロバイダ ID をキーにしたオブジェクト（`irodori-openai` / `qwen3tts` / `openai` / `voicevox`）。旧形式の配列も読み込み時は ID キーのオブジェクトへ正規化される。
+- `providers`: プロバイダ ID をキーにしたオブジェクト（`irodori-openai` / `qwen3tts` / `openai` / `irodori-cpu` / `voicevox`）。旧形式の配列も読み込み時は ID キーのオブジェクトへ正規化される。
+- `irodori-cpu`（Irodori CPU（内蔵））は `kind: "irodori-openai"` と同じ `/v1/audio/speech` 互換で、`model` 既定 `irodori-tts-v5-mf`、`base_url` は保存値 `""`（内部管理）に固定、`api_key_env` と `start_command` / `stop_command` は空に正規化される。`start_timeout_seconds` / `idle_stop_seconds` は通常プロバイダと同じく保存できる。テンプレートは未設定状態で一覧に現れ、保存すると `providers["irodori-cpu"]` に `configured: true` として現れる。旧プロバイダの保存形・設定順・デフォルト選択は変えない。
+- `meta.tts` で `providerId: "irodori-cpu"` を使う場合、`voice_mode` は `id` のみ、`voice` は登録済み声名（例: `qwen-ref`、または `none`）を必須とする（`voice_caption` / `ref_wav` は拒否）。
 - `base_url`: `http://` または `https://` のみ。userinfo（`user:pass@`）・制御文字・クラウドメタデータ IP/ホストは拒否。
 - `api_key_env`: API キーを **保存するのではなく**、キーを格納した環境変数名だけを記録する（値は保存しない）。API 応答では `api_key_env` と `api_key_env_set`（環境変数が設定済みかの真偽値）だけを返し、キー本体や値は返さない。
 - `start_command` / `stop_command`: argv の配列（または argv 文字列をパースしたもの）。先頭トークンは許可されたもの（`ssh` / `powershell` / `pwsh` / `cmd` / `bash` 等）のみ、`shell=True` は使用しない。コマンド内容はログやエラー応答に含めない。`start_command` 失敗時の応答は終了コード等の要約のみ。
 - API の `GET /api/tts/providers` / `POST /api/tts/providers` は `{"ok": true, "schema": 1, "revision": N, "providers": [...]}` を返す。
+
+### 2.1 内蔵 irodori-cpu のデータ（`<CUTLINE_DATA_DIR>/tts/irodori-cpu/`）
+
+```text
+<CUTLINE_DATA_DIR>/tts/irodori-cpu/
+├── bin/irodori-cpu             # 取得したバイナリ（無ければ ~/.local/bin を利用、初回に Releases から取得）
+├── voices/<name>.wav           # 参照音声（利用者が置く）
+├── voices/<name>.voice.gguf    # 上記 wav から生成した登録用ボイスファイル
+└── serve.log                   # 内蔵 serve の stdout/stderr（追記）
+```
+
+- モデルキャッシュは `~/.cache/speech.cpp/models`（`CUTLINE_IRODORI_CPU_CACHE_DIR` で上書き可）。初回は `irodori-cpu pull irodori-tts-v5-mf`（約 1.7GB）を実行する。
+- serve は loopback の空きポートで起動し、`GET /health` が `{"status":"ok"}` を返すまで待つ。プロセスは 1 データディレクトリに 1 本で detach され、`idle_stop_seconds` 経過で `tts_cpu` が停止する。
+- `tts.json` の `base_url` には動的ポートを保存しない（実行時に `http://127.0.0.1:<port>` を解決）。
 
 ## 3. プロジェクトディレクトリ構成
 

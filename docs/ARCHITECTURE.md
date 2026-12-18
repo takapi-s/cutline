@@ -176,7 +176,12 @@ Cutline は「YouTube ハイライトの字幕・音声・レンダーを、Herm
 - 行音声は `lines/NNN-<hash>.wav`。hash は現在のテキスト + TTS 設定から導出し、一致しない WAV は参照しない。
   生成はプロジェクトごとに 1 本のワーカースレッドが直列実行し、原子書き込みと旧 WAV 整理を行う。
 - TTS は `tts.json` のプロバイダ登録簿 + 台本の `meta.tts` の二層。HTTP アダプタは
-  `irodori-openai`（OpenAI 互換）/ `qwen3tts` / `openai`（VOICEVOX は表示のみ）。
+  `irodori-openai`（OpenAI 互換）/ `irodori-cpu`（内蔵 Irodori CPU）/ `qwen3tts` / `openai`（VOICEVOX は表示のみ）。
+- 内蔵 `irodori-cpu` は `server/tts_cpu.py` が `nyosegawa/irodori-cpu` v0.2.0 バイナリ（Apache-2.0）と
+  モデル `irodori-tts-v5-mf`（MIT）の配置・初回取得・声ファイル生成・loopback 動的ポートの serve・health 待ち・
+  アイドル停止・`serve.log` を管理する。モデルは約 1.7GB を初回のみ取得し、ミニ PC（Ryzen 5 7640HS）で 14.34 倍速
+  （18 行・合計 114.4 秒を 8.0 秒）。既存の `ensure_ready` / `start` 非同期フロー / `lifecycle_tick` に統合し、
+  `base_url` と起動・停止コマンドはユーザー入力ではなく内部管理にする。
   `start_command` / `stop_command` は許可された argv の範囲でオンデマンド起動・アイドル自動停止を行う。
 - 秘密は環境変数名（`api_key_env`）だけを保存し、`api_key_env_set` で設定有無のみ返す。
   起動/停止コマンドの内容はログ・エラー応答に出さない。URL は http/https のみ・userinfo/制御文字禁止・
@@ -185,6 +190,7 @@ Cutline は「YouTube ハイライトの字幕・音声・レンダーを、Herm
 ### 捨てた理由
 - プレビューをレンダー mp4 で代替: 1 回の確認に数十秒かかり、タイムライン編集の反復速度が致命的に落ちる。
 - モデル同梱: GPU/モデルサイズ・ライセンス・OS 依存がプラグイン配布に載らない。TTS サーバーは別プロセスとして利用者が選べる方がよい。
+  内蔵 CPU もバイナリ・モデルを同梱せず初回取得にすることで配布サイズとライセンス条件を分離した。
 - クラウド TTS のみ: オフライン/ローカル完結の要件と秘密管理の前提に反する。プロバイダとして選べる形には残す。
 
 ### 再検討トリガー
@@ -282,5 +288,6 @@ Cutline は「YouTube ハイライトの字幕・音声・レンダーを、Herm
 - **OpenAPI のレスポンス型**: FastAPI エンドポイントが dict を返すため、OpenAPI 上のレスポンスは汎用 object になる。
   リクエスト契約は生成型を利用しているが、レスポンスの厳密型はレスポンスモデル導入時の課題。
 - **単一利用者向けの認証**: `by` は自己申告の監査用で認証境界ではない（127.0.0.1 / tailnet の単一利用者前提）。
-- **外部依存**: `ffmpeg` / `ffprobe` が必要。TTS は別プロセスの HTTP サーバーが必要で、実際の GPU 環境での挙動は環境依存。
+- **外部依存**: `ffmpeg` / `ffprobe` が必要。TTS は別プロセスの HTTP サーバー、または内蔵 `irodori-cpu`（初回のみバイナリと約 1.7GB モデルのネットワーク取得が必要。オフライン時は事前配置/キャッシュが必要）が必要で、実際の GPU 環境での挙動は環境依存。
+- **内蔵 CPU TTS の制約**: `irodori-cpu` は登録済み声（`voices/*.wav` から生成）の id 指定のみ対応し、`voice_caption` / `ref_wav` は使えない。初回取得に約 1.7GB の空き容量とネットワークを要し、`SHA256SUMS` 照合に失敗した場合は利用しない。
 - **公開同期**: private → public は `scripts/sync_cutline_public.py` による同期＋手動コミット。同期対象外の public 専用 docs は手動管理。
