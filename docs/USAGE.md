@@ -320,11 +320,12 @@ TTS はモデル同梱ではなく **HTTP 接続先の登録簿（プロバイ�
   バイナリは `CUTLINE_IRODORI_CPU_BIN` → `<DATA_DIR>/tts/irodori-cpu/bin/irodori-cpu` → `~/.local/bin/irodori-cpu` の順で探し、
   無ければ GitHub Releases（`nyosegawa/irodori-cpu` v0.2.0、`CUTLINE_IRODORI_CPU_RELEASE` でタグ/URL を上書き可）の
   `irodori-cpu-0.2.0-{linux-x64,linux-arm64,macos-arm64}.tar.gz` を `SHA256SUMS` と照合して配置する。
+  SHA256SUMS・tarball の取得は 3xx リダイレクトを追従せず失敗扱いにする。
 - **モデル**: `~/.cache/speech.cpp/models` にキャッシュ済みなら再利用し、無ければ `irodori-cpu pull irodori-tts-v5-mf` を実行する（約 1.7GB・初回のみ）。
   テストでは `CUTLINE_IRODORI_CPU_CACHE_DIR` で隔離でき、`CUTLINE_IRODORI_CPU_MODEL` で .gguf パスを直接指定できる。
 - **声**: `<DATA_DIR>/tts/irodori-cpu/voices/<name>.wav` を置くと、未生成なら `irodori-cpu voice --model irodori-tts-v5-mf <wav> <name>.voice.gguf` で生成する。
   `GET /api/tts/voices?providerId=irodori-cpu` は serve を起動せずローカルの `*.wav` 名（stem）と `none` を返す。
-- **serve**: 空き loopback ポートを選び `irodori-cpu serve irodori-tts-v5-mf --port <port> [--add-voice name=gguf ...]` を
+- **serve**: 空き loopback ポートを選び `irodori-cpu serve irodori-tts-v5-mf --host 127.0.0.1 --port <port> [--add-voice name=gguf ...]` を
   バックグラウンド（detach・ログ `<DATA_DIR>/tts/irodori-cpu/serve.log`）で起動し、`GET /health` が ok になるまで待つ。
   プロバイダは保存済み設定の `start_timeout_seconds`（既定 300 秒）と `idle_stop_seconds`（既定 600 秒）に従う。
   アイドル停止は既存 `lifecycle_tick` から `tts_cpu.idle_stop_tick` を呼んで行う（ユーザーの停止コマンド不要。0 で無効）。

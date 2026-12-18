@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import socket
 import stat
 import sys
 import tarfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -153,3 +156,71 @@ def test_start_timeout_is_explicit_and_process_stopped(monkeypatch, tmp_path):
         assert "タイムアウト" in st.get("start_error", "")
     finally:
         _no_proc()
+
+
+def test_serve_command_explicitly_binds_loopback_host(monkeypatch, tmp_path):
+    _clean_env(monkeypatch, tmp_path)
+    cache = Path(os.environ["CUTLINE_IRODORI_CPU_CACHE_DIR"]) / "speech.cpp" / "models" / "mock"
+    cache.mkdir(parents=True)
+    (cache / "Irodori-TTS-1.3B-MF-v5-Q8_0.gguf").write_bytes(b"FAKEMODEL")
+    argv_log = tmp_path / "argv.jsonl"
+    monkeypatch.setenv("ARGV_LOG", str(argv_log))
+    fake = tmp_path / "record-irodori-cpu"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "with open(os.environ['ARGV_LOG'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(7)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("CUTLINE_IRODORI_CPU_BIN", str(fake))
+    try:
+        res = tts_cpu.ensure_running({"id": "irodori-cpu", "start_timeout_seconds": 3})
+        assert res.get("ok") is False and res.get("state") == "start_failed"
+        args = json.loads(argv_log.read_text(encoding="utf-8").splitlines()[-1])
+        assert args[:4] == ["serve", "irodori-tts-v5-mf", "--host", "127.0.0.1"]
+        assert args[4] == "--port" and args[5].isdigit()
+    finally:
+        _no_proc()
+
+
+def test_fetch_url_rejects_redirects_for_sums_and_tarball(monkeypatch, tmp_path):
+    _clean_env(monkeypatch, tmp_path)
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path.startswith("/target"):
+                body = b"TARGET"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(302)
+            self.send_header("Location", "/target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        for path in ("/SHA256SUMS", "/irodori-cpu-0.2.0-linux-x64.tar.gz"):
+            with pytest.raises(tts_cpu.TtsCpuError) as ei:
+                tts_cpu._fetch_url(base + path, limit=1024)
+            err = ei.value
+            assert err.state == "download_failed"
+            assert "リダイレクト" in err.message
+            assert base not in err.message and base not in err.detail
+            assert "127.0.0.1" not in err.message and "127.0.0.1" not in err.detail
+        assert hits == ["/SHA256SUMS", "/irodori-cpu-0.2.0-linux-x64.tar.gz"]
+    finally:
+        srv.shutdown()
+        srv.server_close()

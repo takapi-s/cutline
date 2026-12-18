@@ -1172,15 +1172,17 @@ if args[0] == "voice":
         f.write(b"FAKEVOICE")
     sys.exit(0)
 if args[0] == "serve":
-    port = 0; voices = []; i = 1
+    port = 0; host = ""; voices = []; i = 1
     while i < len(args):
         if args[i] == "--port" and i + 1 < len(args):
             port = int(args[i + 1]); i += 2
+        elif args[i] == "--host" and i + 1 < len(args):
+            host = args[i + 1]; i += 2
         elif args[i] == "--add-voice" and i + 1 < len(args):
             voices.append(args[i + 1]); i += 2
         else:
             i += 1
-    emit({"cmd": "serve", "port": port, "voices": voices, "argv_len": len(args)})
+    emit({"cmd": "serve", "host": host, "port": port, "voices": voices, "argv_len": len(args)})
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def log_message(self, *a):
@@ -1313,6 +1315,7 @@ else:
               and len(pull_ev) == 1 and pull_ev[0].get("args") == ["irodori-tts-v5-mf"]
               and len(voice_ev) == 1 and "qwen-ref.wav" in " ".join(voice_ev[0].get("args", []))
               and len(serve_ev) == 1
+              and serve_ev[0].get("host") == "127.0.0.1"
               and serve_ev[0].get("voices", [""])[0].startswith("qwen-ref=")
               and (cpu_dir / "voices" / "qwen-ref.voice.gguf").is_file()
               and (cpu_dir / "serve.log").is_file(),

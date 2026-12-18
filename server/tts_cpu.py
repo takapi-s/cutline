@@ -123,15 +123,28 @@ def _run_binary(argv: list[str], *, timeout: float, state: str, message: str) ->
     return cp
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # ダウンロードは 3xx を失敗扱いにする（取得先・URL をエラーに含めない）
+        raise urllib.error.HTTPError(req.full_url, code, "redirect blocked", headers, fp)
+
+
 def _fetch_url(url: str, *, limit: int, timeout: float = _DOWNLOAD_TIMEOUT) -> bytes:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(url, timeout=timeout) as resp:
             data = resp.read(limit + 1)
-    except Exception as exc:  # noqa: BLE001
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise TtsCpuError(
+                "download_failed",
+                "irodori-cpu のダウンロードに失敗しました（リダイレクトは追従しません）",
+            ) from None
+        raise TtsCpuError("download_failed", f"irodori-cpu のダウンロードに失敗しました（HTTP {exc.code}）") from None
+    except Exception:  # noqa: BLE001
         raise TtsCpuError(
             "download_failed",
             "irodori-cpu のダウンロードに失敗しました（オフラインまたはネットワークを確認してください）",
-            detail=str(exc)[:200],
         ) from None
     if len(data) > limit:
         raise TtsCpuError("download_failed", "irodori-cpu のダウンロードサイズが上限を超えました")
@@ -506,7 +519,7 @@ def _start_server_locked(provider: dict | None, timeout: int) -> tuple[str, bool
         ensure_model(binary)
         voice_entries = ensure_voice_files(binary)
         port = _free_port()
-        cmd = [str(binary), "serve", MODEL_NAME, "--port", str(port)]
+        cmd = [str(binary), "serve", MODEL_NAME, "--host", "127.0.0.1", "--port", str(port)]
         for name, gguf in voice_entries:
             cmd += ["--add-voice", f"{name}={gguf}"]
         log_path = serve_log_path()
